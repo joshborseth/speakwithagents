@@ -1,0 +1,42 @@
+#import <React/RCTBridgeModule.h>
+#import <React/RCTEventEmitter.h>
+
+@interface RCT_EXTERN_MODULE(SWAAudioBridge, RCTEventEmitter)
+RCT_EXTERN_METHOD(startCapture:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(stopCapture:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(playPcmChunk:(NSString *)base64
+                  sampleRate:(nonnull NSNumber *)sampleRate)
+RCT_EXTERN_METHOD(stopPlayback)
+@end
+
+@interface RCT_EXTERN_MODULE(SWAFeedbackBridge, NSObject)
+RCT_EXTERN_METHOD(pressToTalkTick)
+RCT_EXTERN_METHOD(bargeInSnap)
+RCT_EXTERN_METHOD(waitingChime:(NSString *)environment)
+RCT_EXTERN_METHOD(thinkingPulse)
+RCT_EXTERN_METHOD(actionConfirmTick)
+@end
+
+@interface RCT_EXTERN_MODULE(SWAHapticsAndSound, NSObject)
+RCT_EXTERN_METHOD(pressToTalkTick)
+RCT_EXTERN_METHOD(bargeInSnap)
+RCT_EXTERN_METHOD(waitingChime:(NSString *)environment)
+RCT_EXTERN_METHOD(thinkingPulse)
+RCT_EXTERN_METHOD(actionConfirmTick)
+@end
+
+@interface RCT_EXTERN_MODULE(SWAMacControlsBridge, RCTEventEmitter)
+RCT_EXTERN_METHOD(updateMenuBarState:(NSDictionary *)payload)
+RCT_EXTERN_METHOD(updateMenuBar:(NSDictionary *)payload)
+RCT_EXTERN_METHOD(setHotkeyEnabled:(BOOL)enabled)
+RCT_EXTERN_METHOD(openMainWindow)
+@end
+
+@interface RCT_EXTERN_MODULE(SWAMenuBarAndHotkey, RCTEventEmitter)
+RCT_EXTERN_METHOD(updateMenuBarState:(NSDictionary *)payload)
+RCT_EXTERN_METHOD(updateMenuBar:(NSDictionary *)payload)
+RCT_EXTERN_METHOD(setHotkeyEnabled:(BOOL)enabled)
+RCT_EXTERN_METHOD(openMainWindow)
+@end

@@ -1,5 +1,79 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # SpeakWithAgents
 
-Created in [T3 Code](https://t3.codes).
+Talk to your [T3 Code](https://t3.codes) agents by voice. One native iOS & macOS app paired with a local Effect v4 voice gateway — built end-to-end with bleeding-edge **Effect v4**, **`effect/ui` + `@effect/ui-native`** (no React), **`effect-machine`**, embedded **Hex** speech-to-text, and local **Kokoro** voices.
+
+## Architecture
+
+T3 Code remains the sole agent backend. SpeakWithAgents is a pure voice abstraction on top of it:
+
+```
+iOS / macOS App (@effect/ui-native + Swift Living Tangle)
+   │  Effect RPC over WebSocket (/rpc) + Effect EventLog (/eventlog)
+   ▼
+Effect v4 Gateway (Bun — one instance per environment: Personal & Work)
+   ├── STT:  @kitlangton/hex/effect -> hex service --embedded (Parakeet / Whisper)
+   ├── Host: Dedicated T3 thread (routes intent, zero-confirmation actions, 1-3 sentence summaries)
+   ├── T3:   T3 MCP HTTP/SSE (threads, events/stream, questions) + T3 WS RPC (approvals)
+   ├── TTS:  Warm Kokoro-ONNX worker (distinct voice + movement signature per agent)
+   └── Core: effect/cluster (AgentThread entities) · effect/workflow (TurnDelivery) · effect/eventlog · @effect/opentelemetry
+```
+
+## Workspace layout
+
+- `packages/protocol` — Shared Effect Schema domain, per-agent Kokoro voices & creature movement signatures, `effect/rpc` contract, and `effect/eventlog` schema.
+- `packages/gateway` — Effect v4 gateway server + CLI (`serve`, `doctor`, `setup-hex`), embedded Hex STT, resident Kokoro TTS worker, T3 MCP + WS client, Host router, Cluster/Workflow/EventLog/OTel layers.
+- `apps/native` — Single `@effect/ui-native` codebase for iOS and macOS (`react-native@0.83.10` + `react-native-macos@0.83.1`), Nocturne Living Tangle visual design, `effect-machine` voice state machine, and native Swift modules:
+  - `SWALivingTangleView.swift` — 120fps tight neural-fiber creature registered via `EffectUI.register` with per-agent movement signatures.
+  - `SWAAudioBridge.swift` — `AVAudioEngine` 16kHz PCM mic capture (AEC) + 24kHz streaming playback + instant barge-in cutoff.
+  - `SWAHapticsAndSound.swift` / `SWASoundCue.swift` — press-to-talk tick, barge-in snap, distinct Personal vs Work waiting chimes, subtle thinking pulse.
+  - `SWALiveActivity.swift` & `SWALiveActivityWidget.swift` — local iPhone Dynamic Island & Lock Screen Live Activity (works with free Apple ID sideloading).
+  - `SWAMenuBarAndHotkey.swift` — macOS menu-bar constellation icon + popover + global `⌥ Space` hold-to-talk hotkey.
+- `design/mockups` — Signed-off interactive HTML mockups (`nocturne-d-synapse.html`).
+
+## Quick start (Linux gateway + tests)
+
+```bash
+bun install
+bun run typecheck
+bun run test
+bun run test:macos
+```
+
+### Run the gateway in demo mode (no T3 tokens or speech models needed)
+
+```bash
+bun run gateway serve --demo --env personal --port 8787
+```
+
+### Run the gateway against your live T3 Code server with embedded Hex + Kokoro
+
+1. Copy `.env.example` to `.env` and point `T3_MCP_TOKEN_FILE` / `T3_WS_BEARER_FILE` to your local T3 auth tokens.
+2. Install the standalone Linux Hex binary for embedded STT:
+   ```bash
+   bun run gateway setup-hex
+   ```
+3. Verify prerequisites:
+   ```bash
+   bun run gateway doctor
+   ```
+4. Launch Personal (and optionally a second instance under your work Linux user for Work):
+   ```bash
+   bun run gateway serve --env personal --port 8787 --db ./data/personal.sqlite
+   ```
+
+## Building & sideloading on Apple devices (free Apple ID)
+
+GitHub Actions (`.github/workflows/apple.yml`) builds unsigned iOS and macOS bundles on macOS runners for every push/PR. To sideload onto your iPhone with a free Apple ID (7-day re-sign, no paid Developer Program required):
+
+```bash
+cd apps/native
+bun run bundle:ios
+cd ios && RCT_NEW_ARCH_ENABLED=1 bundle exec pod install
+open SpeakWithAgents.xcworkspace
+```
+
+Select your Personal Team in Xcode → Signing & Capabilities, plug in your iPhone, and hit Run (`⌘R`). Local ActivityKit Live Activities work without remote push entitlements.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

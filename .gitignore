@@ -1,0 +1,21 @@
+node_modules/
+dist/
+build/
+.turbo/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-*
+.DS_Store
+# local voice samples and model files
+samples/
+models/
+# Apple build output
+**/Pods/
+**/ios/build/
+**/macos/build/
+DerivedData/
+*.xcuserstate
+xcuserdata/

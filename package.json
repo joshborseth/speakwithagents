@@ -1,0 +1,18 @@
+{
+  "name": "speakwithagents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --cwd packages/protocol typecheck && bun run --cwd packages/gateway typecheck && bun run --cwd apps/native typecheck",
+    "test": "bun run --cwd packages/gateway test && bun run --cwd apps/native test",
+    "test:macos": "RN_PLATFORM=macos bun run --cwd apps/native test",
+    "gateway": "bun run --cwd packages/gateway start",
+    "bundle:ios": "bun run --cwd apps/native bundle:ios",
+    "bundle:macos": "bun run --cwd apps/native bundle:macos"
+  }
+}
