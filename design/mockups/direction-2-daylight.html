@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daylight · SpeakWithAgents</title>
+<style>
+  :root {
+    --page-fg: var(--foreground, #e8e8ea);
+    --page-muted: var(--muted-foreground, #9a9aa3);
+    --paper: #f6f3ed;
+    --paper-2: #ffffff;
+    --ink: #1c1e23;
+    --ink-2: #4b4f58;
+    --ink-3: #62666f;
+    --rule: #e3ddd2;
+    --navy: #17233d;
+    --navy-ink: #e9eefb;
+    --navy-2: #b9c6e4;
+    --terra: #9a4a22;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--page-fg); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid #2d5bd8; outline-offset: 2px; }
+
+  /* ---------- page chrome ---------- */
+  .toolbar { position: sticky; top: 0; z-index: 50; background: #fbf9f5; color: var(--ink); border: 1px solid #ddd6c9; border-radius: 14px;
+    padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; box-shadow: 0 6px 20px rgba(40,30,10,.12); }
+  .toolbar .crumb { font-size: 13px; color: var(--ink-2); display: flex; gap: 8px; align-items: baseline; }
+  .toolbar .crumb a { color: #234dbd; }
+  .toolbar .crumb strong { color: var(--ink); font: 600 17px var(--serif); }
+  .states { display: flex; flex-wrap: wrap; gap: 6px; }
+  .states button, .tb-btn { background: #fff; border: 1px solid #d8d0c2; color: var(--ink); border-radius: 999px; padding: 6px 11px; font-size: 13px; min-height: 32px; }
+  .states button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); font-weight: 600; }
+  .states button kbd { font: inherit; opacity: .6; margin-right: 4px; font-size: 11px; }
+  .intro { margin: 14px 0 18px; max-width: 900px; }
+  .intro p { margin: 0 0 6px; font-size: 14px; line-height: 1.5; color: var(--page-muted); }
+  .intro p strong, .intro b { color: var(--page-fg); }
+  .stage { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; justify-content: center; }
+  .col-phone { flex: 0 1 412px; min-width: 0; }
+  .col-mac { flex: 1 1 520px; min-width: 0; max-width: 900px; display: flex; flex-direction: column; gap: 22px; }
+  .cap { font-size: 12px; letter-spacing: .06em; text-transform: uppercase; color: var(--page-muted); margin: 0 0 8px; }
+  .fit { width: 100%; position: relative; overflow: hidden; }
+  .fit > .fit-inner { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+
+  /* ---------- iPhone ---------- */
+  .phone { width: 390px; height: 844px; border-radius: 56px; background: #d9d4ca; position: relative; margin: 11px;
+    box-shadow: 0 0 0 2px #cfc8bb, 0 0 0 9px #ece8e1, 0 0 0 10px #bdb5a7, 0 24px 50px rgba(60,45,20,.22); }
+  .screen { position: absolute; inset: 0; border-radius: 56px; overflow: hidden; background: var(--paper); color: var(--ink); }
+  .island { position: absolute; top: 11px; left: 50%; width: 124px; height: 36px; margin-left: -62px; background: #000; border-radius: 20px; z-index: 30; }
+  .sb { position: absolute; top: 0; left: 0; right: 0; height: 52px; display: flex; justify-content: space-between; align-items: center; padding: 0 34px 0 40px; font-size: 16px; font-weight: 600; z-index: 20; }
+  .home-ind { position: absolute; bottom: 8px; left: 50%; width: 136px; margin-left: -68px; height: 5px; border-radius: 3px; background: #1c1e23; z-index: 40; }
+
+  .p-top { position: absolute; top: 60px; left: 22px; right: 22px; display: flex; justify-content: space-between; align-items: center; }
+  .stat { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--ink); }
+  .stat .ic { width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--ink-2); display: grid; place-items: center; font-size: 11px; }
+  .txt-btn { height: 40px; padding: 0 14px; border-radius: 999px; background: #fff; border: 1px solid var(--rule); font-size: 14px; font-weight: 600; display: inline-flex; gap: 6px; align-items: center; }
+
+  .orb { position: absolute; display: block; }
+  .phone .orb { top: 104px; left: 35px; }
+  .speaker { position: absolute; left: 26px; right: 26px; text-align: center; }
+  .phone .speaker { top: 420px; }
+  .env { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  .env.personal { color: var(--terra); border: 1.5px solid #d9a88a; background: #fff8f2; }
+  .env.work { color: var(--navy-ink); background: var(--navy); border: 1.5px solid var(--navy); }
+  .env.both { color: var(--ink-2); border: 1.5px dashed #c5bdb0; }
+  .env.off { color: #8a2a1e; border: 1.5px solid #e2a79f; background: #fff1ef; }
+  .sp-name { font: 500 32px/1.1 var(--serif); margin-top: 10px; letter-spacing: -.01em; }
+  .sp-meta { font-size: 13px; color: var(--ink-2); margin-top: 4px; }
+  .caption { position: absolute; margin: 0; text-align: center; font: 19px/1.42 var(--serif); color: var(--ink); }
+  .phone .caption { top: 520px; left: 30px; right: 30px; height: 82px; overflow: hidden; }
+  .hint { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink-3); }
+
+  /* agent strip */
+  .strip { position: absolute; left: 0; right: 0; display: flex; gap: 8px; overflow-x: auto; padding: 8px 20px 8px; scrollbar-width: none; }
+  .strip::-webkit-scrollbar { display: none; }
+  .phone .strip { top: 610px; }
+  .card { flex: none; width: 136px; height: 74px; border-radius: 16px; padding: 9px 11px; text-align: left; position: relative; border: 1.5px solid var(--rule); background: #fff; color: var(--ink); transition: transform .25s, box-shadow .25s; }
+  .card.work { background: var(--navy); color: var(--navy-ink); border-color: var(--navy); }
+  .card .nm { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 14px; }
+  .card .nm i { width: 10px; height: 10px; border-radius: 50%; background: rgb(var(--c)); flex: none; }
+  .card .nm small { margin-left: auto; font-size: 9px; letter-spacing: .1em; text-transform: uppercase; font-weight: 700; opacity: .9; }
+  .card .th { display: block; font-size: 11px; margin-top: 3px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card.work .th { color: var(--navy-2); }
+  .card .s { display: inline-flex; gap: 4px; align-items: center; font-size: 11px; font-weight: 600; margin-top: 5px; }
+  .card .s b { width: 15px; height: 15px; border-radius: 50%; font-size: 10px; display: grid; place-items: center; border: 1.2px solid currentColor; }
+  .card .s.waiting b { background: currentColor; } .card .s.waiting b::after { content: "?"; color: #fff; }
+  .card.work .s.waiting b::after { color: var(--navy); }
+  .card .s.error { color: #a3261a; } .card.work .s.error { color: #ffb4a9; }
+  .card.active { box-shadow: 0 0 0 3px var(--paper), 0 0 0 5.5px rgb(var(--c)); transform: translateY(-2px); }
+  .card.dim { opacity: .5; }
+  .strip-div { flex: none; width: 1px; background: var(--rule); margin: 6px 2px; }
+
+  .controls { position: absolute; left: 22px; right: 22px; display: flex; align-items: center; gap: 12px; }
+  .phone .controls { bottom: 40px; }
+  .hf { width: 64px; height: 72px; flex: none; border-radius: 22px; border: 1.5px solid var(--rule); background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 10px; font-weight: 700; color: var(--ink-2); }
+  .hf[aria-pressed="true"] { background: #e8f3ea; border-color: #2f7a43; color: #1d5a2e; }
+  .talk { flex: 1; height: 72px; border-radius: 999px; border: 0; background: var(--ink); color: #fff; font-size: 17px; font-weight: 650; display: flex; align-items: center; justify-content: center; gap: 10px;
+    touch-action: none; user-select: none; -webkit-user-select: none; transition: transform .15s, background .2s; position: relative; overflow: hidden; }
+  .talk .lvl { position: absolute; left: 0; top: 0; bottom: 0; width: 100%; transform-origin: 0 50%; transform: scaleX(0); background: rgba(255,255,255,.14); }
+  .talk > span, .talk > svg, .talk > kbd { position: relative; }
+  [data-state="listening"] .talk, .talk.down { transform: scale(.98); background: #000; }
+  [data-state="error"] .talk { background: #cfc9be; color: #3a3d44; }
+  [data-state="handsfree"] .talk { background: #fff; color: var(--ink); box-shadow: inset 0 0 0 2px var(--ink); }
+
+  .banner { position: absolute; top: 54px; left: 12px; right: 12px; z-index: 25; display: flex; align-items: center; gap: 12px; padding: 12px 14px; text-align: left;
+    background: #fff; border: 1px solid var(--rule); border-radius: 20px; box-shadow: 0 10px 30px rgba(50,35,10,.18);
+    transform: translateY(-150%); opacity: 0; transition: transform .5s cubic-bezier(.2,.9,.2,1.05), opacity .3s; }
+  [data-state="waiting"] .banner { transform: none; opacity: 1; }
+  .banner .ring { width: 38px; height: 38px; border-radius: 50%; border: 3px solid rgb(var(--bc)); display: grid; place-items: center; flex: none; color: var(--ink); }
+  .banner b { display: block; font: 600 16px var(--serif); }
+  .banner .sub { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--ink-2); margin-top: 3px; }
+  .banner .env { height: 18px; font-size: 9px; padding: 0 6px; }
+  .banner .go { margin-left: auto; font-size: 13px; font-weight: 700; padding: 8px 12px; border-radius: 999px; background: var(--ink); color: #fff; flex: none; }
+  .offline { position: absolute; top: 54px; left: 12px; right: 12px; z-index: 25; padding: 12px 14px; border-radius: 18px; background: #fff1ef; border: 1px solid #e2a79f; color: #6d1f16; font-size: 13px; display: none; gap: 10px; align-items: center; }
+  [data-state="error"] .offline { display: flex; }
+  .toast { position: absolute; left: 50%; top: 110px; transform: translateX(-50%); background: var(--ink); color: #fff; font-size: 12px; font-weight: 700; padding: 6px 12px; border-radius: 999px; opacity: 0; transition: opacity .2s; z-index: 26; pointer-events: none; }
+  .toast.show { opacity: 1; }
+
+  /* transcript */
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; height: 700px; z-index: 35; background: #fff; border-radius: 30px 30px 0 0; box-shadow: 0 -10px 40px rgba(50,35,10,.18);
+    transform: translateY(103%); transition: transform .45s cubic-bezier(.2,.9,.2,1); display: flex; flex-direction: column; }
+  .sheet.open { transform: none; }
+  .grab { width: 40px; height: 5px; border-radius: 3px; background: #cfc8bb; margin: 8px auto 0; }
+  .sheet-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 22px 6px; }
+  .sheet-head h3 { margin: 0; font: 600 22px var(--serif); }
+  .sheet-head button { background: var(--paper); border: 1px solid var(--rule); border-radius: 999px; padding: 7px 14px; font-size: 13px; font-weight: 600; min-height: 36px; }
+  .tx { list-style: none; margin: 0; padding: 6px 22px 40px; overflow: auto; flex: 1; }
+  .tx li { margin: 0 0 18px; }
+  .tx .who-l { font-size: 12px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; margin-bottom: 4px; font-weight: 600; }
+  .tx .who-l time { margin-left: auto; color: var(--ink-3); font-weight: 400; }
+  .tx p { margin: 0; font: 16px/1.45 var(--serif); }
+  .tx .you p { font-family: inherit; font-size: 15px; color: var(--ink-2); font-style: italic; }
+  .tx .env { height: 18px; font-size: 9px; padding: 0 6px; }
+  .mini { width: 10px; height: 10px; border-radius: 50%; background: rgb(var(--c)); display: inline-block; }
+  details { margin-top: 8px; background: var(--paper); border: 1px solid var(--rule); border-radius: 12px; }
+  summary { cursor: pointer; padding: 9px 12px; font-size: 12px; color: var(--ink-2); list-style: none; display: flex; gap: 8px; align-items: center; min-height: 36px; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "▸"; } details[open] summary::before { content: "▾"; }
+  summary .ns { font-weight: 700; color: var(--ink); }
+  pre { margin: 0; padding: 4px 12px 12px; font: 12px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--ink); overflow-x: auto; }
+  pre .add { color: #1d6b34; } pre .del { color: #a3261a; } pre .hunk { color: #3b4fa8; }
+
+  /* ---------- Mac ---------- */
+  .mac { width: 900px; height: 600px; border-radius: 12px; overflow: hidden; background: var(--paper); color: var(--ink); position: relative; box-shadow: 0 0 0 1px #cfc8bb, 0 24px 50px rgba(60,45,20,.22); }
+  .titlebar { height: 40px; display: flex; align-items: center; padding: 0 14px; background: #efebe3; border-bottom: 1px solid var(--rule); position: relative; }
+  .lights { display: flex; gap: 8px; } .lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+  .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; font-size: 13px; font-weight: 600; color: var(--ink-2); pointer-events: none; }
+  .titlebar .txt-btn { margin-left: auto; height: 28px; font-size: 12px; }
+  .mac-body { position: absolute; top: 40px; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: 1fr 300px; }
+  .mac-main { position: relative; }
+  .mac .orb { top: 8px; left: 50%; margin-left: -140px; }
+  .mac .speaker { top: 288px; }
+  .mac .sp-name { font-size: 28px; margin-top: 8px; }
+  .mac .caption { top: 380px; left: 40px; right: 40px; height: 56px; font-size: 18px; overflow: hidden; }
+  .mac .controls { bottom: 26px; left: 40px; right: 40px; }
+  .mac .talk kbd { font: 600 12px ui-monospace, Menlo, monospace; padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,.35); }
+  [data-state="handsfree"] .mac .talk kbd, [data-state="error"] .mac .talk kbd { border-color: rgba(0,0,0,.3); }
+  .panel { border-left: 1px solid var(--rule); background: #efebe3; padding: 14px 14px; overflow: hidden; }
+  .panel h4 { margin: 4px 2px 8px; font: 600 15px var(--serif); display: flex; gap: 8px; align-items: center; }
+  .panel h4 + .grid, .panel .grid + h4 { margin-top: 0; }
+  .panel .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+  .panel .card { width: auto; }
+  .panel .auto { width: 100%; text-align: left; padding: 9px 12px; border-radius: 14px; background: #fff; border: 1.5px solid var(--rule); font-size: 12px; color: var(--ink-2); margin-bottom: 12px; }
+  .panel .auto b { color: var(--ink); }
+  .mac .banner { left: 20px; right: 20px; top: 14px; }
+  .mac .offline { left: 20px; right: 20px; top: 14px; }
+  .mac .toast { top: 24px; }
+
+  /* ---------- menu bar ---------- */
+  .mb-wrap { width: 460px; }
+  .menubar { height: 28px; background: #ebe7df; color: var(--ink); border-radius: 8px 8px 0 0; border: 1px solid var(--rule); display: flex; justify-content: flex-end; align-items: center; gap: 16px; padding: 0 12px; font-size: 13px; }
+  .mb-icon { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 5px; background: #d6d0c4; }
+  .mb-icon svg { display: block; }
+  .mb-icon b { font-size: 11px; background: var(--ink); color: #fff; border-radius: 8px; padding: 0 5px; line-height: 15px; }
+  .pop { margin: 6px 60px 0 auto; width: 320px; background: #fff; color: var(--ink); border: 1px solid #d8d0c2; border-radius: 14px; padding: 12px; box-shadow: 0 16px 40px rgba(50,35,10,.2); }
+  .pop-h { display: flex; justify-content: space-between; align-items: baseline; font: 600 15px var(--serif); margin-bottom: 8px; }
+  .pop-h span { font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink-2); }
+  .pop .list { display: flex; flex-direction: column; gap: 6px; }
+  .pop .card { width: 100%; height: auto; display: grid; grid-template-columns: 1fr auto; align-items: center; }
+  .pop .card .s { margin: 0; grid-row: 1 / span 2; grid-column: 2; }
+  .pop .card .nm small { margin-left: 8px; margin-right: 12px; }
+  .pop-sep { height: 1px; background: var(--rule); margin: 10px 0; }
+  .pop-line { display: flex; justify-content: space-between; align-items: center; font-size: 13px; padding: 5px 4px; }
+  .pop-line kbd { font: 600 11px ui-monospace, Menlo, monospace; padding: 2px 6px; border-radius: 5px; border: 1px solid #cfc8bb; }
+  .switch { width: 40px; height: 24px; border-radius: 999px; background: #d6d0c4; position: relative; border: 0; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: left .2s; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+  .switch[aria-pressed="true"] { background: #2f7a43; } .switch[aria-pressed="true"]::after { left: 19px; }
+
+  .notes { font-size: 13px; line-height: 1.5; color: var(--page-muted); margin: 0; padding-left: 18px; }
+  .notes li { margin-bottom: 4px; } .notes b { color: var(--page-fg); }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<div id="app" data-state="idle">
+
+<div class="toolbar" role="group" aria-label="Mockup controls">
+  <div class="crumb"><a href="index.html">All directions</a><span>2 / 3</span><strong>Daylight</strong></div>
+  <div class="states" id="states"></div>
+  <button class="tb-btn" data-open-transcript>Transcript sheet</button>
+</div>
+
+<div class="intro">
+  <p><strong>Daylight: light and calm.</strong> Paper-coloured screen, a field of dotted rings that ripple with the voice, and a book-like serif for what is being said. Agents are cards you scroll sideways; Work cards are dark navy, Personal cards are white, so the two never look alike.</p>
+  <p>Try it: hold the wide talk button (or hold <b>Space</b>), which also cuts off any voice that is speaking. Tap a card to aim the next request at that agent. Tap the banner in "Waiting on you" to hear George.</p>
+</div>
+
+<div class="stage">
+  <section class="col-phone" aria-label="iPhone">
+    <p class="cap">iPhone · 390 × 844</p>
+    <div class="fit" data-w="412" data-h="880"><div class="fit-inner">
+    <div class="phone"><div class="screen frame">
+      <div class="island"></div>
+      <div class="sb"><span>9:41</span><svg width="72" height="14" viewBox="0 0 72 14" fill="currentColor" aria-hidden="true"><rect x="0" y="8" width="3" height="5" rx="1"/><rect x="5" y="6" width="3" height="7" rx="1"/><rect x="10" y="3" width="3" height="10" rx="1"/><rect x="15" y="0" width="3" height="13" rx="1"/><path d="M30 4a10 10 0 0 1 14 0l-1.6 1.6a7.7 7.7 0 0 0-10.8 0zM33 7.2a5.5 5.5 0 0 1 8 0L37 11z"/><rect x="48" y="1" width="21" height="12" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="50" y="3" width="15" height="8" rx="2"/></svg></div>
+
+      <button class="banner" data-banner aria-label="George has a question. Tap to listen.">
+        <span class="ring"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg></span>
+        <span><b>George has a question</b><span class="sub"><span class="env work">Work</span>Auth refactor</span></span>
+        <span class="go">Listen</span>
+      </button>
+      <div class="offline" role="status"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2 8a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M3 3l18 18"/></svg><span><b>Offline.</b> Can't reach the dev server. Retrying…</span></div>
+      <div class="toast" data-toast>Playback cut</div>
+
+      <div class="p-top">
+        <span class="stat"><span class="ic" aria-hidden="true" data-b="glyph"></span><span data-b="status"></span></span>
+        <button class="txt-btn" data-open-transcript><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>Transcript</button>
+      </div>
+      <canvas class="orb" data-orb width="320" height="320"></canvas>
+      <div class="speaker">
+        <span data-b-html="envPill"></span>
+        <div class="sp-name" data-b="name"></div>
+        <div class="sp-meta" data-b="meta"></div>
+      </div>
+      <p class="caption" data-b="caption" aria-live="polite"></p>
+      <div class="strip" data-agents="strip" aria-label="Agents"></div>
+      <div class="controls">
+        <button class="hf" data-hf aria-pressed="false"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h2M7 8v8M11 5v14M15 8v8M19 11v2"/></svg><span data-b="hfShort"></span></button>
+        <button class="talk" data-talk aria-label="Hold to talk"><span class="lvl" data-lvl></span><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg><span data-b="talkLabel"></span></button>
+      </div>
+
+      <div class="sheet" data-sheet role="dialog" aria-label="Transcript">
+        <div class="grab"></div>
+        <div class="sheet-head"><h3>Transcript</h3><button data-close-transcript>Done</button></div>
+        <ol class="tx" data-tx></ol>
+      </div>
+      <div class="home-ind"></div>
+    </div></div>
+    </div></div>
+  </section>
+
+  <div class="col-mac">
+    <section aria-label="Mac window">
+      <p class="cap">Mac window · 900 × 600 (scaled to fit)</p>
+      <div class="fit" data-w="900" data-h="600"><div class="fit-inner">
+      <div class="mac frame">
+        <div class="titlebar"><div class="lights"><i></i><i></i><i></i></div><div class="title">SpeakWithAgents</div><button class="txt-btn" data-open-transcript>Transcript</button></div>
+        <div class="mac-body">
+          <div class="mac-main">
+            <button class="banner" data-banner aria-label="George has a question. Click to listen.">
+              <span class="ring"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4z"/><path d="M10 21h4"/></svg></span>
+              <span><b>George has a question</b><span class="sub"><span class="env work">Work</span>Auth refactor</span></span>
+              <span class="go">Listen</span>
+            </button>
+            <div class="offline" role="status"><span><b>Offline.</b> Can't reach the dev server. Retrying…</span></div>
+            <div class="toast" data-toast>Playback cut</div>
+            <canvas class="orb" data-orb width="280" height="280"></canvas>
+            <div class="speaker">
+              <span data-b-html="envPill"></span>
+              <div class="sp-name" data-b="name"></div>
+              <div class="sp-meta" data-b="meta"></div>
+            </div>
+            <p class="caption" data-b="caption"></p>
+            <div class="controls">
+              <button class="hf" data-hf aria-pressed="false"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h2M7 8v8M11 5v14M15 8v8M19 11v2"/></svg><span data-b="hfShort"></span></button>
+              <button class="talk" data-talk aria-label="Hold to talk"><span class="lvl" data-lvl></span><span data-b="talkLabel"></span><kbd>⌥ Space</kbd></button>
+            </div>
+          </div>
+          <aside class="panel" data-agents="panel"></aside>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <section aria-label="Mac menu-bar popover">
+      <p class="cap">Menu-bar icon and popover</p>
+      <div class="fit" data-w="460" data-h="350"><div class="fit-inner">
+      <div class="mb-wrap">
+        <div class="menubar"><span class="mb-icon" aria-label="SpeakWithAgents, agents waiting"><svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor"><circle cx="7" cy="7" r="1.6"/><circle cx="7" cy="2" r="1"/><circle cx="7" cy="12" r="1"/><circle cx="2" cy="7" r="1"/><circle cx="12" cy="7" r="1"/><circle cx="3.5" cy="3.5" r=".8"/><circle cx="10.5" cy="10.5" r=".8"/><circle cx="10.5" cy="3.5" r=".8"/><circle cx="3.5" cy="10.5" r=".8"/></svg><b data-b="mbCount"></b></span><span>Wi-Fi</span><span>Thu 10:42</span></div>
+        <div class="pop">
+          <div class="pop-h">Waiting on you <span data-b="status"></span></div>
+          <div class="list" data-agents="pop"></div>
+          <div class="pop-sep"></div>
+          <div class="pop-line"><span>Hold to talk, from any app</span><kbd>⌥ Space</kbd></div>
+          <div class="pop-line"><span>Hands-free</span><button class="switch" data-hf aria-pressed="false" aria-label="Hands-free"></button></div>
+          <div class="pop-line"><span>Open window</span><kbd>⌘ O</kbd></div>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <ul class="notes">
+      <li><b>Environment:</b> Work is dark (navy cards, a filled navy "Work" label); Personal is light (white cards, an outlined terracotta label). The label above the speaker's name always names the environment.</li>
+      <li><b>State</b> is written in words at the top left and on every card (✓ Done, ? Waiting on you, ! Error, ◐ Working), never by colour alone.</li>
+      <li><b>Native build:</b> about 300 dots on 7 rings, each moved by a few sine waves. This works in SwiftUI <code>Canvas</code> with <code>TimelineView</code>, or a CALayer with dot sublayers; it does not need a GPU shader.</li>
+    </ul>
+  </div>
+</div>
+</div>
+
+<script>
+(() => {
+  const RM = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const A = {
+    heart:   { name: 'Heart',   env: 'personal', thread: 'Blog image pipeline',  status: 'done',    rgb: [214, 47, 98] },
+    bella:   { name: 'Bella',   env: 'personal', thread: 'Recipe app onboarding', status: 'working', rgb: [201, 128, 0] },
+    puck:    { name: 'Puck',    env: 'personal', thread: 'Home dashboard tiles',  status: 'waiting', rgb: [36, 145, 76] },
+    michael: { name: 'Michael', env: 'work',     thread: 'Billing webhook fix',   status: 'working', rgb: [18, 132, 190] },
+    emma:    { name: 'Emma',    env: 'work',     thread: 'SSO login redirect',    status: 'error',   rgb: [112, 80, 226] },
+    george:  { name: 'George',  env: 'work',     thread: 'Auth refactor',         status: 'waiting', rgb: [222, 96, 22] },
+  };
+  const C = { host: [70, 80, 120], you: [28, 30, 35], off: [168, 162, 152], idle: [120, 118, 112] };
+  const ORDER = ['heart', 'bella', 'puck', 'michael', 'emma', 'george'];
+  const CYCLE = ['heart', 'george', 'michael'];
+  const LINE = {
+    heart: 'The image pipeline is done. Thumbnails now generate in the background, and the upload page is about twice as fast.',
+    george: 'The auth refactor is done. All forty-two tests pass, but I changed the session token format, so look at the migration before I merge.',
+    michael: 'Found the webhook bug: retries were creating duplicate invoices. I added an idempotency key and the tests are running now.',
+  };
+  const LISTEN = 'Ask George whether the migration ran on staging';
+  const ST = { working: ['◐', 'Working'], waiting: ['?', 'Waiting on you'], done: ['✓', 'Done'], error: ['!', 'Error'] };
+  const STATES = [['idle', 'Idle'], ['listening', 'Listening'], ['thinking', 'Thinking'], ['host', 'Host speaking'], ['agent', 'Agent speaking'], ['waiting', 'Waiting on you'], ['handsfree', 'Hands-free on'], ['error', 'Error / offline']];
+  const GLYPH = { idle: '·', listening: '●', thinking: '…', host: '♪', agent: '♪', waiting: '?', handsfree: '∞', error: '!' };
+
+  let state = 'idle', cyc = 0, focus = 'auto', stateAt = performance.now();
+  const app = document.getElementById('app');
+
+  function speakerKey() {
+    switch (state) {
+      case 'listening': case 'handsfree': return 'you';
+      case 'thinking': case 'host': return 'host';
+      case 'agent': return CYCLE[cyc];
+      case 'waiting': return 'george';
+      case 'error': return 'off';
+      default: return focus === 'auto' ? 'idle' : focus;
+    }
+  }
+  const envPill = (env) => ({
+    personal: '<span class="env personal"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="M3 11l9-7 9 7v9H3z"/></svg>Personal</span>',
+    work: '<span class="env work"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V4h6v3"/></svg>Work</span>',
+    both: '<span class="env both">Personal + Work</span>',
+    off: '<span class="env off">Disconnected</span>',
+  })[env];
+  function info() {
+    const k = speakerKey(), a = A[k];
+    const elapsed = performance.now() - stateAt;
+    const words = LISTEN.split(' ');
+    const n = RM.matches ? words.length : Math.min(words.length, 1 + Math.floor(elapsed / 300));
+    const I = {
+      idle:      { status: 'Ready', name: focus === 'auto' ? 'Host' : a.name, meta: focus === 'auto' ? 'Routes you to the right agent' : a.thread,
+                   caption: focus === 'auto' ? 'Hold to talk. The host will route it.' : 'Hold to talk to ' + a.name + '.' },
+      listening: { status: 'Listening', name: 'You', meta: 'Push-to-talk', caption: '“' + words.slice(0, n).join(' ') + (n < words.length ? '…' : '”') },
+      thinking:  { status: 'Routing', name: 'Host', meta: 'Finding the right agent', caption: 'Sending to George, Auth refactor.' },
+      host:      { status: 'Host speaking', name: 'Host', meta: 'Introducing an update', caption: 'George finished the auth refactor. Want his summary?' },
+      agent:     { status: (a && a.name) + ' speaking', name: a && a.name, meta: a && a.thread, caption: LINE[k] },
+      waiting:   { status: 'Waiting on you', name: 'George', meta: 'Auth refactor', caption: 'George has a question. Tap the banner to hear it.' },
+      handsfree: { status: 'Hands-free on', name: 'You', meta: 'Open mic', caption: 'Just talk. New updates play right away.' },
+      error:     { status: 'Offline', name: 'Offline', meta: 'Dev server unreachable', caption: "Can't reach the dev server. Retrying in 5 s." },
+    }[state];
+    const env = state === 'error' ? 'off' : a ? a.env : 'both';
+    I.envKey = env; I.envPill = envPill(env); I.glyph = GLYPH[state];
+    I.talkLabel = state === 'listening' ? 'Release to send' : state === 'error' ? 'Offline' : state === 'handsfree' ? 'Mic is open' : (state === 'host' || state === 'agent') ? 'Hold to cut in' : 'Hold to talk';
+    I.hfShort = state === 'handsfree' ? 'ON' : 'HANDS-FREE';
+    I.mbCount = state === 'error' ? '!' : '2';
+    return I;
+  }
+
+  function card(k) {
+    const a = A[k], s = ST[a.status];
+    const active = speakerKey() === k || (state === 'idle' && focus === k);
+    const label = a.name + ', ' + (a.env === 'work' ? 'Work' : 'Personal') + ', ' + a.thread + ', ' + s[1];
+    return '<button class="card ' + a.env + (active ? ' active' : '') + (state === 'error' ? ' dim' : '') + '" style="--c:' + a.rgb + '" data-focus="' + k + '" aria-label="' + label + '" aria-pressed="' + active + '">' +
+      '<span class="nm"><i></i>' + a.name + '<small>' + (a.env === 'work' ? 'Work' : 'Pers.') + '</small></span><span class="th">' + a.thread + '</span>' +
+      '<span class="s ' + a.status + '"><b>' + (a.status === 'waiting' ? '' : s[0]) + '</b>' + s[1] + '</span></button>';
+  }
+  function renderAgents() {
+    document.querySelectorAll('[data-agents]').forEach(c => {
+      const w = c.dataset.agents;
+      if (w === 'strip') c.innerHTML = ORDER.slice(0, 3).map(card).join('') + '<span class="strip-div" aria-hidden="true"></span>' + ORDER.slice(3).map(card).join('');
+      else if (w === 'panel') c.innerHTML = '<button class="auto" data-focus="auto"><b>Auto</b>: the host routes what you say</button>' +
+        '<h4>' + envPill('personal') + '</h4><div class="grid">' + ORDER.slice(0, 3).map(card).join('') + '</div>' +
+        '<h4>' + envPill('work') + '</h4><div class="grid">' + ORDER.slice(3).map(card).join('') + '</div>';
+      else c.innerHTML = ['george', 'puck'].map(card).join('');
+    });
+  }
+
+  const tx = [
+    ['you', '10:41', "What's George up to? And did the migration run on staging?"],
+    ['host', '10:41', 'George finished the auth refactor. Here he is.'],
+    ['george', '10:41', LINE.george, '<details><summary><span class="ns">Not spoken</span> · diff · src/auth/session.ts</summary><pre><span class="hunk">@@ -18,7 +18,9 @@ export function issueSession(user)</span>\n<span class="del">-  const token = randomBytes(32).toString("hex");</span>\n<span class="add">+  const token = signToken({</span>\n<span class="add">+    sub: user.id,</span>\n<span class="add">+    iat: Date.now(),</span>\n<span class="add">+  });</span>\n   await sessions.insert({ userId: user.id, token });</pre></details>'],
+    ['you', '10:42', 'More.'],
+    ['george', '10:42', "The token is now a signed payload instead of a random string. Old sessions get rewritten on first use, so nobody is logged out. The migration hasn't run on staging yet.", '<details><summary><span class="ns">Not spoken</span> · 3 file paths</summary><pre>src/auth/session.ts\nsrc/auth/token.ts\nmigrations/20261210_session_token.sql</pre></details>'],
+    ['host', '10:42', 'Want me to ask George to run it on staging?'],
+  ];
+  function renderTx() {
+    document.querySelectorAll('[data-tx]').forEach(ol => {
+      ol.innerHTML = tx.map(([w, t, p, extra]) => {
+        if (w === 'you') return '<li class="you"><div class="who-l">You <time>' + t + '</time></div><p>' + p + '</p></li>';
+        if (w === 'host') return '<li><div class="who-l"><span class="mini" style="--c:' + C.host + '"></span>Host <time>' + t + '</time></div><p>' + p + '</p></li>';
+        const a = A[w];
+        return '<li style="--c:' + a.rgb + '"><div class="who-l"><span class="mini"></span>' + a.name + ' · ' + a.thread + ' ' + envPill(a.env) + '<time>' + t + '</time></div><p>' + p + '</p>' + (extra || '') + '</li>';
+      }).join('');
+    });
+  }
+
+  let lastSig = '';
+  function sync(force) {
+    const I = info();
+    app.dataset.state = state;
+    document.querySelectorAll('[data-b]').forEach(el => { const v = I[el.dataset.b]; if (v !== undefined && el.textContent !== v) el.textContent = v; });
+    document.querySelectorAll('[data-b-html]').forEach(el => { const v = I[el.dataset.bHtml] || ''; if (el.innerHTML !== v) el.innerHTML = v; });
+    document.querySelectorAll('[data-hf]').forEach(b => b.setAttribute('aria-pressed', state === 'handsfree'));
+    document.querySelectorAll('#states button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === state));
+    const sig = state + cyc + focus;
+    if (sig !== lastSig || force) { renderAgents(); lastSig = sig; }
+    document.querySelectorAll('.banner').forEach(b => b.style.setProperty('--bc', A.george.rgb.join(',')));
+    if (RM.matches) { snapR(); drawAll(1.3); }
+  }
+  function setState(s) { state = s; stateAt = performance.now(); sync(); }
+
+  const statesEl = document.getElementById('states');
+  statesEl.innerHTML = STATES.map(([k, l], i) => '<button data-s="' + k + '" aria-pressed="false"><kbd>' + (i + 1) + '</kbd>' + l + '</button>').join('');
+  statesEl.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.s === 'agent') cyc = 0; setState(b.dataset.s); });
+  document.addEventListener('keydown', e => { if (e.target.closest('input,textarea')) return; const n = +e.key; if (n >= 1 && n <= 8 && !e.altKey && !e.metaKey && !e.ctrlKey) { if (n === 5) cyc = 0; setState(STATES[n - 1][0]); } });
+  setInterval(() => { if (state === 'agent') { cyc = (cyc + 1) % CYCLE.length; stateAt = performance.now(); sync(); } }, 4600);
+  setInterval(() => { if (state === 'listening') sync(); }, 150);
+
+  let holding = false, prev = null;
+  function toast() { document.querySelectorAll('[data-toast]').forEach(t => { t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1300); }); }
+  function down() { if (holding || state === 'error') return; holding = true; prev = state; if (state === 'host' || state === 'agent') toast(); setState('listening'); }
+  function up() {
+    if (!holding) return; holding = false;
+    if (state !== 'listening') return;
+    if (prev === 'handsfree') { setState('handsfree'); return; }
+    setState('thinking'); setTimeout(() => { if (state === 'thinking') setState('host'); }, 1400);
+  }
+  document.querySelectorAll('[data-talk]').forEach(b => {
+    b.addEventListener('pointerdown', e => { e.preventDefault(); b.classList.add('down'); down(); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, () => { b.classList.remove('down'); up(); }));
+    b.addEventListener('keydown', e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); down(); } });
+    b.addEventListener('keyup', e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); up(); } });
+  });
+  document.addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && !e.target.closest('button,summary,a,input')) { e.preventDefault(); down(); } });
+  document.addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.closest('button,summary,a,input')) { e.preventDefault(); up(); } });
+  document.addEventListener('click', e => {
+    const f = e.target.closest('[data-focus]');
+    if (f) { focus = (focus === f.dataset.focus) ? 'auto' : f.dataset.focus; if (state !== 'idle') setState('idle'); else sync(true); return; }
+    if (e.target.closest('[data-hf]')) { setState(state === 'handsfree' ? 'idle' : 'handsfree'); return; }
+    if (e.target.closest('[data-banner]')) { cyc = 1; setState('agent'); return; }
+    if (e.target.closest('[data-open-transcript]')) { document.querySelectorAll('[data-sheet]').forEach(s => s.classList.add('open')); return; }
+    if (e.target.closest('[data-close-transcript]')) document.querySelectorAll('[data-sheet]').forEach(s => s.classList.remove('open'));
+  });
+
+  function fit() {
+    document.querySelectorAll('.fit').forEach(w => {
+      const W = +w.dataset.w, H = +w.dataset.h, s = Math.min(1, w.clientWidth / W);
+      w.firstElementChild.style.transform = 'scale(' + s + ')'; w.firstElementChild.style.width = W + 'px';
+      w.style.height = Math.ceil(H * s) + 'px';
+    });
+  }
+  new ResizeObserver(fit).observe(document.body);
+
+  // ---------- orb: ring field of dots (Canvas 2D) ----------
+  const views = [...document.querySelectorAll('[data-orb]')].map(c => {
+    const dpr = Math.min(2, window.devicePixelRatio || 1), w = c.width, h = c.height;
+    c.style.width = w + 'px'; c.style.height = h + 'px'; c.width = w * dpr; c.height = h * dpr;
+    const ctx = c.getContext('2d'); ctx.scale(dpr, dpr); return { ctx, w, h };
+  });
+  const lvlBars = [...document.querySelectorAll('[data-lvl]')];
+  const R = { rgb: C.idle.slice(), rgb2: C.idle.slice(), level: 0, phase: 0, spin: 0, sag: 0, glow: .5 };
+  function voice(t, seed) {
+    const gate = (Math.sin(t * .83 + seed) + Math.sin(t * .37 + seed * 2)) > -0.9 ? 1 : 0.08;
+    const syl = Math.pow(Math.abs(Math.sin(t * 4.6 + seed)), 1.5) * .65 + Math.abs(Math.sin(t * 11.3 + seed * 3 + Math.sin(t * 2.3))) * .35;
+    return Math.min(1, gate * syl * (.8 + .2 * Math.sin(t * 1.7 + seed)));
+  }
+  function targets(t) {
+    const k = speakerKey(), rgb = (A[k] && A[k].rgb) || C[k] || C.idle;
+    let level = .04, speed = .3, glow = .4, rgb2 = rgb, sag = 0;
+    switch (state) {
+      case 'listening': level = voice(t, 1); speed = .9; glow = .5; break;
+      case 'handsfree': level = .1 + .45 * voice(t * .8, 7) * (Math.sin(t * .4) > .2 ? 1 : .1); speed = .6; glow = .45; rgb2 = [47, 122, 67]; break;
+      case 'thinking': level = .2; speed = 1.6; glow = .5; rgb2 = A.george.rgb; break;
+      case 'host': level = voice(t, 3) * .8; speed = .8; glow = .5; break;
+      case 'agent': level = voice(t, 5 + cyc); speed = .9; glow = .7; break;
+      case 'waiting': level = .06; speed = .35; glow = .4 + .35 * (Math.sin(t * 2.4) * .5 + .5); break;
+      case 'error': level = 0; speed = .06; glow = .15; sag = 1; break;
+    }
+    return { rgb, rgb2, level, speed, glow, sag };
+  }
+  const mix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
+  const rgba = (c, a) => 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + a + ')';
+  const RINGS = 7;
+  function drawOrb(v) {
+    const { ctx, w, h } = v, cx = w / 2, cy = h / 2, base = Math.min(w, h) * .43;
+    ctx.clearRect(0, 0, w, h);
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, base * 1.05);
+    g.addColorStop(0, rgba(R.rgb, .18 * R.glow + .04)); g.addColorStop(1, rgba(R.rgb, 0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, base * 1.05, 0, Math.PI * 2); ctx.fill();
+    const P = R.phase;
+    for (let k = 0; k < RINGS; k++) {
+      const f = k / (RINGS - 1);
+      let r0 = base * (.16 + .84 * f);
+      if (state === 'thinking') r0 *= .9 + .1 * Math.sin(P * 4 - k * .9);
+      if (state === 'listening' || state === 'handsfree') r0 *= 1 + R.level * .07 * f;
+      const n = Math.round(10 + k * 12), dir = k % 2 ? 1 : -1;
+      const rot = P * (.22 + .07 * k) * dir + R.spin * (1 - f);
+      const size = (1.3 + 2.6 * (1 - f)) * (1 + R.level * .6);
+      const col = k % 3 === 1 ? mix(R.rgb, R.rgb2, .9) : R.rgb;
+      let alpha = .95 - f * .45;
+      if (state === 'waiting' && k === RINGS - 1) alpha = .25 + .7 * R.glow;
+      ctx.fillStyle = rgba(col, alpha);
+      ctx.beginPath();
+      for (let i = 0; i < n; i++) {
+        const a = i / n * Math.PI * 2 + rot;
+        const wave = Math.sin(a * 3 + P * 2.2 + k * .9) * .6 + Math.sin(a * 5 - P * 1.3 + k) * .4;
+        const r = r0 + R.level * base * .15 * wave * (.35 + f);
+        let x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+        if (R.sag > 0) y += R.sag * (Math.sin(a) * .5 + .5) * f * base * .22;
+        ctx.moveTo(x + size, y); ctx.arc(x, y, size, 0, Math.PI * 2);
+      }
+      ctx.fill();
+    }
+  }
+  function drawAll() {
+    views.forEach(drawOrb);
+    const lv = (state === 'listening' || state === 'handsfree') ? R.level : 0;
+    lvlBars.forEach(b => b.style.transform = 'scaleX(' + lv.toFixed(3) + ')');
+  }
+  function snapR() { const T = targets(1.3); R.rgb = T.rgb.slice(); R.rgb2 = T.rgb2.slice(); R.level = Math.max(.2, T.level); R.glow = T.glow; R.sag = T.sag; }
+
+  let last = performance.now(), running = false;
+  function frame(now) {
+    if (RM.matches) { running = false; return; }
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    const t = now / 1000, T = targets(t);
+    R.rgb = mix(R.rgb, T.rgb, 1 - Math.pow(.03, dt)); R.rgb2 = mix(R.rgb2, T.rgb2, 1 - Math.pow(.03, dt));
+    R.level += (T.level - R.level) * (1 - Math.pow(T.level > R.level ? .0005 : .02, dt));
+    R.glow += (T.glow - R.glow) * (1 - Math.pow(.05, dt));
+    R.sag += (T.sag - R.sag) * (1 - Math.pow(.1, dt));
+    R.phase += dt * T.speed; R.spin += dt * (state === 'thinking' ? 1.8 : .05);
+    drawAll(); requestAnimationFrame(frame);
+  }
+  function start() { if (!running && !RM.matches) { running = true; last = performance.now(); requestAnimationFrame(frame); } }
+  RM.addEventListener('change', () => { if (RM.matches) sync(true); else start(); });
+
+  const hash = location.hash.slice(1).split('+');
+  hash.forEach(h => { if (STATES.some(s => s[0] === h)) state = h; });
+  if (hash.includes('transcript')) document.querySelectorAll('[data-sheet]').forEach(s => s.classList.add('open'));
+  renderTx(); sync(true); fit(); start();
+})();
+</script>
+</body>
+</html>

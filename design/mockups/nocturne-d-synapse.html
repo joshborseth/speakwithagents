@@ -1,0 +1,1186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nocturne · Living Tangle — SpeakWithAgents</title>
+<style>
+  :root {
+    --page-fg: var(--foreground, #ececf0);
+    --page-muted: var(--muted-foreground, #9898a6);
+    --ink: #f6f6fa;
+    --ink-2: #a7a7b6;
+    --ink-3: #6c6c7c;
+    --void: #030305;
+    --glass: rgba(255, 255, 255, 0.048);
+    --glass-2: rgba(255, 255, 255, 0.088);
+    --hair: rgba(255, 255, 255, 0.09);
+    --work: #7daeff;
+    --work-bg: rgba(125, 174, 255, 0.11);
+    --work-line: rgba(125, 174, 255, 0.30);
+    --personal: #f3c892;
+    --personal-bg: rgba(243, 200, 146, 0.10);
+    --personal-line: rgba(243, 200, 146, 0.28);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--page-fg); }
+  button { font: inherit; color: inherit; cursor: pointer; background: none; border: 0; }
+  button:focus-visible, summary:focus-visible { outline: 2px solid var(--work); outline-offset: 2px; }
+
+  /* ---------- page toolbar ---------- */
+  .toolbar {
+    position: sticky; top: 0; z-index: 60;
+    background: rgba(11, 11, 16, 0.92);
+    backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    color: #f0f0f5; border: 1px solid rgba(255,255,255,.10); border-radius: 14px;
+    padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
+    box-shadow: 0 8px 28px rgba(0,0,0,.4);
+  }
+  .crumb { font-size: 13px; color: #9c9cac; display: flex; gap: 8px; align-items: center; margin-right: 4px; }
+  .crumb strong { color: #fff; font-size: 14px; font-weight: 600; letter-spacing: -.01em; }
+  .crumb .badge { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,.08); color: #d8d8e4; }
+  .states { display: flex; flex-wrap: wrap; gap: 5px; }
+  .states button, .tb-btn {
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.10); color: #dcdce6;
+    border-radius: 999px; padding: 5px 10px; font-size: 12.5px; line-height: 1.2; min-height: 30px;
+    transition: background .15s, border-color .15s, color .15s;
+  }
+  .states button:hover, .tb-btn:hover { background: rgba(255,255,255,.10); }
+  .states button[aria-pressed="true"] { background: #f4f4f8; color: #07070a; border-color: #f4f4f8; font-weight: 600; }
+  .states button kbd { font: inherit; opacity: .55; margin-right: 4px; font-size: 11px; }
+  .tb-btn[aria-pressed="true"] { background: rgba(125,174,255,.18); border-color: rgba(125,174,255,.45); color: #dce8ff; }
+
+  .intro { margin: 14px 0 18px; max-width: 720px; }
+  .intro p { margin: 0 0 6px; font-size: 13.5px; line-height: 1.55; color: var(--page-muted); }
+  .intro p strong { color: var(--page-fg); font-weight: 600; }
+
+  .stage { display: flex; flex-wrap: wrap; gap: 26px; align-items: flex-start; justify-content: center; }
+  .col-phone { flex: 0 1 412px; min-width: 0; }
+  .col-mac { flex: 1 1 520px; min-width: 0; max-width: 900px; display: flex; flex-direction: column; gap: 22px; }
+  .cap { font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: var(--page-muted); margin: 0 0 8px; }
+  .fit { width: 100%; position: relative; overflow: hidden; }
+  .fit > .fit-inner { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+
+  /* ---------- iPhone frame ---------- */
+  .phone {
+    width: 390px; height: 844px; border-radius: 54px; background: #000; position: relative; margin: 11px;
+    box-shadow: 0 0 0 1.5px #2e2e36, 0 0 0 8px #0c0c10, 0 0 0 9.5px #383842, 0 28px 64px rgba(0,0,0,.55);
+  }
+  .screen {
+    position: absolute; inset: 0; border-radius: 54px; overflow: hidden;
+    background: var(--void); color: var(--ink);
+  }
+  .screen::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(88% 54% at 50% 40%, rgba(var(--tint, 178,194,255), .14), transparent 60%);
+    transition: background .65s ease;
+  }
+  .island { position: absolute; top: 11px; left: 50%; width: 120px; height: 35px; margin-left: -60px; background: #000; border-radius: 20px; z-index: 30; }
+  .sb { position: absolute; top: 0; left: 0; right: 0; height: 52px; display: flex; justify-content: space-between; align-items: center; padding: 0 32px 0 36px; font-size: 15px; font-weight: 600; z-index: 20; letter-spacing: -.01em; }
+  .home-ind { position: absolute; bottom: 8px; left: 50%; width: 134px; margin-left: -67px; height: 5px; border-radius: 3px; background: rgba(255,255,255,.78); z-index: 45; }
+
+  /* Top centered agent capsule */
+  .capsule-wrap {
+    position: absolute; top: 64px; left: 20px; right: 20px; z-index: 12;
+    display: flex; justify-content: center;
+  }
+  .agent-capsule {
+    display: inline-flex; align-items: center; gap: 9px;
+    height: 38px; padding: 0 14px 0 12px; border-radius: 999px;
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.11);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    font-size: 13px; font-weight: 550; color: var(--ink);
+    transition: background .18s, border-color .18s;
+  }
+  .agent-capsule:hover { background: rgba(255,255,255,.09); border-color: rgba(255,255,255,.20); }
+  .agent-capsule[aria-expanded="true"] { background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.24); }
+  .cap-dots { display: inline-flex; align-items: center; gap: 3px; }
+  .cap-dots i { width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--dc)); opacity: .85; display: block; }
+  .cap-dots i.work { border-radius: 1.5px; }
+  .cap-dots i.wait { box-shadow: 0 0 0 1.5px #030305, 0 0 0 2.6px rgba(255,255,255,.88); opacity: 1; }
+  .cap-sep { width: 1px; height: 14px; background: rgba(255,255,255,.14); }
+  .cap-wait { font-size: 11px; font-weight: 650; padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,.92); color: #07070a; }
+  .cap-chev { color: var(--ink-3); transition: transform .2s; }
+  .agent-capsule[aria-expanded="true"] .cap-chev { transform: rotate(180deg); color: var(--ink); }
+
+  .agents-scrim {
+    position: absolute; inset: 0; z-index: 16;
+    background: rgba(0,0,0,.58); opacity: 0; pointer-events: none; transition: opacity .25s;
+  }
+  .agents-scrim.open { opacity: 1; pointer-events: auto; }
+  .agents-pop {
+    position: absolute; top: 112px; left: 16px; right: 16px; z-index: 18;
+    background: rgba(12, 12, 18, 0.96); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(255,255,255,.13); border-radius: 24px; padding: 12px;
+    box-shadow: 0 24px 60px rgba(0,0,0,.74);
+    transform: translateY(-10px) scale(.98); opacity: 0; pointer-events: none;
+    transition: transform .26s cubic-bezier(.2,.9,.2,1), opacity .22s;
+  }
+  .agents-pop.open { transform: none; opacity: 1; pointer-events: auto; }
+
+  /* Tight Living Tangle Canvas */
+  .orb { position: absolute; display: block; pointer-events: none; }
+  .phone .orb { top: 132px; left: 10px; width: 370px; height: 370px; }
+
+  /* Identity & live caption */
+  .who { position: absolute; left: 28px; right: 28px; text-align: center; display: flex; flex-direction: column; align-items: center; }
+  .phone .who { top: 512px; }
+  .state-line {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-size: 11px; font-weight: 600; letter-spacing: .10em; text-transform: uppercase;
+    color: var(--ink-2); margin-bottom: 6px;
+  }
+  .state-line .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: rgb(var(--tint, 178,194,255));
+    box-shadow: 0 0 10px rgba(var(--tint, 178,194,255), .9);
+  }
+  .who-row { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+  .who-name { font-size: 25px; font-weight: 600; letter-spacing: -.025em; color: var(--ink); }
+  .who-meta { font-size: 13px; color: var(--ink-3); margin-top: 3px; }
+  .tag { font-size: 10px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; padding: 2px 7px; border-radius: 5px; border: 1px solid; }
+  .tag.work { color: var(--work); border-color: var(--work-line); background: var(--work-bg); }
+  .tag.personal { color: var(--personal); border-color: var(--personal-line); background: var(--personal-bg); border-radius: 999px; }
+
+  .caption {
+    position: absolute; left: 32px; right: 32px; text-align: center;
+    font-size: 16.5px; line-height: 1.5; font-weight: 420; color: rgba(244,244,250,.92);
+    margin: 0; letter-spacing: -.008em;
+  }
+  .phone .caption { top: 610px; height: 82px; overflow: hidden; }
+  .caption .sub-hint { display: block; font-size: 12px; color: var(--ink-3); margin-top: 6px; }
+
+  /* Unified floating glass pill dock */
+  .dock-bar {
+    position: absolute; left: 50%; transform: translateX(-50%); z-index: 10;
+    display: flex; align-items: center; gap: 8px; padding: 7px;
+    border-radius: 999px;
+    background: rgba(16, 16, 23, 0.86); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(255,255,255,.11);
+    box-shadow: 0 16px 40px rgba(0,0,0,.6);
+  }
+  .phone .dock-bar { bottom: 38px; }
+  .mac .dock-bar { bottom: 26px; }
+
+  .dock-icon {
+    width: 48px; height: 48px; border-radius: 50%;
+    display: grid; place-items: center; color: var(--ink-2);
+    background: rgba(255,255,255,.04); border: 1px solid transparent;
+    transition: background .16s, color .16s;
+  }
+  .dock-icon:hover { background: rgba(255,255,255,.09); color: var(--ink); }
+  .dock-icon[aria-pressed="true"] { background: #f6f6fa; color: #050508; }
+
+  .talk-pill {
+    height: 48px; min-width: 180px; padding: 0 22px; border-radius: 999px;
+    background: linear-gradient(180deg, #ffffff 0%, #e7e7ef 100%);
+    color: #060609; font-size: 14px; font-weight: 600; letter-spacing: -.01em;
+    display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+    white-space: nowrap;
+    transition: transform .15s cubic-bezier(.2,.8,.2,1), box-shadow .2s, background .2s;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .mac .talk-pill { min-width: 224px; }
+  .talk-pill kbd {
+    font: 600 11px ui-monospace, Menlo, monospace; padding: 3px 7px; border-radius: 6px;
+    background: rgba(0,0,0,.10); border: 1px solid rgba(0,0,0,.14); white-space: nowrap;
+  }
+  [data-state="listening"] .talk-pill, .talk-pill.down {
+    transform: scale(.96);
+    box-shadow: 0 0 0 6px rgba(var(--tint, 190,220,255), .22), 0 0 28px rgba(var(--tint, 190,220,255), .35);
+  }
+  [data-state="handsfree"] .talk-pill {
+    background: rgba(255,255,255,.09); color: var(--ink);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.32);
+  }
+  [data-state="handsfree"] .talk-pill kbd, [data-state="error"] .talk-pill kbd { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.16); }
+  [data-state="error"] .talk-pill { background: rgba(255,255,255,.08); color: var(--ink-3); }
+
+  /* banner & offline */
+  .banner {
+    position: absolute; top: 58px; left: 14px; right: 14px; z-index: 25;
+    display: flex; align-items: center; gap: 11px; padding: 11px 12px 11px 13px;
+    background: rgba(16, 16, 24, 0.94); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+    border: 1px solid rgba(var(--bc, 255,146,84), .44); border-radius: 20px; text-align: left;
+    box-shadow: 0 16px 40px rgba(0,0,0,.65);
+    transform: translateY(-150%); opacity: 0;
+    transition: transform .42s cubic-bezier(.2,.9,.2,1.06), opacity .28s;
+  }
+  [data-state="waiting"] .banner { transform: none; opacity: 1; }
+  .banner .b-dot {
+    width: 34px; height: 34px; border-radius: 11px; flex: none; display: grid; place-items: center;
+    background: rgba(var(--bc, 255,146,84), .18); border: 1px solid rgba(var(--bc, 255,146,84), .55);
+    color: rgb(var(--bc, 255,146,84)); font-weight: 700; font-size: 14px;
+  }
+  .banner b { display: block; font-size: 13.5px; font-weight: 600; color: var(--ink); }
+  .banner .sub { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); margin-top: 2px; }
+  .banner .go { margin-left: auto; font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 999px; background: #f6f6fa; color: #060609; flex: none; }
+
+  .offline {
+    position: absolute; top: 58px; left: 14px; right: 14px; z-index: 25;
+    padding: 11px 14px; border-radius: 18px;
+    background: rgba(38, 14, 18, 0.94); backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 92, 108, 0.36); color: #ffd4d8;
+    font-size: 12.5px; display: none; gap: 10px; align-items: center;
+  }
+  [data-state="error"] .offline { display: flex; }
+  .toast {
+    position: absolute; left: 50%; top: 116px; transform: translateX(-50%);
+    background: rgba(246,246,250,.95); color: #060609;
+    font-size: 11.5px; font-weight: 650; padding: 5px 12px; border-radius: 999px;
+    opacity: 0; transition: opacity .2s; z-index: 26; pointer-events: none;
+  }
+  .toast.show { opacity: 1; }
+
+  /* shared agent rows */
+  .side-auto {
+    width: 100%; text-align: left; padding: 9px 10px; border-radius: 11px;
+    background: var(--glass); border: 1px solid var(--hair);
+    font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 8px;
+    margin-bottom: 6px; transition: background .15s, border-color .15s;
+  }
+  .side-auto:hover { background: var(--glass-2); }
+  .side-auto.active { background: rgba(255,255,255,.10); border-color: rgba(255,255,255,.24); color: var(--ink); }
+  .side-auto b { color: var(--ink); font-weight: 600; }
+
+  .sec-h {
+    margin: 9px 8px 4px; font-size: 10px; font-weight: 600; letter-spacing: .12em;
+    text-transform: uppercase; color: var(--ink-3); display: flex; align-items: center; gap: 6px;
+  }
+  .sec-h i { width: 6px; height: 6px; display: inline-block; border: 1.3px solid currentColor; border-radius: 50%; }
+  .sec-h.personal { color: var(--personal); }
+  .sec-h.work { color: var(--work); }
+  .sec-h.work i { border-radius: 1.5px; background: currentColor; }
+
+  .row {
+    display: grid; grid-template-columns: 26px minmax(0,1fr) auto; gap: 1px 10px; align-items: center;
+    width: 100%; text-align: left; padding: 7px 8px; border-radius: 10px;
+    border: 1px solid transparent; transition: background .15s, border-color .15s;
+  }
+  .row:hover { background: rgba(255,255,255,.045); }
+  .row .g-node {
+    width: 24px; height: 24px; border-radius: 50%; grid-row: span 2;
+    background: radial-gradient(circle at 50% 45%, rgba(var(--c), .32), rgba(var(--c), .06) 72%);
+    border: 1.5px solid rgba(var(--c), .62);
+    display: grid; place-items: center; font-size: 10.5px; font-weight: 650; color: rgba(255,255,255,.92);
+  }
+  .row .g-node.work { border-radius: 7px; }
+  .row b { font-size: 13px; font-weight: 550; grid-column: 2; color: var(--ink); }
+  .row .th { font-size: 11px; color: var(--ink-3); grid-column: 2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .st-pill {
+    grid-column: 3; grid-row: 1 / span 2; font-size: 10.5px; font-weight: 550;
+    color: var(--ink-2); padding: 2px 7px; border-radius: 999px;
+    background: rgba(255,255,255,.04); border: 1px solid rgba(255,255,255,.07); white-space: nowrap;
+  }
+  .row .st-pill.waiting { background: rgba(255,255,255,.92); color: #060609; border-color: transparent; font-weight: 650; }
+  .row .st-pill.error { background: rgba(255,92,108,.16); color: #ff8e99; border-color: rgba(255,92,108,.35); }
+  .row .st-pill.done { color: #8ae5a6; border-color: rgba(138,229,166,.22); background: rgba(138,229,166,.06); }
+  .row.active { background: rgba(255,255,255,.075); border-color: rgba(var(--c), .42); }
+  .row.active .g-node { border-color: rgb(var(--c)); box-shadow: 0 0 12px rgba(var(--c), .45); }
+
+  /* transcript sheet & Mac drawer */
+  .sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 700px; z-index: 35;
+    background: rgba(11, 11, 16, 0.96); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+    border-top: 1px solid rgba(255,255,255,.11); border-radius: 30px 30px 0 0;
+    transform: translateY(104%); transition: transform .42s cubic-bezier(.2,.9,.2,1);
+    display: flex; flex-direction: column;
+  }
+  .sheet.open { transform: none; box-shadow: 0 -24px 60px rgba(0,0,0,.72); }
+  .grab { width: 38px; height: 4px; border-radius: 3px; background: rgba(255,255,255,.22); margin: 9px auto 0; }
+  .sheet-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 20px 10px; border-bottom: 1px solid rgba(255,255,255,.06); }
+  .sheet-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+  .sheet-head button { background: var(--glass); border: 1px solid var(--hair); border-radius: 999px; padding: 5px 13px; font-size: 12.5px; color: var(--ink); }
+  .tx { list-style: none; margin: 0; padding: 14px 18px 40px; overflow: auto; flex: 1; }
+  .tx li { margin: 0 0 18px; }
+  .tx .who-l { font-size: 11.5px; color: var(--ink-2); display: flex; gap: 6px; align-items: center; margin-bottom: 5px; }
+  .tx .who-l time { margin-left: auto; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+  .tx p { margin: 0; font-size: 14px; line-height: 1.5; color: rgba(244,244,250,.92); }
+  .tx .you p { background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.08); padding: 9px 13px; border-radius: 16px 16px 4px 16px; margin-left: 44px; }
+  .tx .you .who-l { justify-content: flex-end; }
+  .tx .agent p { border-left: 2px solid rgba(var(--c), .75); padding-left: 11px; }
+  .mini { width: 9px; height: 9px; display: inline-block; border-radius: 50%; background: rgb(var(--c)); box-shadow: 0 0 8px rgba(var(--c), .7); }
+  .mini.work { border-radius: 2.5px; }
+  details { margin-top: 8px; background: rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.08); border-radius: 12px; }
+  summary { cursor: pointer; padding: 8px 11px; font-size: 11.5px; color: var(--ink-2); list-style: none; display: flex; gap: 7px; align-items: center; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "▸"; color: var(--ink-3); }
+  details[open] summary::before { content: "▾"; }
+  summary .ns { font-weight: 600; color: var(--ink); }
+  pre { margin: 0; padding: 4px 12px 12px; font: 11.5px/1.55 ui-monospace, "SF Mono", Menlo, monospace; color: #d8d8e4; overflow-x: auto; }
+  pre .add { color: #8ff0a8; } pre .del { color: #ffa3a8; } pre .hunk { color: #9fb4ff; }
+
+  /* ---------- Mac window ---------- */
+  .mac {
+    width: 900px; height: 600px; border-radius: 14px; overflow: hidden;
+    background: var(--void); color: var(--ink); position: relative;
+    box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 28px 64px rgba(0,0,0,.55);
+  }
+  .mac::before {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(64% 66% at 64% 40%, rgba(var(--tint, 178,194,255), .13), transparent 64%);
+    transition: background .65s ease;
+  }
+  .titlebar {
+    height: 40px; display: flex; align-items: center; padding: 0 14px; gap: 8px;
+    background: rgba(10,10,15,.85); border-bottom: 1px solid rgba(255,255,255,.07);
+    position: relative; z-index: 5;
+  }
+  .lights { display: flex; gap: 8px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; }
+  .lights i:nth-child(2) { background: #febc2e; }
+  .lights i:nth-child(3) { background: #28c840; }
+  .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; font-size: 12.5px; font-weight: 550; color: var(--ink-2); pointer-events: none; }
+  .env-pill {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 10px 0 8px;
+    border-radius: 999px; background: var(--glass); border: 1px solid var(--hair);
+    font-size: 11.5px; font-weight: 500; color: var(--ink);
+  }
+  .env-pill .shape { width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--personal); }
+  [data-env="work"] .env-pill { background: var(--work-bg); border-color: var(--work-line); color: #dce8ff; }
+  [data-env="work"] .env-pill .shape { border-radius: 2px; border-color: var(--work); background: var(--work); }
+  [data-env="both"] .env-pill .shape { border: 0; border-radius: 50%; background: linear-gradient(90deg, var(--personal) 50%, var(--work) 50%); }
+  [data-env="off"] .env-pill .shape { border-color: #777788; border-style: dashed; }
+
+  .mac-body { position: absolute; top: 40px; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: 244px 1fr; }
+  .side { background: rgba(9, 9, 13, 0.86); border-right: 1px solid rgba(255,255,255,.07); padding: 12px 10px; position: relative; z-index: 4; }
+  .mac-main { position: relative; overflow: hidden; }
+  .mac .orb { top: 0px; left: 50%; margin-left: -152px; width: 304px; height: 304px; }
+  .mac .who { top: 282px; }
+  .mac .caption { top: 376px; left: 64px; right: 64px; height: 54px; font-size: 15.5px; overflow: hidden; }
+  .mac .banner { left: auto; right: 16px; top: 14px; width: 332px; }
+  .mac .offline { left: auto; right: 16px; top: 14px; width: 332px; }
+  .mac .toast { top: 18px; }
+  .mac-drawer {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 340px; z-index: 30;
+    background: rgba(11, 11, 16, 0.96); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+    border-left: 1px solid rgba(255,255,255,.10);
+    display: flex; flex-direction: column;
+    transform: translateX(104%); transition: transform .36s cubic-bezier(.2,.9,.2,1);
+  }
+  .mac-drawer.open { transform: none; box-shadow: -20px 0 50px rgba(0,0,0,.6); }
+
+  /* ---------- menu bar + popover ---------- */
+  .mb-wrap { width: 460px; }
+  .menubar {
+    height: 28px; background: rgba(24,24,32,.92); color: #ececf2;
+    border-radius: 9px 9px 0 0; border: 1px solid rgba(255,255,255,.08); border-bottom: 0;
+    display: flex; justify-content: flex-end; align-items: center; gap: 16px; padding: 0 12px; font-size: 12.5px;
+  }
+  .mb-icon { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.12); }
+  .mb-icon b { font-size: 10.5px; background: #f6f6fa; color: #060609; border-radius: 8px; padding: 0 5px; line-height: 15px; }
+  .pop {
+    margin: 6px 0 0 auto; margin-right: 54px; width: 320px;
+    background: rgba(12, 12, 18, 0.96); color: var(--ink);
+    border: 1px solid rgba(255,255,255,.12); border-radius: 14px; padding: 12px;
+    box-shadow: 0 18px 46px rgba(0,0,0,.55);
+  }
+  .pop-h { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; margin-bottom: 8px; padding: 0 4px; }
+  .pop-h span { font-weight: 500; color: var(--ink-2); font-size: 11.5px; }
+  .pop .row { padding: 6px; }
+  .pop-sep { height: 1px; background: rgba(255,255,255,.08); margin: 8px 0; }
+  .pop-line { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; padding: 5px 6px; color: var(--ink-2); }
+  .pop-line span { color: var(--ink); }
+  .pop-line kbd { font: 600 11px ui-monospace, Menlo, monospace; padding: 2px 6px; border-radius: 5px; border: 1px solid rgba(255,255,255,.15); color: var(--ink); background: rgba(255,255,255,.04); }
+  .switch { width: 36px; height: 20px; border-radius: 999px; background: rgba(255,255,255,.14); position: relative; transition: background .18s; }
+  .switch::after { content: ""; position: absolute; top: 2.5px; left: 2.5px; width: 15px; height: 15px; border-radius: 50%; background: #d4d4df; transition: left .18s, background .18s; }
+  .switch[aria-pressed="true"] { background: #f6f6fa; }
+  .switch[aria-pressed="true"]::after { left: 18.5px; background: #060609; }
+
+  .notes { font-size: 12.5px; line-height: 1.55; color: var(--page-muted); margin: 0; padding-left: 16px; }
+  .notes li { margin-bottom: 4px; }
+  .notes b { color: var(--page-fg); font-weight: 600; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div id="app" data-state="idle" data-env="both">
+
+<div class="toolbar" role="group" aria-label="Mockup controls">
+  <div class="crumb"><strong>Nocturne · Living Tangle</strong><span class="badge">Dense nervous-system core</span></div>
+  <div class="states" id="states"></div>
+  <button class="tb-btn" data-toggle-agents aria-pressed="false">Agents menu</button>
+  <button class="tb-btn" data-toggle-transcript aria-pressed="false">Transcript</button>
+</div>
+
+<div class="intro">
+  <p><strong>Nocturne · Living Tangle:</strong> pulled tight into a dense, tangled ball of writhing nerve fibers, dark organic crevices, and a breathing shadowy core that occasionally <strong>twitches</strong> as if noticing you. Try <b>2 Listening</b> (contracts &amp; bristles), <b>3 Thinking</b> (violent synaptic storm), <b>5 Agent</b> (convulses with voice), and <b>6 Waiting</b> (double-beat heartbeat).</p>
+</div>
+
+<div class="stage">
+  <section class="col-phone" aria-label="iPhone">
+    <p class="cap">iPhone · 390 × 844</p>
+    <div class="fit" data-w="412" data-h="874"><div class="fit-inner">
+    <div class="phone"><div class="screen frame">
+      <div class="island"></div>
+      <div class="sb"><span>9:41</span><svg width="70" height="13" viewBox="0 0 72 14" fill="currentColor" aria-hidden="true"><rect x="0" y="8" width="3" height="5" rx="1"/><rect x="5" y="6" width="3" height="7" rx="1"/><rect x="10" y="3" width="3" height="10" rx="1"/><rect x="15" y="0" width="3" height="13" rx="1"/><path d="M30 4a10 10 0 0 1 14 0l-1.6 1.6a7.7 7.7 0 0 0-10.8 0zM33 7.2a5.5 5.5 0 0 1 8 0L37 11z"/><rect x="48" y="1" width="21" height="12" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="50" y="3" width="15" height="8" rx="2"/></svg></div>
+
+      <button class="banner" data-banner aria-label="George has a question. Tap to listen.">
+        <span class="b-dot">G</span>
+        <span><b>George has a question</b><span class="sub"><span class="tag work">Work</span> Auth refactor</span></span>
+        <span class="go">Listen</span>
+      </button>
+      <div class="offline" role="status"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 8a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M3 3l18 18"/></svg><span><b>Offline.</b> Dev server unreachable. Retrying…</span></div>
+      <div class="toast" data-toast>Playback cut</div>
+
+      <div class="capsule-wrap">
+        <button class="agent-capsule" data-toggle-agents aria-expanded="false">
+          <span class="cap-dots" data-cap-dots aria-hidden="true"></span>
+          <span data-b="capsuleText"></span>
+          <span class="cap-sep" aria-hidden="true"></span>
+          <span class="cap-wait" data-b="waitBadge"></span>
+          <svg class="cap-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+      </div>
+
+      <div class="agents-scrim" data-close-agents></div>
+      <div class="agents-pop" data-agents-pop role="dialog" aria-label="Choose agent">
+        <button class="side-auto active" data-focus="auto">
+          <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="#cfd8ff" stroke-width="1.3"><circle cx="10" cy="10" r="6.5" opacity=".45"/><path d="M5 11c2-5 8-6 10-1s-4 7-9 4 1-9 7-6" opacity=".9"/></svg>
+          <span><b>Auto</b> · Host routes to the right agent</span>
+        </button>
+        <div data-agents="phone-pop"></div>
+      </div>
+
+      <canvas class="orb" data-orb width="370" height="370"></canvas>
+
+      <div class="who">
+        <div class="state-line"><span class="dot"></span><span data-b="status"></span></div>
+        <div class="who-row"><span class="who-name" data-b="name"></span><span data-b-html="tag"></span></div>
+        <div class="who-meta" data-b="meta"></div>
+      </div>
+
+      <p class="caption" data-b-html="captionHtml" aria-live="polite"></p>
+
+      <div class="dock-bar">
+        <button class="dock-icon" data-hf aria-pressed="false" aria-label="Hands-free" title="Hands-free">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4"/></svg>
+        </button>
+        <button class="talk-pill" data-talk aria-label="Hold to talk">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><rect x="8.5" y="2.5" width="7" height="12" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M12 18v3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+          <span data-b="talkLabel"></span>
+        </button>
+        <button class="dock-icon" data-toggle-transcript aria-pressed="false" aria-label="Transcript" title="Transcript">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
+        </button>
+      </div>
+
+      <div class="sheet" data-sheet role="dialog" aria-label="Transcript">
+        <div class="grab"></div>
+        <div class="sheet-head"><h3>Transcript</h3><button data-close-transcript>Done</button></div>
+        <ol class="tx" data-tx></ol>
+      </div>
+      <div class="home-ind"></div>
+    </div></div>
+    </div></div>
+  </section>
+
+  <div class="col-mac">
+    <section aria-label="Mac window">
+      <p class="cap">Mac window · 900 × 600</p>
+      <div class="fit" data-w="900" data-h="600"><div class="fit-inner">
+      <div class="mac frame">
+        <div class="titlebar">
+          <div class="lights"><i></i><i></i><i></i></div>
+          <div class="title">SpeakWithAgents</div>
+          <div class="env-pill"><span class="shape" aria-hidden="true"></span><span data-b="env"></span></div>
+        </div>
+        <div class="mac-body">
+          <aside class="side">
+            <button class="side-auto active" data-focus="auto">
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="#cfd8ff" stroke-width="1.3"><circle cx="10" cy="10" r="6.5" opacity=".45"/><path d="M5 11c2-5 8-6 10-1s-4 7-9 4 1-9 7-6" opacity=".9"/></svg>
+              <span><b>Auto</b> · Host routes</span>
+            </button>
+            <div data-agents="mac"></div>
+          </aside>
+          <div class="mac-main">
+            <button class="banner" data-banner aria-label="George has a question. Click to listen.">
+              <span class="b-dot">G</span>
+              <span><b>George has a question</b><span class="sub"><span class="tag work">Work</span> Auth refactor</span></span>
+              <span class="go">Listen</span>
+            </button>
+            <div class="offline" role="status"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 8a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M3 3l18 18"/></svg><span><b>Offline.</b> Dev server unreachable. Retrying…</span></div>
+            <div class="toast" data-toast>Playback cut</div>
+
+            <canvas class="orb" data-orb width="304" height="304"></canvas>
+            <div class="who">
+              <div class="state-line"><span class="dot"></span><span data-b="status"></span></div>
+              <div class="who-row"><span class="who-name" data-b="name"></span><span data-b-html="tag"></span></div>
+              <div class="who-meta" data-b="meta"></div>
+            </div>
+            <p class="caption" data-b-html="captionHtml"></p>
+
+            <div class="dock-bar">
+              <button class="dock-icon" data-hf aria-pressed="false" aria-label="Hands-free" title="Hands-free">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v18M8 7v10M16 7v10M4 10v4M20 10v4"/></svg>
+              </button>
+              <button class="talk-pill" data-talk aria-label="Hold to talk">
+                <span data-b="talkLabel"></span><kbd>⌥ Space</kbd>
+              </button>
+              <button class="dock-icon" data-toggle-transcript aria-pressed="false" aria-label="Transcript" title="Transcript">
+                <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 6h16M4 12h12M4 18h8"/></svg>
+              </button>
+            </div>
+
+            <div class="mac-drawer" data-sheet role="dialog" aria-label="Transcript">
+              <div class="sheet-head"><h3>Transcript</h3><button data-close-transcript>Close</button></div>
+              <ol class="tx" data-tx></ol>
+            </div>
+          </div>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <section aria-label="Mac menu-bar popover">
+      <p class="cap">Menu-bar icon and popover</p>
+      <div class="fit" data-w="460" data-h="310"><div class="fit-inner">
+      <div class="mb-wrap">
+        <div class="menubar">
+          <span class="mb-icon">
+            <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="rgb(var(--tint,178,194,255))" stroke-width="1.5"><circle cx="10" cy="10" r="6.5" opacity=".5"/><path d="M4.8 11.2c2.2-5.4 8.2-6.2 10.4-1s-4.2 7.2-9.2 4.1 1.1-9.2 7.2-6.1"/></svg>
+            <b data-b="mbCount"></b>
+          </span>
+          <span>Wi-Fi</span><span>Thu 10:42</span>
+        </div>
+        <div class="pop">
+          <div class="pop-h">SpeakWithAgents <span data-b="status"></span></div>
+          <div data-agents="pop"></div>
+          <div class="pop-sep"></div>
+          <div class="pop-line"><span>Hold to talk</span><kbd>⌥ Space</kbd></div>
+          <div class="pop-line"><span>Hands-free</span><button class="switch" data-hf aria-pressed="false" aria-label="Hands-free"></button></div>
+          <div class="pop-line"><span>Open window</span><kbd>⌘ O</kbd></div>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <ul class="notes">
+      <li><b>Tighter &amp; uncanny:</b> ~96 tightly packed neural anchor nodes + 32 coiled writhing filament loops + a shadowy breathing inner core that subtly shifts toward you and fires involuntary localized nerve twitches.</li>
+      <li><b>Alive across states:</b> heavy breathing in Idle, tight bristling focus in Listening, chaotic synaptic storms in Thinking, syllable-driven vascular pulses when an Agent speaks, and a lub-dub heartbeat in Waiting.</li>
+    </ul>
+  </div>
+</div>
+</div>
+
+<script>
+(() => {
+  const RM = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const A = {
+    heart:   { name: 'Heart',   env: 'personal', thread: 'Blog image pipeline',  status: 'done',    rgb: [242, 92, 138] },
+    bella:   { name: 'Bella',   env: 'personal', thread: 'Recipe app onboarding', status: 'working', rgb: [245, 174, 82] },
+    puck:    { name: 'Puck',    env: 'personal', thread: 'Home dashboard tiles',  status: 'waiting', rgb: [104, 220, 148] },
+    michael: { name: 'Michael', env: 'work',     thread: 'Billing webhook fix',   status: 'working', rgb: [82, 198, 248] },
+    emma:    { name: 'Emma',    env: 'work',     thread: 'SSO login redirect',    status: 'error',   rgb: [176, 136, 255] },
+    george:  { name: 'George',  env: 'work',     thread: 'Auth refactor',         status: 'waiting', rgb: [255, 128, 68] },
+  };
+  const C = { host: [188, 198, 248], you: [220, 238, 255], off: [104, 106, 118], idle: [176, 188, 236] };
+  const ORDER = ['heart', 'bella', 'puck', 'michael', 'emma', 'george'];
+  const CYCLE = ['heart', 'george', 'michael'];
+  const LINE = {
+    heart: 'The image pipeline is done. Thumbnails now generate in the background, and uploads are twice as fast.',
+    george: 'The auth refactor is done. All forty-two tests pass, though I changed the session token format — want to review before I merge?',
+    michael: 'Found the webhook bug: retries were creating duplicate invoices. Added an idempotency key and tests are running now.',
+  };
+  const LISTEN = 'Ask George whether the migration ran on staging';
+  const ST = { working: ['◐', 'Working'], waiting: ['?', 'Waiting'], done: ['✓', 'Done'], error: ['!', 'Error'] };
+  const STATES = [['idle', 'Idle'], ['listening', 'Listening'], ['thinking', 'Thinking'], ['host', 'Host'], ['agent', 'Agent'], ['waiting', 'Waiting'], ['handsfree', 'Hands-free'], ['error', 'Offline']];
+
+  let state = 'idle', cyc = 0, focus = 'auto', stateAt = performance.now(), txOpen = false, agentsOpen = false;
+  const app = document.getElementById('app');
+
+  function speakerKey() {
+    switch (state) {
+      case 'listening': case 'handsfree': return 'you';
+      case 'thinking': case 'host': return 'host';
+      case 'agent': return CYCLE[cyc];
+      case 'waiting': return 'george';
+      case 'error': return 'off';
+      default: return focus === 'auto' ? 'idle' : focus;
+    }
+  }
+  const tagHTML = (env) => env === 'work' ? '<span class="tag work">Work</span>' : env === 'personal' ? '<span class="tag personal">Personal</span>' : '';
+
+  function info() {
+    const k = speakerKey(), a = A[k];
+    const elapsed = performance.now() - stateAt;
+    const words = LISTEN.split(' ');
+    const n = RM.matches ? words.length : Math.min(words.length, 1 + Math.floor(elapsed / 280));
+    const I = {
+      idle:      { status: 'Ready', name: focus === 'auto' ? 'Host' : a.name, meta: focus === 'auto' ? 'Routes you to the right agent' : a.thread,
+                   caption: focus === 'auto' ? 'Hold to talk. The host routes it.' : 'Hold to talk directly to ' + a.name + '.' },
+      listening: { status: 'Listening', name: 'You', meta: focus === 'auto' ? 'Auto routing' : 'To ' + A[focus].name,
+                   caption: '“' + words.slice(0, n).join(' ') + (n < words.length ? '…' : '”') },
+      thinking:  { status: 'Thinking', name: 'Host', meta: 'Routing across threads', caption: 'Routing to George · Auth refactor' },
+      host:      { status: 'Speaking', name: 'Host', meta: 'Update ready', caption: 'George finished the auth refactor. Want his summary?' },
+      agent:     { status: 'Speaking', name: a && a.name, meta: a && a.thread, caption: LINE[k], hint: 'Say “more” for detail' },
+      waiting:   { status: 'Needs input', name: 'George', meta: 'Auth refactor', caption: 'Tap the banner above to hear George.' },
+      handsfree: { status: 'Open mic', name: 'Listening', meta: 'Hands-free active', caption: 'Speak naturally. Updates play automatically.' },
+      error:     { status: 'Offline', name: 'Disconnected', meta: 'Dev server unreachable', caption: 'Retrying connection in 5s…' },
+    }[state];
+    const env = state === 'error' ? 'off' : a ? a.env : 'both';
+    I.env = { personal: 'Personal', work: 'Work', both: 'Personal + Work', off: 'Offline' }[env];
+    I.envKey = env;
+    I.tag = a ? tagHTML(a.env) : '';
+    I.capsuleText = focus === 'auto' ? 'All agents' : A[focus].name + ' · ' + (A[focus].env === 'work' ? 'Work' : 'Personal');
+    I.waitBadge = state === 'error' ? 'Offline' : '2 waiting';
+    I.captionHtml = I.caption + (I.hint ? '<span class="sub-hint">' + I.hint + '</span>' : '');
+    I.talkLabel = state === 'listening' ? 'Release to send' : state === 'error' ? 'Offline' : state === 'handsfree' ? 'Mic open' : (state === 'host' || state === 'agent') ? 'Hold to interrupt' : 'Hold to talk';
+    I.mbCount = state === 'error' ? '!' : '2';
+    return I;
+  }
+
+  function rowHTML(k) {
+    const a = A[k], s = ST[a.status];
+    const active = speakerKey() === k || (state === 'idle' && focus === k);
+    return '<button class="row' + (active ? ' active' : '') + '" style="--c:' + a.rgb + '" data-focus="' + k + '">' +
+      '<span class="g-node ' + a.env + '">' + a.name[0] + '</span>' +
+      '<b>' + a.name + '</b>' +
+      '<span class="st-pill ' + a.status + '">' + s[1] + '</span>' +
+      '<span class="th">' + a.thread + '</span></button>';
+  }
+
+  function renderAgents() {
+    document.querySelectorAll('[data-cap-dots]').forEach(el => {
+      el.innerHTML = ORDER.map(k => {
+        const a = A[k];
+        return '<i class="' + a.env + (a.status === 'waiting' ? ' wait' : '') + '" style="--dc:' + a.rgb + '"></i>';
+      }).join('');
+    });
+    document.querySelectorAll('[data-agents]').forEach(c => {
+      const w = c.dataset.agents;
+      if (w === 'mac' || w === 'phone-pop') {
+        c.innerHTML = '<div class="sec-h personal"><i></i>Personal</div>' + ORDER.slice(0, 3).map(rowHTML).join('') +
+                      '<div class="sec-h work"><i></i>Work</div>' + ORDER.slice(3).map(rowHTML).join('');
+      } else {
+        c.innerHTML = '<div style="font-size:10.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);margin:2px 6px 5px">Waiting on you</div>' + ['george', 'puck'].map(rowHTML).join('');
+      }
+    });
+  }
+
+  const tx = [
+    ['you', '10:41', "What's George up to? Did the migration run on staging?"],
+    ['host', '10:41', 'George finished the auth refactor. Here he is.'],
+    ['george', '10:41', LINE.george, '<details><summary><span class="ns">Not spoken</span> · diff · src/auth/session.ts</summary><pre><span class="hunk">@@ -18,7 +18,9 @@ export function issueSession(user)</span>\n<span class="del">-  const token = randomBytes(32).toString("hex");</span>\n<span class="add">+  const token = signToken({ sub: user.id, iat: Date.now() });</span>\n   await sessions.insert({ userId: user.id, token });</pre></details>'],
+    ['you', '10:42', 'More.'],
+    ['george', '10:42', "Tokens are now signed payloads instead of random hex. Existing sessions migrate on first request, so nobody is logged out. Staging hasn't run yet."],
+  ];
+  function renderTx() {
+    document.querySelectorAll('[data-tx]').forEach(ol => {
+      ol.innerHTML = tx.map(([w, t, p, extra]) => {
+        if (w === 'you') return '<li class="you"><div class="who-l">You <time>' + t + '</time></div><p>' + p + '</p></li>';
+        if (w === 'host') return '<li><div class="who-l"><span class="mini" style="--c:' + C.host + '"></span>Host <time>' + t + '</time></div><p>' + p + '</p></li>';
+        const a = A[w];
+        return '<li class="agent" style="--c:' + a.rgb + '"><div class="who-l"><span class="mini ' + a.env + '"></span>' + a.name + ' · ' + a.thread + ' ' + tagHTML(a.env) + '<time>' + t + '</time></div><p>' + p + '</p>' + (extra || '') + '</li>';
+      }).join('');
+    });
+  }
+
+  let lastSig = '';
+  function sync(force) {
+    const I = info();
+    app.dataset.state = state;
+    app.querySelectorAll('.frame, .mb-wrap').forEach(f => f.dataset.env = I.envKey);
+    document.querySelectorAll('[data-b]').forEach(el => { const v = I[el.dataset.b]; if (v !== undefined && el.textContent !== v) el.textContent = v; });
+    document.querySelectorAll('[data-b-html]').forEach(el => { const v = I[el.dataset.bHtml] || ''; if (el.innerHTML !== v) el.innerHTML = v; });
+    document.querySelectorAll('[data-hf]').forEach(b => b.setAttribute('aria-pressed', state === 'handsfree'));
+    document.querySelectorAll('#states button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === state));
+    document.querySelectorAll('[data-focus="auto"]').forEach(b => b.classList.toggle('active', focus === 'auto'));
+    document.querySelectorAll('[data-toggle-transcript]').forEach(b => b.setAttribute('aria-pressed', txOpen));
+    document.querySelectorAll('[data-sheet]').forEach(s => s.classList.toggle('open', txOpen));
+    document.querySelectorAll('[data-toggle-agents]').forEach(b => { b.setAttribute('aria-pressed', agentsOpen); b.setAttribute('aria-expanded', agentsOpen); });
+    document.querySelectorAll('[data-agents-pop], .agents-scrim').forEach(el => el.classList.toggle('open', agentsOpen));
+
+    const sig = state + cyc + focus;
+    if (sig !== lastSig || force) { renderAgents(); lastSig = sig; }
+    const k = speakerKey();
+    const rgb = (A[k] && A[k].rgb) || C[k] || C.idle;
+    document.querySelectorAll('.frame, .mb-wrap').forEach(f => f.style.setProperty('--tint', rgb.join(',')));
+    document.querySelectorAll('.banner').forEach(b => b.style.setProperty('--bc', A.george.rgb.join(',')));
+    if (RM.matches) drawAll(0);
+  }
+
+  function setState(s) { state = s; stateAt = performance.now(); if (s === 'agent' && !CYCLE.includes(CYCLE[cyc])) cyc = 0; sync(); }
+
+  const statesEl = document.getElementById('states');
+  statesEl.innerHTML = STATES.map(([k, l], i) => '<button data-s="' + k + '" aria-pressed="false"><kbd>' + (i + 1) + '</kbd>' + l + '</button>').join('');
+  statesEl.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.s === 'agent') cyc = 0; setState(b.dataset.s); });
+  document.addEventListener('keydown', e => { if (e.target.closest('input,textarea')) return; const n = +e.key; if (n >= 1 && n <= 8 && !e.altKey && !e.metaKey && !e.ctrlKey) { if (n === 5) cyc = 0; setState(STATES[n - 1][0]); } });
+
+  setInterval(() => { if (state === 'agent') { cyc = (cyc + 1) % CYCLE.length; stateAt = performance.now(); sync(); } }, 4600);
+  setInterval(() => { if (state === 'listening') sync(); }, 150);
+
+  let holding = false, prev = null;
+  function toast() { document.querySelectorAll('[data-toast]').forEach(t => { t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1200); }); }
+  function down() {
+    if (holding || state === 'error') return;
+    holding = true; prev = state; agentsOpen = false;
+    if (state === 'host' || state === 'agent') toast();
+    setState('listening');
+  }
+  function up() {
+    if (!holding) return; holding = false;
+    if (state !== 'listening') return;
+    if (prev === 'handsfree') { setState('handsfree'); return; }
+    setState('thinking');
+    setTimeout(() => { if (state === 'thinking') setState('host'); }, 1500);
+  }
+  document.querySelectorAll('[data-talk]').forEach(b => {
+    b.addEventListener('pointerdown', e => { e.preventDefault(); b.classList.add('down'); down(); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, () => { b.classList.remove('down'); up(); }));
+  });
+  document.addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && !e.target.closest('button,summary,a,input')) { e.preventDefault(); down(); } });
+  document.addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.closest('button,summary,a,input')) { e.preventDefault(); up(); } });
+
+  document.addEventListener('click', e => {
+    const f = e.target.closest('[data-focus]');
+    if (f) { focus = (f.dataset.focus === 'auto' || focus === f.dataset.focus) ? 'auto' : f.dataset.focus; agentsOpen = false; if (state !== 'idle') setState('idle'); else sync(true); return; }
+    if (e.target.closest('[data-hf]')) { setState(state === 'handsfree' ? 'idle' : 'handsfree'); return; }
+    if (e.target.closest('[data-banner]')) { cyc = 1; agentsOpen = false; setState('agent'); return; }
+    if (e.target.closest('[data-toggle-agents]')) { agentsOpen = !agentsOpen; if (agentsOpen) txOpen = false; sync(); return; }
+    if (e.target.closest('[data-close-agents]')) { agentsOpen = false; sync(); return; }
+    if (e.target.closest('[data-toggle-transcript]')) { txOpen = !txOpen; if (txOpen) agentsOpen = false; sync(); return; }
+    if (e.target.closest('[data-close-transcript]')) { txOpen = false; sync(); }
+  });
+
+  function fit() {
+    document.querySelectorAll('.fit').forEach(w => {
+      const W = +w.dataset.w, H = +w.dataset.h, s = Math.min(1, w.clientWidth / W);
+      w.firstElementChild.style.transform = 'scale(' + s + ')';
+      w.firstElementChild.style.width = W + 'px';
+      w.style.height = Math.ceil(H * s) + 'px';
+    });
+  }
+  new ResizeObserver(fit).observe(document.body);
+  window.addEventListener('resize', fit);
+
+  // ---------- Tight Uncanny Living Neural Tangle (Canvas 2D) ----------
+  const views = [...document.querySelectorAll('[data-orb]')].map(c => {
+    const dpr = Math.min(2, window.devicePixelRatio || 1), w = c.width, h = c.height;
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+    c.width = w * dpr; c.height = h * dpr;
+    const ctx = c.getContext('2d'); ctx.scale(dpr, dpr);
+    return { ctx, w, h };
+  });
+
+  let seed = 4219;
+  const rand = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
+  const mix = (a, b, f) => a.map((v, i) => v + (b[i] - v) * f);
+  const rgba = (c, a) => 'rgba(' + (c[0] | 0) + ',' + (c[1] | 0) + ',' + (c[2] | 0) + ',' + Math.max(0, Math.min(1, a)).toFixed(3) + ')';
+
+  // 1. Tightly packed 96 neural nodes inside a cohesive slightly organic/cerebral sphere
+  const NODE_COUNT = 96;
+  const nodes = [];
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < NODE_COUNT; i++) {
+    const y0 = 1 - ((i + 0.5) / NODE_COUNT) * 2;
+    const radAtY = Math.sqrt(Math.max(0, 1 - y0 * y0));
+    const theta = golden * i;
+    // Tight core-to-mantle packing: 0.30..0.88 (keeps silhouette tight, no floating loose confetti)
+    const rShell = 0.34 + Math.pow(rand(), 0.65) * 0.56;
+    // Slight organic cerebral asymmetry (2 subtle lobes so it feels biological, not machined)
+    const lobe = 1 + 0.08 * Math.sin(theta * 2 + 0.4) * radAtY + 0.05 * Math.cos(y0 * 4);
+    const r = rShell * lobe;
+    nodes.push({
+      bx: Math.cos(theta) * radAtY * r,
+      by: y0 * r * 0.96,
+      bz: Math.sin(theta) * radAtY * r,
+      p1: rand() * 6.28, p2: rand() * 6.28, p3: rand() * 6.28,
+      f1: 0.6 + rand() * 1.1, f2: 0.5 + rand() * 0.9,
+      size: 0.9 + rand() * 1.7,
+      x: 0, y: 0, z: 0, sx: 0, sy: 0, sc: 1, charge: 0,
+    });
+  }
+
+  // Precompute dense tangled local mesh (each node wired to 4-5 close neighbors + 1 deeper cross-chord)
+  const edges = [];
+  const seen = new Set();
+  for (let i = 0; i < NODE_COUNT; i++) {
+    const dists = [];
+    for (let j = 0; j < NODE_COUNT; j++) {
+      if (i === j) continue;
+      const dx = nodes[i].bx - nodes[j].bx, dy = nodes[i].by - nodes[j].by, dz = nodes[i].bz - nodes[j].bz;
+      dists.push([j, dx * dx + dy * dy + dz * dz]);
+    }
+    dists.sort((a, b) => a[1] - b[1]);
+    // 4 tight local fibers + 1 messy deeper crossing strand
+    const picks = [dists[0][0], dists[1][0], dists[2][0], dists[3][0], dists[Math.min(dists.length - 1, 8 + Math.floor(rand() * 8))][0]];
+    for (const j of picks) {
+      const key = i < j ? i * 1000 + j : j * 1000 + i;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({
+        a: i, b: j,
+        bend: (rand() - 0.5) * 0.42,
+        wobP: rand() * 6.28,
+        wobF: 1.0 + rand() * 1.8,
+        weight: 0.45 + rand() * 0.95,
+      });
+    }
+  }
+
+  // 2. 52 continuous coiled writhing nerve threads wrapped tightly around & through the sphere
+  const THREAD_COUNT = 52;
+  const threads = [];
+  for (let k = 0; k < THREAD_COUNT; k++) {
+    const pts = 11;
+    const basePhi = rand() * Math.PI * 2;
+    const baseTilt = (rand() - 0.5) * Math.PI;
+    const rLoop = 0.44 + rand() * 0.46;
+    const twist = (rand() > 0.5 ? 1 : -1) * (1.8 + rand() * 3.0);
+    const seedP = rand() * 6.28;
+    const stray = k < 10; // a few fine outer hair-like tendrils that barely twitch outside the tight ball
+    threads.push({ pts, basePhi, baseTilt, rLoop, twist, seedP, stray, freq: 0.7 + rand() * 1.4, width: stray ? 0.52 : (0.55 + rand() * 0.95) });
+  }
+
+  // 3. Synaptic firestorms racing along tangled edges
+  const sparks = Array.from({ length: 24 }, () => {
+    const e = edges[Math.floor(rand() * edges.length)];
+    return { edge: e, dir: rand() > 0.5 ? 1 : -1, t: rand(), speed: 0.9 + rand() * 1.6, active: true };
+  });
+
+  // 4. Involuntary localized nerve twitch (uncanny "alive / noticing you" micro-spasm)
+  const twitch = { x: 0.4, y: -0.2, z: 0.5, power: 0, nextAt: 2.2 };
+
+  const R = { rgb: C.idle.slice(), rgb2: [228, 175, 205], level: .06, energy: .36, tight: 1, rotY: 0.2, rotX: 0.12, phase: 0, glow: .75, gazeX: 0, gazeY: 0 };
+
+  function voice(t, s) {
+    const gate = (Math.sin(t * .88 + s) + Math.sin(t * .41 + s * 2)) > -0.82 ? 1 : 0.1;
+    const syl = Math.pow(Math.abs(Math.sin(t * 4.8 + s)), 1.3) * .62 + Math.abs(Math.sin(t * 11.2 + s * 3)) * .38;
+    return Math.min(1, gate * syl * (.82 + .18 * Math.sin(t * 1.7 + s)));
+  }
+
+  function heartbeat(t) {
+    // Realistic lub-dub double beat (~1.1s cycle)
+    const c = (t * 0.9) % 1;
+    const lub = Math.exp(-Math.pow((c - 0.14) / 0.045, 2));
+    const dub = Math.exp(-Math.pow((c - 0.30) / 0.055, 2)) * 0.72;
+    return lub + dub;
+  }
+
+  function targets(t) {
+    const k = speakerKey();
+    const rgb = (A[k] && A[k].rgb) || C[k] || C.idle;
+    let level = .06, energy = .34, tight = 1.0, glow = .76, spin = .16;
+    // Slightly eerie pale-flesh/nerve secondary accent in idle; richer bioluminescent accents per state
+    let rgb2 = mix(rgb, [238, 176, 196], .34);
+    switch (state) {
+      case 'listening':
+        level = .22 + .78 * voice(t, 1); energy = 1.05 + level * .7; tight = .90 + level * .10; glow = .94; spin = .28;
+        rgb2 = [156, 224, 255]; break;
+      case 'handsfree':
+        level = .14 + .45 * voice(t * .75, 7); energy = .62; tight = .96 + level * .08; glow = .82; spin = .22;
+        rgb2 = [165, 232, 255]; break;
+      case 'thinking':
+        level = .38; energy = 2.15; tight = .88; glow = 1.0; spin = .72;
+        rgb2 = A.george.rgb; break;
+      case 'host':
+        level = .14 + .76 * voice(t, 3); energy = .95; tight = .96 + level * .14; glow = .94; spin = .24;
+        rgb2 = [218, 182, 255]; break;
+      case 'agent':
+        level = .16 + .84 * voice(t, 5 + cyc); energy = 1.15; tight = .95 + level * .16; glow = 1.0; spin = .28;
+        rgb2 = mix(rgb, [255, 232, 224], .42); break;
+      case 'waiting':
+        const hb = heartbeat(t);
+        level = .08 + .42 * hb; energy = .48 + .75 * hb; tight = .95 + .10 * hb; glow = .66 + .34 * hb; spin = .14;
+        rgb2 = [255, 196, 148]; break;
+      case 'error':
+        level = .01; energy = .08; tight = 1.06; glow = .22; spin = .03;
+        rgb2 = [86, 88, 98]; break;
+    }
+    return { rgb, rgb2, level, energy, tight, glow, spin };
+  }
+
+  function stepSim(dt, t, T) {
+    R.rgb = mix(R.rgb, T.rgb, 1 - Math.pow(.025, dt));
+    R.rgb2 = mix(R.rgb2, T.rgb2, 1 - Math.pow(.025, dt));
+    R.level += (T.level - R.level) * (1 - Math.pow(T.level > R.level ? .0008 : .03, dt));
+    R.energy += (T.energy - R.energy) * (1 - Math.pow(.035, dt));
+    R.tight += (T.tight - R.tight) * (1 - Math.pow(.04, dt));
+    R.glow += (T.glow - R.glow) * (1 - Math.pow(.05, dt));
+    R.phase += dt * (.52 + R.energy * .95);
+    R.rotY += dt * T.spin;
+    // Subtle uncanny "looking / shifting attention" micro-tilt
+    R.rotX = Math.sin(t * .31) * .22 + Math.sin(t * 1.9) * .02 * R.energy;
+    R.gazeX = Math.sin(t * .47) * 0.14 + Math.cos(t * 1.13) * 0.05;
+    R.gazeY = Math.cos(t * .39) * 0.11;
+
+    // Trigger uncanny localized micro-twitch periodically (or rapidly when thinking)
+    if (state !== 'error' && t >= twitch.nextAt) {
+      const ang = Math.random() * Math.PI * 2, elev = (Math.random() - 0.5) * 1.8;
+      twitch.x = Math.cos(ang) * 0.7; twitch.y = Math.sin(elev) * 0.7; twitch.z = Math.sin(ang) * 0.7;
+      twitch.power = state === 'thinking' ? 1.0 : 0.75;
+      twitch.nextAt = t + (state === 'thinking' ? 0.35 + Math.random() * 0.5 : 2.1 + Math.random() * 3.0);
+    }
+    twitch.power *= Math.pow(.004, dt);
+
+    const cY = Math.cos(R.rotY), sY = Math.sin(R.rotY);
+    const cX = Math.cos(R.rotX), sX = Math.sin(R.rotX);
+    // Heavy biological inhale/exhale breathing
+    const breath = 1 + 0.042 * Math.sin(t * 1.05) + 0.015 * Math.sin(t * 2.1 - 0.8);
+
+    for (let i = 0; i < NODE_COUNT; i++) {
+      const n = nodes[i];
+      // Localized twitch spasm
+      const tdx = n.bx - twitch.x, tdy = n.by - twitch.y, tdz = n.bz - twitch.z;
+      const td2 = tdx * tdx + tdy * tdy + tdz * tdz;
+      const localTwitch = twitch.power * Math.exp(-td2 * 3.2);
+      if (localTwitch > 0.25) n.charge = Math.max(n.charge, localTwitch * 0.9);
+
+      const jitter = (0.045 + 0.055 * R.level + 0.12 * localTwitch);
+      const wx = Math.sin(R.phase * n.f1 + n.p1) * jitter + Math.sin(t * 26 + n.p2) * localTwitch * 0.05;
+      const wy = Math.cos(R.phase * n.f2 + n.p2) * jitter + Math.cos(t * 29 + n.p3) * localTwitch * 0.05;
+      const wz = Math.sin(R.phase * (n.f1 * 0.85) + n.p3) * jitter;
+
+      const rMag = Math.sqrt(n.bx * n.bx + n.by * n.by + n.bz * n.bz) || 0.01;
+      const pulseWave = 1 + R.level * 0.16 * Math.sin(t * 8.5 - rMag * 5.2 + n.p1);
+      const sc = R.tight * breath * pulseWave;
+
+      const lx = n.bx * sc + wx;
+      const ly = n.by * sc + wy;
+      const lz = n.bz * sc + wz;
+
+      const rx = lx * cY - lz * sY;
+      const rz1 = lx * sY + lz * cY;
+      const ry = ly * cX - rz1 * sX;
+      const rz = ly * sX + rz1 * cX;
+
+      n.x = rx; n.y = ry; n.z = rz;
+      n.charge *= Math.pow(.025, dt);
+    }
+
+    const activeSparks = state === 'error' ? 2 : state === 'thinking' ? 24 : (state === 'agent' || state === 'listening' || state === 'host') ? 18 : 10;
+    for (let s = 0; s < sparks.length; s++) {
+      const sp = sparks[s];
+      sp.active = s < activeSparks;
+      if (!sp.active) continue;
+      sp.t += dt * sp.speed * (0.45 + R.energy * 1.15);
+      if (sp.t >= 1) {
+        const dest = sp.dir > 0 ? sp.edge.b : sp.edge.a;
+        nodes[dest].charge = Math.min(1, nodes[dest].charge + 0.9);
+        // Pick another connected edge for biological cascade
+        let next = null;
+        for (let tries = 0; tries < 10; tries++) {
+          const cand = edges[Math.floor(Math.random() * edges.length)];
+          if (cand.a === dest || cand.b === dest) { next = cand; break; }
+        }
+        sp.edge = next || edges[Math.floor(Math.random() * edges.length)];
+        sp.dir = sp.edge.a === dest ? 1 : sp.edge.b === dest ? -1 : (Math.random() > 0.5 ? 1 : -1);
+        sp.t = 0;
+      }
+    }
+  }
+
+  function drawCreature(v, t) {
+    const { ctx, w, h } = v, cx = w / 2, cy = h / 2;
+    const radius = Math.min(w, h) * 0.305;
+    const fov = 3.1;
+    ctx.clearRect(0, 0, w, h);
+
+    // 1. Subdued eerie outer aura (tight around the creature, not washing out the screen)
+    const aura = ctx.createRadialGradient(cx, cy, radius * .15, cx, cy, radius * 1.48);
+    aura.addColorStop(0, rgba(R.rgb, .24 * R.glow));
+    aura.addColorStop(.52, rgba(R.rgb2, .10 * R.glow));
+    aura.addColorStop(1, rgba(R.rgb, 0));
+    ctx.fillStyle = aura;
+    ctx.fillRect(0, 0, w, h);
+
+    // Project nodes
+    for (let i = 0; i < NODE_COUNT; i++) {
+      const n = nodes[i];
+      const p = fov / (fov - n.z);
+      n.sx = cx + n.x * radius * p;
+      n.sy = cy + n.y * radius * p;
+      n.sc = p;
+    }
+
+    const cY = Math.cos(R.rotY), sY = Math.sin(R.rotY);
+    const cX = Math.cos(R.rotX), sX = Math.sin(R.rotX);
+
+    function drawThreadPass(frontOnly) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let k = 0; k < THREAD_COUNT; k++) {
+        const th = threads[k];
+        const pts2d = [];
+        let zSum = 0;
+        for (let m = 0; m < th.pts; m++) {
+          const u = (m / (th.pts - 1)) * 2 - 1; // -1..1
+          const ang = th.basePhi + u * th.twist + Math.sin(R.phase * th.freq + th.seedP + m * 0.7) * 0.32;
+          const lat = th.baseTilt + u * 1.15 + Math.cos(R.phase * (th.freq * 0.8) + th.seedP + m) * 0.25;
+          // Keep tight ball, with subtle bristling on the few outer stray filaments when listening/speaking
+          const bristle = th.stray ? (1.02 + R.level * 0.22 + twitch.power * 0.14) : 1.0;
+          const r = th.rLoop * R.tight * bristle * (0.94 + 0.08 * Math.sin(R.phase * 1.4 + m + th.seedP));
+          const lx = Math.cos(ang) * Math.cos(lat) * r;
+          const ly = Math.sin(lat) * r;
+          const lz = Math.sin(ang) * Math.cos(lat) * r;
+          const rx = lx * cY - lz * sY;
+          const rz1 = lx * sY + lz * cY;
+          const ry = ly * cX - rz1 * sX;
+          const rz = ly * sX + rz1 * cX;
+          zSum += rz;
+          const p = fov / (fov - rz);
+          pts2d.push([cx + rx * radius * p, cy + ry * radius * p, rz]);
+        }
+        const avgZ = zSum / th.pts;
+        if (frontOnly ? avgZ < 0 : avgZ >= 0) continue;
+
+        const depth = Math.max(0.16, Math.min(1, (avgZ + 1.15) / 2.1));
+        const col = k % 3 === 0 ? R.rgb2 : R.rgb;
+        const al = (th.stray ? 0.26 : 0.34) * depth * (0.45 + R.glow * 0.55);
+        ctx.strokeStyle = rgba(mix(col, [255,255,255], depth * .22), al);
+        ctx.lineWidth = th.width * (0.7 + depth * 0.6);
+        ctx.beginPath();
+        ctx.moveTo(pts2d[0][0], pts2d[0][1]);
+        for (let m = 1; m < pts2d.length - 1; m++) {
+          const mx = (pts2d[m][0] + pts2d[m + 1][0]) * 0.5;
+          const my = (pts2d[m][1] + pts2d[m + 1][1]) * 0.5;
+          ctx.quadraticCurveTo(pts2d[m][0], pts2d[m][1], mx, my);
+        }
+        const lastP = pts2d[pts2d.length - 1];
+        ctx.lineTo(lastP[0], lastP[1]);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawEdgePass(frontOnly) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      for (let k = 0; k < edges.length; k++) {
+        const e = edges[k];
+        const a = nodes[e.a], b = nodes[e.b];
+        const avgZ = (a.z + b.z) * 0.5;
+        if (frontOnly ? avgZ < 0 : avgZ >= 0) continue;
+
+        const depth = Math.max(0.15, Math.min(1, (avgZ + 1.15) / 2.1));
+        const boost = Math.max(a.charge, b.charge);
+        const mx = (a.sx + b.sx) * 0.5, my = (a.sy + b.sy) * 0.5;
+        const dx = b.sx - a.sx, dy = b.sy - a.sy;
+        const sway = e.bend + Math.sin(R.phase * e.wobF + e.wobP) * (0.09 + R.level * 0.08);
+        const cpx = mx - dy * sway, cpy = my + dx * sway;
+
+        const col = k % 4 === 0 ? R.rgb2 : R.rgb;
+        const al = (0.08 + 0.16 * depth + boost * 0.56) * (0.42 + R.glow * 0.58);
+        ctx.strokeStyle = rgba(mix(col, [255,255,255], boost * 0.75), al);
+        ctx.lineWidth = (0.4 + e.weight * 0.5 + boost * 1.0) * ((a.sc + b.sc) * 0.5);
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.sy);
+        ctx.quadraticCurveTo(cpx, cpy, b.sx, b.sy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 2. Back hemisphere of tangled fibers & threads
+    drawThreadPass(false);
+    drawEdgePass(false);
+
+    // 3. Uncanny dark organic core / shadowy "presence" inside the tangle
+    const coreX = cx + R.gazeX * radius * 0.42;
+    const coreY = cy + R.gazeY * radius * 0.42;
+    const coreR = radius * (0.56 + 0.04 * Math.sin(t * 1.1) - R.level * 0.06);
+    const voidG = ctx.createRadialGradient(coreX, coreY, coreR * 0.08, cx, cy, coreR * 1.25);
+    voidG.addColorStop(0, 'rgba(2, 2, 4, 0.92)');
+    voidG.addColorStop(0.55, 'rgba(4, 4, 9, 0.72)');
+    voidG.addColorStop(0.85, rgba(mix(R.rgb, [8, 4, 14], 0.75), 0.28));
+    voidG.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = voidG;
+    ctx.beginPath();
+    ctx.arc(cx, cy, coreR * 1.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Subtle deep inner pulse glow peeking from behind the dark pupil-like core
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    const pulseR = radius * (0.28 + R.level * 0.16);
+    const innerG = ctx.createRadialGradient(coreX, coreY, 0, coreX, coreY, pulseR);
+    innerG.addColorStop(0, rgba(mix(R.rgb2, [255,255,255], .4), (.22 + R.level * .48) * R.glow));
+    innerG.addColorStop(1, rgba(R.rgb, 0));
+    ctx.fillStyle = innerG;
+    ctx.beginPath();
+    ctx.arc(coreX, coreY, pulseR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 4. Front hemisphere of tangled fibers & writhing threads (wraps over the dark inner core)
+    drawEdgePass(true);
+    drawThreadPass(true);
+
+    // 5. Hot synaptic sparks & subtle nerve junctions
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    for (let s = 0; s < sparks.length; s++) {
+      const sp = sparks[s];
+      if (!sp.active) continue;
+      const a = nodes[sp.dir > 0 ? sp.edge.a : sp.edge.b];
+      const b = nodes[sp.dir > 0 ? sp.edge.b : sp.edge.a];
+      const px = a.sx + (b.sx - a.sx) * sp.t;
+      const py = a.sy + (b.sy - a.sy) * sp.t;
+      const pz = a.z + (b.z - a.z) * sp.t;
+      const depth = Math.max(0.25, Math.min(1, (pz + 1.1) / 2.1));
+      const sr = (2.6 + R.level * 2.0) * depth;
+      const sg = ctx.createRadialGradient(px, py, 0, px, py, sr * 2.6);
+      sg.addColorStop(0, rgba([255, 250, 252], .95 * depth));
+      sg.addColorStop(.38, rgba(R.rgb2, .52 * depth));
+      sg.addColorStop(1, rgba(R.rgb, 0));
+      ctx.fillStyle = sg;
+      ctx.beginPath();
+      ctx.arc(px, py, sr * 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Small, restrained nerve-junction knots (only bright when charged or near front)
+    for (let i = 0; i < NODE_COUNT; i++) {
+      const n = nodes[i];
+      if (n.z < -0.35 && n.charge < 0.25) continue;
+      const depth = Math.max(0.2, Math.min(1, (n.z + 1.1) / 2.1));
+      const r = n.size * n.sc * (0.68 + n.charge * 0.75);
+      const col = i % 3 === 0 ? R.rgb2 : R.rgb;
+      if (n.charge > 0.18) {
+        const hg = ctx.createRadialGradient(n.sx, n.sy, 0, n.sx, n.sy, r * 4.2);
+        hg.addColorStop(0, rgba([255,252,255], n.charge * .85 * depth));
+        hg.addColorStop(.45, rgba(col, n.charge * .38 * depth));
+        hg.addColorStop(1, rgba(col, 0));
+        ctx.fillStyle = hg;
+        ctx.beginPath();
+        ctx.arc(n.sx, n.sy, r * 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = rgba(mix(col, [255,255,255], .62 + n.charge * .35), (.28 + .52 * depth) * (state === 'error' ? .4 : 1));
+      ctx.beginPath();
+      ctx.arc(n.sx, n.sy, Math.max(0.7, r * 0.72), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawAll(t) {
+    if (RM.matches) stepSim(0.016, t, targets(t));
+    views.forEach(v => drawCreature(v, t));
+  }
+
+  let last = performance.now(), running = false;
+  function frame(now) {
+    if (RM.matches) { running = false; return; }
+    const dt = Math.min(.04, (now - last) / 1000); last = now;
+    const t = now / 1000;
+    stepSim(dt, t, targets(t));
+    views.forEach(v => drawCreature(v, t));
+    requestAnimationFrame(frame);
+  }
+  function start() {
+    stepSim(0.016, 1.4, targets(1.4));
+    views.forEach(v => drawCreature(v, 1.4));
+    if (!running && !RM.matches) { running = true; last = performance.now(); requestAnimationFrame(frame); }
+  }
+  renderTx(); sync(true); fit(); start();
+})();
+</script>
+</body>
+</html>

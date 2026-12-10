@@ -1,0 +1,48 @@
+{
+  "name": "@swa/native",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "react-native start",
+    "ios": "react-native run-ios",
+    "macos": "react-native run-macos",
+    "pods:ios": "cd ios && RCT_NEW_ARCH_ENABLED=1 bundle exec pod install",
+    "pods:macos": "cd macos && RCT_NEW_ARCH_ENABLED=1 bundle exec pod install",
+    "bundle:ios": "mkdir -p dist/ios && NODE_ENV=production react-native bundle --platform ios --entry-file index.js --dev false --bundle-output dist/ios/main.jsbundle --assets-dest dist/ios",
+    "bundle:macos": "mkdir -p dist/macos && NODE_ENV=production react-native bundle --platform macos --entry-file index.js --dev false --bundle-output dist/macos/main.jsbundle --assets-dest dist/macos",
+    "typecheck": "tsc --noEmit -p . --checkers 1",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@effect/ui-native": "4.2.1",
+    "@swa/protocol": "workspace:*",
+    "effect": "4.2.1",
+    "effect-machine": "0.32.2",
+    "react": "19.2.0",
+    "react-native": "0.83.10",
+    "react-native-macos": "0.83.1"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.25.2",
+    "@babel/plugin-transform-export-namespace-from": "^7.25.0",
+    "@babel/plugin-transform-typescript": "^7.25.0",
+    "@babel/runtime": "^7.25.0",
+    "@effect/ui-devtools": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@react-native-community/cli": "20.2.0",
+    "@react-native-community/cli-platform-apple": "20.2.0",
+    "@react-native-community/cli-platform-ios": "20.2.0",
+    "@react-native/babel-preset": "0.83.10",
+    "@react-native/metro-config": "0.83.10",
+    "@types/node": "^24.0.0",
+    "flow-remove-types": "^2.343.0",
+    "sucrase": "^3.35.1",
+    "typescript": "7.0.2",
+    "vite": "^8.4.0",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22.15"
+  }
+}

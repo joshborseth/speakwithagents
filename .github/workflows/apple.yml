@@ -1,0 +1,149 @@
+name: Apple Native Builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Xcode build configuration
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+  # Optional signing placeholder for forks; defaults to unsigned builds (CODE_SIGNING_ALLOWED=NO)
+  # so contributors can open the project in Xcode and 7-day sideload with a free Apple ID.
+  DEVELOPMENT_TEAM: ${{ vars.APPLE_DEVELOPMENT_TEAM }}
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS App & Archive
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Ruby & CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: apps/native
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: bun install
+
+      - name: Bundle iOS JavaScript
+        run: bun run bundle:ios
+
+      - name: Install iOS CocoaPods
+        working-directory: apps/native/ios
+        run: bundle exec pod install --repo-update || bundle exec pod install
+
+      - name: Build unsigned iOS xcarchive
+        working-directory: apps/native/ios
+        run: |
+          mkdir -p build/artifacts
+          xcodebuild \
+            -workspace SpeakWithAgents.xcworkspace \
+            -scheme SpeakWithAgents \
+            -configuration "$BUILD_CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/SpeakWithAgents-iOS.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            archive
+          cp -R "$PWD/build/SpeakWithAgents-iOS.xcarchive" "$PWD/build/artifacts/"
+          cp -R "$PWD/build/SpeakWithAgents-iOS.xcarchive/Products/Applications/SpeakWithAgents.app" "$PWD/build/artifacts/"
+
+      - name: Upload unsigned iOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeakWithAgents-iOS-unsigned
+          path: apps/native/ios/build/artifacts
+          retention-days: 14
+
+  build-macos:
+    name: Build Unsigned macOS App
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Ruby & CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: apps/native
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: bun install
+
+      - name: Bundle macOS JavaScript
+        run: bun run bundle:macos
+
+      - name: Install macOS CocoaPods
+        working-directory: apps/native/macos
+        env:
+          RCT_NEW_ARCH_ENABLED: "1"
+        run: bundle exec pod install --repo-update || bundle exec pod install
+
+      - name: Build unsigned macOS .app
+        working-directory: apps/native/macos
+        run: |
+          mkdir -p build/macos
+          xcodebuild \
+            -workspace SpeakWithAgents.xcworkspace \
+            -scheme SpeakWithAgents-macOS \
+            -configuration "$BUILD_CONFIGURATION" \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
+            build
+          cp -R "$PWD/build/DerivedData/Build/Products/$BUILD_CONFIGURATION/SpeakWithAgents.app" "$PWD/build/macos/SpeakWithAgents.app"
+
+      - name: Upload unsigned macOS .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeakWithAgents-macOS-unsigned
+          path: apps/native/macos/build/macos/SpeakWithAgents.app
+          retention-days: 14

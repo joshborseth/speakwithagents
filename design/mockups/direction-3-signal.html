@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signal · SpeakWithAgents</title>
+<style>
+  :root {
+    --page-fg: var(--foreground, #e8e8ea);
+    --page-muted: var(--muted-foreground, #9a9aa3);
+    --k: #000;
+    --w: #fff;
+    --g1: #c4c4c4;
+    --g2: #9c9c9c;
+    --line: #3a3a3a;
+    --hazard: #ffd60a;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--page-fg); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:focus-visible, summary:focus-visible, a:focus-visible { outline: 3px solid var(--hazard); outline-offset: 2px; }
+
+  /* ---------- page chrome ---------- */
+  .toolbar { position: sticky; top: 0; z-index: 50; background: #000; color: #fff; border: 2px solid #fff; padding: 8px 10px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+  .toolbar .crumb { font: 12px var(--mono); color: var(--g1); display: flex; gap: 8px; align-items: baseline; text-transform: uppercase; }
+  .toolbar .crumb a { color: var(--hazard); }
+  .toolbar .crumb strong { color: #fff; font-size: 15px; }
+  .states { display: flex; flex-wrap: wrap; gap: 4px; }
+  .states button, .tb-btn { background: #000; border: 1.5px solid #6a6a6a; color: #fff; padding: 6px 9px; font: 12px var(--mono); min-height: 32px; text-transform: uppercase; }
+  .states button[aria-pressed="true"] { background: #fff; color: #000; border-color: #fff; font-weight: 700; }
+  .states button kbd { font: inherit; opacity: .6; margin-right: 4px; }
+  .intro { margin: 14px 0 18px; max-width: 900px; }
+  .intro p { margin: 0 0 6px; font-size: 14px; line-height: 1.5; color: var(--page-muted); }
+  .intro strong, .intro b { color: var(--page-fg); }
+  .stage { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start; justify-content: center; }
+  .col-phone { flex: 0 1 412px; min-width: 0; }
+  .col-mac { flex: 1 1 520px; min-width: 0; max-width: 900px; display: flex; flex-direction: column; gap: 22px; }
+  .cap { font: 12px var(--mono); text-transform: uppercase; color: var(--page-muted); margin: 0 0 8px; }
+  .fit { width: 100%; position: relative; overflow: hidden; }
+  .fit > .fit-inner { transform-origin: 0 0; position: absolute; left: 0; top: 0; }
+
+  /* ---------- iPhone ---------- */
+  .phone { width: 390px; height: 844px; border-radius: 56px; background: #000; position: relative; margin: 11px;
+    box-shadow: 0 0 0 2px #444, 0 0 0 9px #111, 0 0 0 10px #555, 0 24px 50px rgba(0,0,0,.4); }
+  .screen { position: absolute; inset: 0; border-radius: 56px; overflow: hidden; background: #000; color: #fff; }
+  .island { position: absolute; top: 11px; left: 50%; width: 124px; height: 36px; margin-left: -62px; background: #000; border-radius: 20px; z-index: 30; box-shadow: 0 0 0 1px #222; }
+  .sb { position: absolute; top: 0; left: 0; right: 0; height: 52px; display: flex; justify-content: space-between; align-items: center; padding: 0 34px 0 40px; font-size: 16px; font-weight: 600; z-index: 20; }
+  .home-ind { position: absolute; bottom: 8px; left: 50%; width: 136px; margin-left: -68px; height: 5px; border-radius: 3px; background: #fff; z-index: 40; }
+
+  /* environment band: the loudest thing on screen */
+  .band { position: absolute; left: 0; right: 0; height: 30px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; font: 700 12px var(--mono); letter-spacing: .12em; text-transform: uppercase; }
+  .phone .band { top: 54px; }
+  .band .r { font-weight: 400; letter-spacing: .04em; }
+  [data-env="personal"] .band { background: #fff; color: #000; }
+  [data-env="work"] .band { background: repeating-linear-gradient(-45deg, var(--hazard) 0 14px, #e6c000 14px 28px); color: #000; }
+  [data-env="both"] .band { background: linear-gradient(90deg, #fff 50%, var(--hazard) 50%); color: #000; }
+  [data-env="off"] .band { background: #ff3b30; color: #000; }
+
+  .grid { position: absolute; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .phone .grid { top: 94px; left: 14px; right: 14px; }
+  .tile { height: 60px; text-align: left; padding: 6px 8px 6px 12px; border: 1.5px solid #4a4a4a; background: #0b0b0b; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; }
+  .tile::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 5px; background: #fff; }
+  .tile.work::before { background: repeating-linear-gradient(-45deg, var(--hazard) 0 4px, #000 4px 7px); }
+  .tile .n { font: 700 12px var(--mono); display: flex; gap: 5px; align-items: center; letter-spacing: .02em; }
+  .tile .n i { width: 9px; height: 9px; background: rgb(var(--c)); flex: none; }
+  .tile.work .n i { transform: rotate(45deg) scale(.85); }
+  .tile .t { font-size: 10px; color: var(--g1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .s { font: 700 10px var(--mono); color: #fff; letter-spacing: .04em; }
+  .tile .s.waiting { color: #000; background: #fff; padding: 0 3px; align-self: flex-start; }
+  .tile .s.error { color: #ff6b61; }
+  .tile.active { border-color: rgb(var(--c)); box-shadow: inset 0 0 0 1.5px rgb(var(--c)); background: #161616; }
+  .tile.dim { opacity: .45; }
+  .tile.auto { grid-column: 1 / -1; height: 34px; flex-direction: row; align-items: center; font: 11px var(--mono); color: var(--g1); }
+  .tile.auto b { color: #fff; margin-right: 6px; }
+
+  /* the "orb": a solid disc plus a bar waveform, all plain views */
+  .scope { position: absolute; }
+  .phone .scope { top: 236px; left: 0; right: 0; height: 290px; }
+  .disc-wrap { position: absolute; left: 50%; top: 10px; width: 190px; height: 190px; margin-left: -95px; }
+  .disc { position: absolute; inset: 0; border-radius: 50%; background: rgb(var(--c, 255,255,255)); transition: border-radius .35s, background-color .35s, border-color .35s; will-change: transform; display: grid; place-items: center; }
+  .disc .gl { font: 800 64px var(--mono); color: #000; opacity: 0; }
+  .arc { position: absolute; inset: -12px; border-radius: 50%; border: 4px solid transparent; border-top-color: #fff; opacity: 0; }
+  [data-state="idle"] .disc, [data-state="listening"] .disc, [data-state="handsfree"] .disc, [data-state="thinking"] .disc { background: transparent; border: 6px solid rgb(var(--c, 255,255,255)); }
+  [data-state="handsfree"] .disc { border-style: dashed; }
+  [data-state="thinking"] .arc { opacity: 1; }
+  [data-state="waiting"] .disc .gl { opacity: 1; }
+  [data-state="error"] .disc { border-radius: 6px; background: transparent; border: 6px solid #777; }
+  [data-state="error"] .disc .gl { opacity: 1; color: #999; }
+  .wave { position: absolute; left: 20px; right: 20px; bottom: 0; height: 70px; display: flex; align-items: center; justify-content: space-between; }
+  .wave span { width: 4px; height: 100%; background: rgb(var(--c, 255,255,255)); transform: scaleY(.04); will-change: transform; }
+  [data-state="error"] .wave span { background: #555; }
+
+  .readout { position: absolute; left: 20px; right: 20px; }
+  .phone .readout { top: 540px; }
+  .ro-1 { font: 700 13px var(--mono); letter-spacing: .06em; text-transform: uppercase; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .ro-1 .sw { width: 12px; height: 12px; background: rgb(var(--c, 255,255,255)); }
+  .ro-1 .st { margin-left: auto; padding: 1px 6px; border: 1.5px solid #fff; font-size: 11px; }
+  .envtag { font: 700 10px var(--mono); padding: 1px 5px; letter-spacing: .1em; }
+  .envtag.work { background: var(--hazard); color: #000; }
+  .envtag.personal { background: #fff; color: #000; }
+  .ro-cap { margin: 8px 0 0; font-size: 18px; line-height: 1.4; color: #fff; height: 76px; overflow: hidden; }
+
+  .controls { position: absolute; left: 14px; right: 14px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .phone .controls { bottom: 30px; }
+  .ctl { height: 48px; border: 1.5px solid #fff; background: #000; font: 700 12px var(--mono); letter-spacing: .06em; text-transform: uppercase; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .ctl[aria-pressed="true"] { background: #fff; color: #000; }
+  .talk { grid-column: 1 / -1; height: 92px; border: 0; background: #fff; color: #000; font: 800 18px var(--mono); letter-spacing: .1em; text-transform: uppercase; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+    touch-action: none; user-select: none; -webkit-user-select: none; position: relative; }
+  .talk small { font: 600 11px var(--mono); letter-spacing: .04em; color: #333; }
+  [data-state="listening"] .talk, .talk.down { background: var(--hazard); }
+  [data-state="error"] .talk { background: #2a2a2a; color: #bbb; } [data-state="error"] .talk small { color: #bbb; }
+  [data-state="handsfree"] .talk { background: #000; color: #fff; box-shadow: inset 0 0 0 3px #fff; } [data-state="handsfree"] .talk small { color: var(--g1); }
+
+  .banner { position: absolute; left: 0; right: 0; z-index: 25; display: flex; align-items: stretch; text-align: left; padding: 0; border: 0; background: #fff; color: #000;
+    transform: translateY(-120%); opacity: 0; transition: transform .25s steps(4), opacity .1s; }
+  .phone .banner { top: 50px; }
+  [data-state="waiting"] .banner { transform: none; opacity: 1; }
+  .banner .sq { width: 64px; background: rgb(var(--bc)); display: grid; place-items: center; font: 800 30px var(--mono); flex: none; }
+  .banner .bd { padding: 10px 12px; flex: 1; }
+  .banner b { display: block; font: 800 14px var(--mono); text-transform: uppercase; letter-spacing: .04em; }
+  .banner .sub { display: flex; gap: 6px; align-items: center; font-size: 12px; margin-top: 4px; }
+  .banner .envtag.work { background: #000; color: var(--hazard); }
+  .banner .go { align-self: center; margin-right: 12px; font: 800 12px var(--mono); padding: 8px 10px; background: #000; color: #fff; }
+  .offline { position: absolute; left: 0; right: 0; z-index: 25; padding: 10px 14px; background: #ff3b30; color: #000; font: 700 12px var(--mono); text-transform: uppercase; display: none; }
+  .phone .offline { top: 84px; }
+  [data-state="error"] .offline { display: block; }
+  .toast { position: absolute; left: 50%; transform: translateX(-50%); background: var(--hazard); color: #000; font: 800 12px var(--mono); padding: 6px 10px; opacity: 0; z-index: 26; pointer-events: none; text-transform: uppercase; }
+  .phone .toast { top: 236px; }
+  .toast.show { opacity: 1; }
+
+  /* transcript */
+  .sheet { position: absolute; left: 0; right: 0; bottom: 0; height: 730px; z-index: 35; background: #000; border-top: 3px solid #fff;
+    transform: translateY(101%); transition: transform .3s cubic-bezier(.2,.9,.2,1); display: flex; flex-direction: column; }
+  .sheet.open { transform: none; }
+  .sheet-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1.5px solid var(--line); }
+  .sheet-head h3 { margin: 0; font: 800 14px var(--mono); letter-spacing: .1em; text-transform: uppercase; }
+  .sheet-head button { background: #fff; color: #000; border: 0; padding: 8px 14px; font: 800 12px var(--mono); min-height: 36px; text-transform: uppercase; }
+  .tx { list-style: none; margin: 0; padding: 0 0 40px; overflow: auto; flex: 1; }
+  .tx li { padding: 12px 16px; border-bottom: 1px solid #222; }
+  .tx .who-l { font: 700 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--g1); display: flex; gap: 6px; align-items: center; margin-bottom: 5px; }
+  .tx .who-l time { margin-left: auto; font-weight: 400; }
+  .tx .who-l .sw { width: 10px; height: 10px; background: rgb(var(--c)); }
+  .tx p { margin: 0; font-size: 15px; line-height: 1.45; }
+  .tx .you { background: #111; }
+  details { margin-top: 10px; border: 1.5px dashed #6a6a6a; }
+  summary { cursor: pointer; padding: 8px 10px; font: 700 11px var(--mono); text-transform: uppercase; color: var(--g1); list-style: none; display: flex; gap: 8px; align-items: center; min-height: 36px; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "[+]"; color: #fff; } details[open] summary::before { content: "[–]"; }
+  summary .ns { color: #000; background: #fff; padding: 0 4px; }
+  pre { margin: 0; padding: 4px 10px 10px; font: 12px/1.55 var(--mono); color: #e6e6e6; overflow-x: auto; }
+  pre .add { color: #5dfc8d; } pre .del { color: #ff8a82; } pre .hunk { color: #8ab4ff; }
+
+  /* ---------- Mac ---------- */
+  .mac { width: 900px; height: 600px; background: #000; color: #fff; position: relative; overflow: hidden; border: 2px solid #fff; border-radius: 10px; }
+  .titlebar { height: 38px; display: flex; align-items: center; padding: 0 12px; border-bottom: 1.5px solid var(--line); position: relative; }
+  .lights { display: flex; gap: 8px; } .lights i { width: 12px; height: 12px; border-radius: 50%; background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+  .titlebar .title { position: absolute; left: 0; right: 0; text-align: center; font: 700 12px var(--mono); letter-spacing: .1em; color: var(--g1); pointer-events: none; }
+  .mac-body { position: absolute; top: 38px; left: 0; right: 0; bottom: 0; display: grid; grid-template-columns: 310px 1fr; }
+  .table { border-right: 1.5px solid var(--line); overflow: hidden; }
+  .table .hd { display: grid; grid-template-columns: 1fr 92px; padding: 8px 12px; font: 700 10px var(--mono); letter-spacing: .1em; color: var(--g2); border-bottom: 1px solid #222; }
+  .table .sec { padding: 5px 12px; font: 800 11px var(--mono); letter-spacing: .14em; color: #000; }
+  .table .sec.personal { background: #fff; }
+  .table .sec.work { background: repeating-linear-gradient(-45deg, var(--hazard) 0 12px, #e6c000 12px 24px); }
+  .trow { display: grid; grid-template-columns: 1fr 92px; gap: 0 8px; width: 100%; text-align: left; padding: 8px 12px; background: #000; border: 0; border-bottom: 1px solid #1d1d1d; align-items: center; }
+  .trow .n { font: 700 12px var(--mono); display: flex; gap: 6px; align-items: center; }
+  .trow .n i { width: 9px; height: 9px; background: rgb(var(--c)); }
+  .trow.work .n i { transform: rotate(45deg) scale(.85); }
+  .trow .t { grid-column: 1; font-size: 11px; color: var(--g1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .trow .s { grid-column: 2; grid-row: 1 / span 2; font: 700 10px var(--mono); }
+  .trow .s.waiting { background: #fff; color: #000; padding: 1px 4px; justify-self: start; }
+  .trow .s.error { color: #ff6b61; }
+  .trow.active { background: #161616; box-shadow: inset 4px 0 0 rgb(var(--c)); }
+  .trow.auto { font: 11px var(--mono); color: var(--g1); display: block; } .trow.auto b { color: #fff; }
+  .mac-main { position: relative; }
+  .mac .band { top: 0; }
+  .mac .scope { top: 44px; left: 0; right: 0; height: 270px; }
+  .mac .disc-wrap { width: 180px; height: 180px; margin-left: -90px; }
+  .mac .wave { left: 60px; right: 60px; height: 64px; }
+  .mac .readout { top: 330px; left: 40px; right: 40px; }
+  .mac .ro-cap { height: 52px; font-size: 17px; }
+  .mac .controls { bottom: 18px; left: 40px; right: 40px; grid-template-columns: 1fr 1fr 2fr; }
+  .mac .talk { grid-column: 3; grid-row: 1 / span 2; height: auto; }
+  .mac .ctl { height: 42px; }
+  .mac .banner { top: 30px; }
+  .mac .offline { top: 30px; }
+  .mac .toast { top: 60px; }
+
+  /* menu bar */
+  .mb-wrap { width: 460px; }
+  .menubar { height: 28px; background: #000; color: #fff; border: 1.5px solid #fff; border-bottom: 0; display: flex; justify-content: flex-end; align-items: center; gap: 16px; padding: 0 12px; font-size: 13px; }
+  .mb-icon { display: inline-flex; align-items: center; gap: 0; font: 800 11px var(--mono); }
+  .mb-icon .sq { width: 16px; height: 16px; border: 2px solid #fff; border-radius: 50%; }
+  .mb-icon b { margin-left: 4px; background: #fff; color: #000; padding: 0 4px; line-height: 16px; }
+  .mb-icon b.alert { background: #ff3b30; }
+  .pop { margin: 6px 60px 0 auto; width: 320px; background: #000; color: #fff; border: 2px solid #fff; }
+  .pop-h { display: flex; justify-content: space-between; align-items: center; font: 800 11px var(--mono); letter-spacing: .1em; padding: 8px 10px; border-bottom: 1.5px solid var(--line); text-transform: uppercase; }
+  .pop-h span { color: var(--g1); font-weight: 400; letter-spacing: .02em; }
+  .pop-line { display: flex; justify-content: space-between; align-items: center; font: 12px var(--mono); padding: 8px 10px; border-top: 1px solid #222; }
+  .pop-line kbd { font: 700 11px var(--mono); padding: 1px 6px; border: 1.5px solid #fff; }
+  .pop .ctl { height: 28px; padding: 0 8px; font-size: 11px; }
+
+  .notes { font-size: 13px; line-height: 1.5; color: var(--page-muted); margin: 0; padding-left: 18px; }
+  .notes li { margin-bottom: 4px; } .notes b { color: var(--page-fg); }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<div id="app" data-state="idle">
+
+<div class="toolbar" role="group" aria-label="Mockup controls">
+  <div class="crumb"><a href="index.html">All directions</a><span>3 / 3</span><strong>Signal</strong></div>
+  <div class="states" id="states"></div>
+  <button class="tb-btn" data-open-transcript>Transcript sheet</button>
+</div>
+
+<div class="intro">
+  <p><strong>Signal: high-contrast and utilitarian.</strong> Black and white, monospace labels, one accent colour at a time. The "orb" is a solid disc with a bar waveform under it. The environment is a full-width band at the top: white for Personal, yellow hazard stripes for Work. You cannot miss it.</p>
+  <p>Try it: hold the HOLD TO TALK slab (or hold <b>Space</b>), which also cuts off any voice that is speaking. Tap a tile to aim the next request at that agent. Tap the banner in "Waiting on you" to hear George.</p>
+</div>
+
+<div class="stage">
+  <section class="col-phone" aria-label="iPhone">
+    <p class="cap">iPhone · 390 × 844</p>
+    <div class="fit" data-w="412" data-h="880"><div class="fit-inner">
+    <div class="phone"><div class="screen frame">
+      <div class="island"></div>
+      <div class="sb"><span>9:41</span><svg width="72" height="14" viewBox="0 0 72 14" fill="currentColor" aria-hidden="true"><rect x="0" y="8" width="3" height="5" rx="1"/><rect x="5" y="6" width="3" height="7" rx="1"/><rect x="10" y="3" width="3" height="10" rx="1"/><rect x="15" y="0" width="3" height="13" rx="1"/><path d="M30 4a10 10 0 0 1 14 0l-1.6 1.6a7.7 7.7 0 0 0-10.8 0zM33 7.2a5.5 5.5 0 0 1 8 0L37 11z"/><rect x="48" y="1" width="21" height="12" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.2"/><rect x="50" y="3" width="15" height="8" rx="2"/></svg></div>
+      <div class="band"><span data-b="envBand"></span><span class="r" data-b="link"></span></div>
+      <button class="banner" data-banner aria-label="George has a question. Tap to listen.">
+        <span class="sq">?</span><span class="bd"><b>George has a question</b><span class="sub"><span class="envtag work">WORK</span>Auth refactor</span></span><span class="go">PLAY</span>
+      </button>
+      <div class="offline" role="status">! Offline: can't reach the dev server. Retrying…</div>
+      <div class="toast" data-toast>Playback cut</div>
+
+      <div class="grid" data-agents="grid"></div>
+      <div class="scope" data-scope><div class="disc-wrap"><div class="arc" data-arc></div><div class="disc" data-disc><span class="gl" data-b="discGlyph"></span></div></div><div class="wave" data-wave></div></div>
+      <div class="readout">
+        <div class="ro-1"><span class="sw"></span><span data-b="name"></span><span data-b-html="envTag"></span><span class="st" data-b="status"></span></div>
+        <div style="font-size:12px;color:var(--g1);margin-top:4px" data-b="meta"></div>
+        <p class="ro-cap" data-b="caption" aria-live="polite"></p>
+      </div>
+      <div class="controls">
+        <button class="ctl" data-hf aria-pressed="false"><span data-b="hfLabel"></span></button>
+        <button class="ctl" data-open-transcript>Transcript ↑</button>
+        <button class="talk" data-talk aria-label="Hold to talk"><span data-b="talkLabel"></span><small data-b="talkSub"></small></button>
+      </div>
+
+      <div class="sheet" data-sheet role="dialog" aria-label="Transcript">
+        <div class="sheet-head"><h3>Transcript</h3><button data-close-transcript>Close</button></div>
+        <ol class="tx" data-tx></ol>
+      </div>
+      <div class="home-ind"></div>
+    </div></div>
+    </div></div>
+  </section>
+
+  <div class="col-mac">
+    <section aria-label="Mac window">
+      <p class="cap">Mac window · 900 × 600 (scaled to fit)</p>
+      <div class="fit" data-w="900" data-h="600"><div class="fit-inner">
+      <div class="mac frame">
+        <div class="titlebar"><div class="lights"><i></i><i></i><i></i></div><div class="title">SPEAKWITHAGENTS</div></div>
+        <div class="mac-body">
+          <aside class="table" data-agents="table"></aside>
+          <div class="mac-main">
+            <div class="band"><span data-b="envBand"></span><span class="r" data-b="link"></span></div>
+            <button class="banner" data-banner aria-label="George has a question. Click to listen.">
+              <span class="sq">?</span><span class="bd"><b>George has a question</b><span class="sub"><span class="envtag work">WORK</span>Auth refactor</span></span><span class="go">PLAY</span>
+            </button>
+            <div class="offline" role="status">! Offline: can't reach the dev server. Retrying…</div>
+            <div class="toast" data-toast>Playback cut</div>
+            <div class="scope" data-scope><div class="disc-wrap"><div class="arc" data-arc></div><div class="disc" data-disc><span class="gl" data-b="discGlyph"></span></div></div><div class="wave" data-wave></div></div>
+            <div class="readout">
+              <div class="ro-1"><span class="sw"></span><span data-b="name"></span><span data-b-html="envTag"></span><span class="st" data-b="status"></span></div>
+              <div style="font-size:12px;color:var(--g1);margin-top:4px" data-b="meta"></div>
+              <p class="ro-cap" data-b="caption"></p>
+            </div>
+            <div class="controls">
+              <button class="ctl" data-hf aria-pressed="false"><span data-b="hfLabel"></span></button>
+              <button class="ctl" data-open-transcript>Transcript</button>
+              <button class="talk" data-talk aria-label="Hold to talk"><span data-b="talkLabel"></span><small>or hold ⌥ Space anywhere</small></button>
+            </div>
+          </div>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <section aria-label="Mac menu-bar popover">
+      <p class="cap">Menu-bar icon and popover</p>
+      <div class="fit" data-w="460" data-h="330"><div class="fit-inner">
+      <div class="mb-wrap">
+        <div class="menubar"><span class="mb-icon" aria-label="SpeakWithAgents, agents waiting"><span class="sq"></span><b data-b="mbCount"></b></span><span>Wi-Fi</span><span>Thu 10:42</span></div>
+        <div class="pop">
+          <div class="pop-h">Waiting on you <span data-b="status"></span></div>
+          <div data-agents="pop"></div>
+          <div class="pop-line"><span>Hold to talk</span><kbd>⌥ SPACE</kbd></div>
+          <div class="pop-line"><span>Hands-free</span><button class="ctl" data-hf aria-pressed="false"><span data-b="hfShort"></span></button></div>
+          <div class="pop-line"><span>Open window</span><kbd>⌘ O</kbd></div>
+        </div>
+      </div>
+      </div></div>
+    </section>
+
+    <ul class="notes">
+      <li><b>Environment:</b> a full-width band on every screen (white PERSONAL, yellow-striped WORK). Work agents also get a striped edge and a diamond marker; Personal agents get a plain edge and a square marker.</li>
+      <li><b>State</b> is written in capitals on every tile and in the readout, and the disc changes shape: hollow ring = you / idle, dashed ring = open mic, spinner = routing, solid = speaking, "?" = waiting, grey square with × = offline.</li>
+      <li><b>Native build:</b> nothing here needs a shader. The disc is one view (scale and corner-radius animation) and the waveform is 40 bar views whose heights come from the audio meter.</li>
+    </ul>
+  </div>
+</div>
+</div>
+
+<script>
+(() => {
+  const RM = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const A = {
+    heart:   { name: 'Heart',   env: 'personal', thread: 'Blog image pipeline',  status: 'done',    rgb: [255, 79, 123] },
+    bella:   { name: 'Bella',   env: 'personal', thread: 'Recipe app onboarding', status: 'working', rgb: [255, 194, 26] },
+    puck:    { name: 'Puck',    env: 'personal', thread: 'Home dashboard tiles',  status: 'waiting', rgb: [62, 227, 107] },
+    michael: { name: 'Michael', env: 'work',     thread: 'Billing webhook fix',   status: 'working', rgb: [52, 198, 255] },
+    emma:    { name: 'Emma',    env: 'work',     thread: 'SSO login redirect',    status: 'error',   rgb: [180, 155, 255] },
+    george:  { name: 'George',  env: 'work',     thread: 'Auth refactor',         status: 'waiting', rgb: [255, 122, 26] },
+  };
+  const C = { host: [255, 255, 255], you: [255, 255, 255], off: [119, 119, 119], idle: [255, 255, 255] };
+  const ORDER = ['heart', 'bella', 'puck', 'michael', 'emma', 'george'];
+  const CYCLE = ['heart', 'george', 'michael'];
+  const LINE = {
+    heart: 'The image pipeline is done. Thumbnails now generate in the background, and the upload page is about twice as fast.',
+    george: 'The auth refactor is done. All forty-two tests pass, but I changed the session token format, so look at the migration before I merge.',
+    michael: 'Found the webhook bug: retries were creating duplicate invoices. I added an idempotency key and the tests are running now.',
+  };
+  const LISTEN = 'Ask George whether the migration ran on staging';
+  const ST = { working: ['◐', 'WORKING'], waiting: ['?', 'WAITING'], done: ['✓', 'DONE'], error: ['!', 'ERROR'] };
+  const STATES = [['idle', 'Idle'], ['listening', 'Listening'], ['thinking', 'Thinking'], ['host', 'Host speaking'], ['agent', 'Agent speaking'], ['waiting', 'Waiting on you'], ['handsfree', 'Hands-free on'], ['error', 'Error / offline']];
+
+  let state = 'idle', cyc = 0, focus = 'auto', stateAt = performance.now();
+  const app = document.getElementById('app');
+
+  function speakerKey() {
+    switch (state) {
+      case 'listening': case 'handsfree': return 'you';
+      case 'thinking': case 'host': return 'host';
+      case 'agent': return CYCLE[cyc];
+      case 'waiting': return 'george';
+      case 'error': return 'off';
+      default: return focus === 'auto' ? 'idle' : focus;
+    }
+  }
+  const envTag = (env) => env === 'work' ? '<span class="envtag work">WORK</span>' : env === 'personal' ? '<span class="envtag personal">PERSONAL</span>' : '';
+  function info() {
+    const k = speakerKey(), a = A[k];
+    const elapsed = performance.now() - stateAt;
+    const words = LISTEN.split(' ');
+    const n = RM.matches ? words.length : Math.min(words.length, 1 + Math.floor(elapsed / 300));
+    const I = {
+      idle:      { status: 'READY', name: focus === 'auto' ? 'Host' : a.name, meta: focus === 'auto' ? 'Auto: the host routes what you say' : a.thread,
+                   caption: focus === 'auto' ? 'Hold to talk. The host will route it.' : 'Hold to talk to ' + a.name + '.', glyph: '' },
+      listening: { status: 'REC', name: 'You', meta: 'Push-to-talk', caption: '“' + words.slice(0, n).join(' ') + (n < words.length ? '…' : '”') },
+      thinking:  { status: 'ROUTING', name: 'Host', meta: 'Finding the right agent', caption: 'Sending to George, Auth refactor.' },
+      host:      { status: 'SPEAKING', name: 'Host', meta: 'Introducing an update', caption: 'George finished the auth refactor. Want his summary?' },
+      agent:     { status: 'SPEAKING', name: a && a.name, meta: a && a.thread, caption: LINE[k] },
+      waiting:   { status: 'WAITING', name: 'George', meta: 'Auth refactor', caption: 'George has a question. Tap the banner to hear it.' },
+      handsfree: { status: 'OPEN MIC', name: 'You', meta: 'Hands-free', caption: 'Just talk. New updates play right away.' },
+      error:     { status: 'OFFLINE', name: 'Offline', meta: 'Dev server unreachable', caption: "Can't reach the dev server. Retrying in 5 s." },
+    }[state];
+    const env = state === 'error' ? 'off' : a ? a.env : 'both';
+    I.envKey = env;
+    I.envBand = { personal: '● Personal', work: '◆ Work', both: 'Personal | Work', off: '! Disconnected' }[env];
+    I.link = state === 'error' ? 'retry 5s' : '6 agents · 2 waiting';
+    I.envTag = a ? envTag(a.env) : '';
+    I.discGlyph = state === 'waiting' ? '?' : state === 'error' ? '×' : '';
+    I.talkLabel = state === 'listening' ? 'Release to send' : state === 'error' ? 'Offline' : state === 'handsfree' ? 'Mic open' : (state === 'host' || state === 'agent') ? 'Hold to cut in' : 'Hold to talk';
+    I.talkSub = state === 'handsfree' ? 'Just talk' : state === 'error' ? 'Waiting for the dev server' : 'Push-to-talk';
+    I.hfLabel = state === 'handsfree' ? 'Open mic: on' : 'Open mic: off';
+    I.hfShort = state === 'handsfree' ? 'On' : 'Off';
+    I.mbCount = state === 'error' ? '!' : '2';
+    return I;
+  }
+
+  function tile(k, kind) {
+    const a = A[k], s = ST[a.status];
+    const active = speakerKey() === k || (state === 'idle' && focus === k);
+    const label = a.name + ', ' + (a.env === 'work' ? 'Work' : 'Personal') + ', ' + a.thread + ', ' + s[1].toLowerCase();
+    const cls = (kind === 'grid' ? 'tile ' : 'trow ') + a.env + (active ? ' active' : '') + (state === 'error' && kind === 'grid' ? ' dim' : '');
+    return '<button class="' + cls + '" style="--c:' + a.rgb + '" data-focus="' + k + '" aria-label="' + label + '" aria-pressed="' + active + '">' +
+      '<span class="n"><i></i>' + (a.env === 'work' ? 'W·' : 'P·') + a.name.toUpperCase() + '</span><span class="t">' + a.thread + '</span><span class="s ' + a.status + '">' + s[0] + ' ' + s[1] + '</span></button>';
+  }
+  function renderAgents() {
+    document.querySelectorAll('[data-agents]').forEach(c => {
+      const w = c.dataset.agents;
+      if (w === 'grid') c.innerHTML = ORDER.map(k => tile(k, 'grid')).join('');
+      else if (w === 'table') c.innerHTML = '<div class="hd"><span>AGENT / THREAD</span><span>STATE</span></div><button class="trow auto' + (focus === 'auto' ? ' active' : '') + '" data-focus="auto" style="--c:255,255,255"><b>AUTO</b> · host routes it</button>' +
+        '<div class="sec personal">● PERSONAL</div>' + ORDER.slice(0, 3).map(k => tile(k, 'table')).join('') +
+        '<div class="sec work">◆ WORK</div>' + ORDER.slice(3).map(k => tile(k, 'table')).join('');
+      else c.innerHTML = ['george', 'puck'].map(k => tile(k, 'table')).join('');
+    });
+  }
+
+  const tx = [
+    ['you', '10:41', "What's George up to? And did the migration run on staging?"],
+    ['host', '10:41', 'George finished the auth refactor. Here he is.'],
+    ['george', '10:41', LINE.george, '<details><summary><span class="ns">Not spoken</span> diff · src/auth/session.ts</summary><pre><span class="hunk">@@ -18,7 +18,9 @@ export function issueSession(user)</span>\n<span class="del">-  const token = randomBytes(32).toString("hex");</span>\n<span class="add">+  const token = signToken({</span>\n<span class="add">+    sub: user.id,</span>\n<span class="add">+    iat: Date.now(),</span>\n<span class="add">+  });</span>\n   await sessions.insert({ userId: user.id, token });</pre></details>'],
+    ['you', '10:42', 'More.'],
+    ['george', '10:42', "The token is now a signed payload instead of a random string. Old sessions get rewritten on first use, so nobody is logged out. The migration hasn't run on staging yet.", '<details><summary><span class="ns">Not spoken</span> 3 file paths</summary><pre>src/auth/session.ts\nsrc/auth/token.ts\nmigrations/20261210_session_token.sql</pre></details>'],
+    ['host', '10:42', 'Want me to ask George to run it on staging?'],
+  ];
+  function renderTx() {
+    document.querySelectorAll('[data-tx]').forEach(ol => {
+      ol.innerHTML = tx.map(([w, t, p, extra]) => {
+        if (w === 'you') return '<li class="you"><div class="who-l">&gt; You <time>' + t + '</time></div><p>' + p + '</p></li>';
+        if (w === 'host') return '<li><div class="who-l"><span class="sw" style="--c:255,255,255"></span>Host <time>' + t + '</time></div><p>' + p + '</p></li>';
+        const a = A[w];
+        return '<li style="--c:' + a.rgb + '"><div class="who-l"><span class="sw"></span>' + a.name + ' / ' + a.thread + ' ' + envTag(a.env) + '<time>' + t + '</time></div><p>' + p + '</p>' + (extra || '') + '</li>';
+      }).join('');
+    });
+  }
+
+  let lastSig = '';
+  function sync(force) {
+    const I = info();
+    app.dataset.state = state;
+    document.querySelectorAll('.frame').forEach(f => f.dataset.env = I.envKey);
+    document.querySelectorAll('[data-b]').forEach(el => { const v = I[el.dataset.b]; if (v !== undefined && el.textContent !== v) el.textContent = v; });
+    document.querySelectorAll('[data-b-html]').forEach(el => { const v = I[el.dataset.bHtml] || ''; if (el.innerHTML !== v) el.innerHTML = v; });
+    document.querySelectorAll('[data-hf]').forEach(b => b.setAttribute('aria-pressed', state === 'handsfree'));
+    document.querySelectorAll('#states button').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === state));
+    document.querySelectorAll('.mb-icon b').forEach(b => b.classList.toggle('alert', state === 'error'));
+    const sig = state + cyc + focus;
+    if (sig !== lastSig || force) { renderAgents(); lastSig = sig; }
+    const k = speakerKey(), rgb = (A[k] && A[k].rgb) || C[k] || C.idle;
+    document.querySelectorAll('.frame').forEach(f => f.style.setProperty('--c', rgb.join(',')));
+    document.querySelectorAll('.banner').forEach(b => b.style.setProperty('--bc', A.george.rgb.join(',')));
+    if (RM.matches) drawAll(1.3, true);
+  }
+  function setState(s) { state = s; stateAt = performance.now(); sync(); }
+
+  const statesEl = document.getElementById('states');
+  statesEl.innerHTML = STATES.map(([k, l], i) => '<button data-s="' + k + '" aria-pressed="false"><kbd>' + (i + 1) + '</kbd>' + l + '</button>').join('');
+  statesEl.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; if (b.dataset.s === 'agent') cyc = 0; setState(b.dataset.s); });
+  document.addEventListener('keydown', e => { if (e.target.closest('input,textarea')) return; const n = +e.key; if (n >= 1 && n <= 8 && !e.altKey && !e.metaKey && !e.ctrlKey) { if (n === 5) cyc = 0; setState(STATES[n - 1][0]); } });
+  setInterval(() => { if (state === 'agent') { cyc = (cyc + 1) % CYCLE.length; stateAt = performance.now(); sync(); } }, 4600);
+  setInterval(() => { if (state === 'listening') sync(); }, 150);
+
+  let holding = false, prev = null;
+  function toast() { document.querySelectorAll('[data-toast]').forEach(t => { t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1300); }); }
+  function down() { if (holding || state === 'error') return; holding = true; prev = state; if (state === 'host' || state === 'agent') toast(); setState('listening'); }
+  function up() {
+    if (!holding) return; holding = false;
+    if (state !== 'listening') return;
+    if (prev === 'handsfree') { setState('handsfree'); return; }
+    setState('thinking'); setTimeout(() => { if (state === 'thinking') setState('host'); }, 1400);
+  }
+  document.querySelectorAll('[data-talk]').forEach(b => {
+    b.addEventListener('pointerdown', e => { e.preventDefault(); b.classList.add('down'); down(); });
+    ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => b.addEventListener(ev, () => { b.classList.remove('down'); up(); }));
+    b.addEventListener('keydown', e => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); down(); } });
+    b.addEventListener('keyup', e => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); up(); } });
+  });
+  document.addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && !e.target.closest('button,summary,a,input')) { e.preventDefault(); down(); } });
+  document.addEventListener('keyup', e => { if (e.code === 'Space' && !e.target.closest('button,summary,a,input')) { e.preventDefault(); up(); } });
+  document.addEventListener('click', e => {
+    const f = e.target.closest('[data-focus]');
+    if (f) { focus = (focus === f.dataset.focus) ? 'auto' : f.dataset.focus; if (state !== 'idle') setState('idle'); else sync(true); return; }
+    if (e.target.closest('[data-hf]')) { setState(state === 'handsfree' ? 'idle' : 'handsfree'); return; }
+    if (e.target.closest('[data-banner]')) { cyc = 1; setState('agent'); return; }
+    if (e.target.closest('[data-open-transcript]')) { document.querySelectorAll('[data-sheet]').forEach(s => s.classList.add('open')); return; }
+    if (e.target.closest('[data-close-transcript]')) document.querySelectorAll('[data-sheet]').forEach(s => s.classList.remove('open'));
+  });
+
+  function fit() {
+    document.querySelectorAll('.fit').forEach(w => {
+      const W = +w.dataset.w, H = +w.dataset.h, s = Math.min(1, w.clientWidth / W);
+      w.firstElementChild.style.transform = 'scale(' + s + ')'; w.firstElementChild.style.width = W + 'px';
+      w.style.height = Math.ceil(H * s) + 'px';
+    });
+  }
+  new ResizeObserver(fit).observe(document.body);
+
+  // ---------- disc + waveform: plain elements, transform only ----------
+  const BARS = 40;
+  const scopes = [...document.querySelectorAll('[data-scope]')].map(s => {
+    const wave = s.querySelector('[data-wave]');
+    wave.innerHTML = '<span></span>'.repeat(BARS);
+    return { disc: s.querySelector('[data-disc]'), arc: s.querySelector('[data-arc]'), bars: [...wave.children] };
+  });
+  function voice(t, seed) {
+    const gate = (Math.sin(t * .83 + seed) + Math.sin(t * .37 + seed * 2)) > -0.9 ? 1 : 0.08;
+    const syl = Math.pow(Math.abs(Math.sin(t * 4.6 + seed)), 1.5) * .65 + Math.abs(Math.sin(t * 11.3 + seed * 3 + Math.sin(t * 2.3))) * .35;
+    return Math.min(1, gate * syl * (.8 + .2 * Math.sin(t * 1.7 + seed)));
+  }
+  function targetLevel(t) {
+    switch (state) {
+      case 'listening': return voice(t, 1);
+      case 'handsfree': return .05 + .5 * voice(t * .8, 7) * (Math.sin(t * .4) > .2 ? 1 : .1);
+      case 'thinking': return .08;
+      case 'host': return voice(t, 3) * .85;
+      case 'agent': return voice(t, 5 + cyc);
+      case 'waiting': return .05;
+      case 'error': return 0;
+      default: return .02;
+    }
+  }
+  let level = 0, phase = 0;
+  function drawAll(t, still) {
+    const speaking = state === 'host' || state === 'agent';
+    let s = 1;
+    if (speaking) s = .82 + level * .22;
+    else if (state === 'listening' || state === 'handsfree') s = .9 + level * .14;
+    else if (state === 'waiting') s = still ? 1 : .94 + .06 * Math.sin(t * 2.4);
+    else if (state === 'thinking') s = .7;
+    else if (state === 'error') s = .62;
+    else s = .86;
+    scopes.forEach(sc => {
+      sc.disc.style.transform = 'scale(' + s.toFixed(3) + ')';
+      sc.arc.style.transform = 'rotate(' + ((t * 300) % 360).toFixed(1) + 'deg)';
+      sc.bars.forEach((b, i) => {
+        const x = i / (BARS - 1) * 2 - 1, win = Math.exp(-x * x * 2.2);
+        let v;
+        if (state === 'thinking') v = .06 + .5 * Math.max(0, Math.sin(i * .5 - phase * 7)) ** 6;
+        else if (still) v = Math.max(.04, (speaking || state === 'listening' || state === 'handsfree' ? .55 : 0) * win * (.5 + .5 * Math.abs(Math.sin(i * 1.7))));
+        else v = Math.max(.04, level * win * (.35 + .65 * Math.abs(Math.sin(i * .7 + phase * 6) * Math.sin(i * .23 - phase * 3.1))) * 1.6);
+        b.style.transform = 'scaleY(' + Math.min(1, v).toFixed(3) + ')';
+      });
+    });
+  }
+
+  let last = performance.now(), running = false;
+  function frame(now) {
+    if (RM.matches) { running = false; return; }
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    const t = now / 1000, T = targetLevel(t);
+    level += (T - level) * (1 - Math.pow(T > level ? .0005 : .02, dt));
+    phase += dt * (state === 'error' ? .1 : 1);
+    drawAll(t, false); requestAnimationFrame(frame);
+  }
+  function start() { if (!running && !RM.matches) { running = true; last = performance.now(); requestAnimationFrame(frame); } }
+  RM.addEventListener('change', () => { if (RM.matches) sync(true); else start(); });
+
+  const hash = location.hash.slice(1).split('+');
+  hash.forEach(h => { if (STATES.some(s => s[0] === h)) state = h; });
+  if (hash.includes('transcript')) document.querySelectorAll('[data-sheet]').forEach(s => s.classList.add('open'));
+  renderTx(); sync(true); fit(); start();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,542 @@
+import AppKit
+import Carbon.HIToolbox
+import Foundation
+import React
+import SwiftUI
+
+// MARK: - Popover State Model
+
+private struct SWAWaitingAgentItem: Identifiable, Hashable {
+  let id: String
+  let name: String
+  let thread: String
+  let environment: String
+  let colorHex: String
+}
+
+@MainActor
+private final class SWAMenuBarStore: ObservableObject {
+  @Published var statusText: String = "Ready"
+  @Published var waitingCount: Int = 0
+  @Published var handsFree: Bool = false
+  @Published var isHoldingHotkey: Bool = false
+  @Published var colorHex: String = "#B0BCEC"
+  @Published var waitingAgents: [SWAWaitingAgentItem] = []
+
+  var onSelectAgent: ((String) -> Void)?
+  var onToggleHandsFree: ((Bool) -> Void)?
+  var onOpenWindow: (() -> Void)?
+}
+
+// MARK: - Shared Singleton Controller (ensures 1 NSStatusItem + 1 Carbon Hotkey)
+
+@MainActor
+private final class SWAMacControlsCoordinator: NSObject {
+  static let shared = SWAMacControlsCoordinator()
+
+  private var statusItem: NSStatusItem?
+  private var popover: NSPopover?
+  private var store: SWAMenuBarStore?
+
+  private var hotKeyRef: EventHotKeyRef?
+  private var eventHandlerRef: EventHandlerRef?
+  private var localMonitor: Any?
+  private var isHotkeyEnabled = true
+  private var isHotkeyPressed = false
+
+  private struct WeakListener {
+    weak var bridge: SWAMacControlsBridge?
+  }
+  private var listeners: [WeakListener] = []
+
+  func attach(_ bridge: SWAMacControlsBridge) {
+    listeners.removeAll { $0.bridge == nil || $0.bridge === bridge }
+    listeners.append(WeakListener(bridge: bridge))
+    setupIfNeeded()
+  }
+
+  func detach(_ bridge: SWAMacControlsBridge) {
+    listeners.removeAll { $0.bridge == nil || $0.bridge === bridge }
+  }
+
+  func updateMenuBar(payload: NSDictionary) {
+    setupIfNeeded()
+    let status = (payload["status"] as? String) ?? "Ready"
+    let waitingCount = (payload["waitingCount"] as? NSNumber)?.intValue ?? 0
+    let handsFree = (payload["handsFree"] as? NSNumber)?.boolValue
+    let colorHex = (payload["colorHex"] as? String)
+    let rawAgents = (payload["waitingAgents"] as? [[String: Any]])
+
+    store?.statusText = status
+    store?.waitingCount = waitingCount
+    if let handsFree { store?.handsFree = handsFree }
+    if let colorHex { store?.colorHex = colorHex }
+    if let rawAgents {
+      store?.waitingAgents = rawAgents.compactMap { dict in
+        guard let id = dict["id"] as? String, let name = dict["name"] as? String else { return nil }
+        return SWAWaitingAgentItem(
+          id: id,
+          name: name,
+          thread: (dict["thread"] as? String) ?? "",
+          environment: (dict["environment"] as? String) ?? "personal",
+          colorHex: (dict["colorHex"] as? String) ?? "#B0BCEC"
+        )
+      }
+    }
+    updateStatusItemBadge(waitingCount: waitingCount)
+  }
+
+  func setHotkeyEnabled(_ enabled: Bool) {
+    isHotkeyEnabled = enabled
+    if enabled {
+      registerGlobalOptionSpaceHotkey()
+    } else {
+      unregisterGlobalHotkey()
+    }
+  }
+
+  func openMainWindow() {
+    popover?.performClose(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+      window.makeKeyAndOrderFront(nil)
+    }
+    broadcast(name: "SWAHotkeyEvent", body: ["type": "openWindow"])
+    broadcast(name: "swaMenuAction", body: ["action": "openWindow"])
+  }
+
+  private func setupIfNeeded() {
+    guard statusItem == nil else { return }
+
+    let menuStore = SWAMenuBarStore()
+    menuStore.onSelectAgent = { [weak self] agentId in
+      guard let self else { return }
+      self.popover?.performClose(nil)
+      NSApp.activate(ignoringOtherApps: true)
+      NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+      self.broadcast(name: "swaMenuAction", body: ["action": "selectAgent", "agentId": agentId])
+    }
+    menuStore.onToggleHandsFree = { [weak self] enabled in
+      guard let self else { return }
+      self.broadcast(name: "SWAHotkeyEvent", body: ["type": "toggleHandsFree", "enabled": enabled])
+      self.broadcast(name: "swaMenuAction", body: ["action": "toggleHandsFree", "enabled": enabled])
+    }
+    menuStore.onOpenWindow = { [weak self] in
+      self?.openMainWindow()
+    }
+    store = menuStore
+
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    if let button = item.button {
+      button.image = Self.makeConstellationGlyphImage()
+      button.imagePosition = .imageLeading
+      button.target = self
+      button.action = #selector(togglePopover(_:))
+      button.toolTip = "SpeakWithAgents — Hold ⌥ Space to talk"
+    }
+    statusItem = item
+
+    let pop = NSPopover()
+    pop.contentSize = NSSize(width: 320, height: 300)
+    pop.behavior = .transient
+    pop.animates = true
+    pop.contentViewController = NSHostingController(rootView: SWAMenuBarPopoverView(store: menuStore))
+    popover = pop
+
+    if isHotkeyEnabled {
+      registerGlobalOptionSpaceHotkey()
+    }
+    installLocalShortcuts()
+  }
+
+  private func updateStatusItemBadge(waitingCount: Int) {
+    guard let button = statusItem?.button else { return }
+    button.title = waitingCount > 0 ? " \(waitingCount)" : ""
+  }
+
+  @objc private func togglePopover(_ sender: AnyObject?) {
+    guard let pop = popover, let button = statusItem?.button else { return }
+    if pop.isShown {
+      pop.performClose(sender)
+    } else {
+      pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+      pop.contentViewController?.view.window?.makeKey()
+    }
+  }
+
+  // MARK: - Global ⌥ Space Hold-to-Talk Hotkey (Carbon RegisterEventHotKey)
+
+  private func registerGlobalOptionSpaceHotkey() {
+    guard hotKeyRef == nil else { return }
+
+    var eventSpecs = [
+      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+      EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
+    ]
+
+    let callback: EventHandlerUPP = { _, eventRef, _ in
+      guard let eventRef else { return noErr }
+      let kind = GetEventKind(eventRef)
+      Task { @MainActor in
+        SWAMacControlsCoordinator.shared.handleCarbonHotKeyEvent(kind: kind)
+      }
+      return noErr
+    }
+
+    InstallEventHandler(
+      GetApplicationEventTarget(),
+      callback,
+      eventSpecs.count,
+      &eventSpecs,
+      nil,
+      &eventHandlerRef
+    )
+
+    let hotKeyID = EventHotKeyID(signature: OSType(0x5357_4131), id: 1) // 'SWA1'
+    RegisterEventHotKey(
+      UInt32(kVK_Space),
+      UInt32(optionKey),
+      hotKeyID,
+      GetApplicationEventTarget(),
+      0,
+      &hotKeyRef
+    )
+  }
+
+  private func unregisterGlobalHotkey() {
+    if let ref = hotKeyRef {
+      UnregisterEventHotKey(ref)
+      hotKeyRef = nil
+    }
+    if let handler = eventHandlerRef {
+      RemoveEventHandler(handler)
+      eventHandlerRef = nil
+    }
+    isHotkeyPressed = false
+  }
+
+  private func handleCarbonHotKeyEvent(kind: UInt32) {
+    guard isHotkeyEnabled else { return }
+    if kind == UInt32(kEventHotKeyPressed) {
+      guard !isHotkeyPressed else { return }
+      isHotkeyPressed = true
+      store?.isHoldingHotkey = true
+      broadcast(name: "SWAHotkeyEvent", body: ["type": "down", "hotkey": "option+space", "state": "down"])
+      broadcast(name: "swaHotkeyEvent", body: ["type": "down", "hotkey": "option+space", "state": "down"])
+    } else if kind == UInt32(kEventHotKeyReleased) {
+      guard isHotkeyPressed else { return }
+      isHotkeyPressed = false
+      store?.isHoldingHotkey = false
+      broadcast(name: "SWAHotkeyEvent", body: ["type": "up", "hotkey": "option+space", "state": "up"])
+      broadcast(name: "swaHotkeyEvent", body: ["type": "up", "hotkey": "option+space", "state": "up"])
+    }
+  }
+
+  private func installLocalShortcuts() {
+    guard localMonitor == nil else { return }
+    localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
+      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+      if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "o" {
+        Task { @MainActor in
+          SWAMacControlsCoordinator.shared.openMainWindow()
+        }
+        return nil
+      }
+      return event
+    }
+  }
+
+  private func broadcast(name: String, body: [String: Any]) {
+    listeners.removeAll { $0.bridge == nil }
+    for entry in listeners {
+      entry.bridge?.emitIfListening(name: name, body: body)
+    }
+  }
+
+  private static func makeConstellationGlyphImage() -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let image = NSImage(size: size, flipped: false) { rect in
+      guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+      let cx = rect.midX
+      let cy = rect.midY
+      let r: CGFloat = 6.2
+
+      ctx.setStrokeColor(NSColor.labelColor.cgColor)
+      ctx.setLineCap(.round)
+      ctx.setLineJoin(.round)
+
+      ctx.setLineWidth(1.0)
+      ctx.setAlpha(0.55)
+      ctx.strokeEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+
+      ctx.setAlpha(1.0)
+      ctx.setLineWidth(1.35)
+      ctx.beginPath()
+      ctx.move(to: CGPoint(x: cx - r * 0.78, y: cy - r * 0.18))
+      ctx.addCurve(
+        to: CGPoint(x: cx + r * 0.78, y: cy + r * 0.14),
+        control1: CGPoint(x: cx - r * 0.30, y: cy + r * 0.92),
+        control2: CGPoint(x: cx + r * 0.52, y: cy + r * 0.78)
+      )
+      ctx.addCurve(
+        to: CGPoint(x: cx - r * 0.42, y: cy - r * 0.62),
+        control1: CGPoint(x: cx + r * 0.80, y: cy - r * 0.52),
+        control2: CGPoint(x: cx + r * 0.06, y: cy - r * 0.88)
+      )
+      ctx.strokePath()
+
+      ctx.setFillColor(NSColor.labelColor.cgColor)
+      ctx.fillEllipse(in: CGRect(x: cx - 1.5, y: cy - 1.5, width: 3.0, height: 3.0))
+      return true
+    }
+    image.isTemplate = true
+    return image
+  }
+}
+
+// MARK: - React Native Bridges
+
+/// Manages the macOS menu-bar status item (constellation glyph + waiting badge),
+/// Nocturne popover controls, and the global `⌥ Space` hold-to-talk hotkey.
+@objc(SWAMacControlsBridge)
+open class SWAMacControlsBridge: RCTEventEmitter {
+  private var hasListeners = false
+
+  public override init() {
+    super.init()
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      SWAMacControlsCoordinator.shared.attach(self)
+    }
+  }
+
+  deinit {
+    // Coordinator holds weak references and prunes deallocated bridges automatically.
+  }
+
+  @objc
+  public override static func requiresMainQueueSetup() -> Bool {
+    true
+  }
+
+  public override func supportedEvents() -> [String]! {
+    [
+      "SWAHotkeyEvent",
+      "swaHotkeyEvent",
+      "swaMenuAction",
+    ]
+  }
+
+  public override func startObserving() {
+    hasListeners = true
+  }
+
+  public override func stopObserving() {
+    hasListeners = false
+  }
+
+  fileprivate func emitIfListening(name: String, body: [String: Any]) {
+    guard hasListeners else { return }
+    sendEvent(withName: name, body: body)
+  }
+
+  @objc(updateMenuBarState:)
+  public func updateMenuBarState(_ payload: NSDictionary) {
+    let copy = payload.copy() as? NSDictionary ?? payload
+    Task { @MainActor in
+      SWAMacControlsCoordinator.shared.updateMenuBar(payload: copy)
+    }
+  }
+
+  @objc(updateMenuBar:)
+  public func updateMenuBar(_ payload: NSDictionary) {
+    updateMenuBarState(payload)
+  }
+
+  @objc(setHotkeyEnabled:)
+  public func setHotkeyEnabled(_ enabled: Bool) {
+    Task { @MainActor in
+      SWAMacControlsCoordinator.shared.setHotkeyEnabled(enabled)
+    }
+  }
+
+  @objc
+  public func openMainWindow() {
+    Task { @MainActor in
+      SWAMacControlsCoordinator.shared.openMainWindow()
+    }
+  }
+}
+
+/// Alias module name matching `Native.Device.module("SWAMenuBarAndHotkey")`.
+@objc(SWAMenuBarAndHotkey)
+public final class SWAMenuBarAndHotkey: SWAMacControlsBridge {}
+
+// MARK: - SwiftUI Popover Content
+
+private struct SWAMenuBarPopoverView: View {
+  @ObservedObject var store: SWAMenuBarStore
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("SpeakWithAgents")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundColor(.white)
+        Spacer()
+        Text(store.isHoldingHotkey ? "Listening" : store.statusText)
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundColor(Color.white.opacity(0.65))
+      }
+      .padding(.horizontal, 4)
+
+      if !store.waitingAgents.isEmpty {
+        Text("WAITING ON YOU")
+          .font(.system(size: 10, weight: .semibold))
+          .tracking(0.9)
+          .foregroundColor(Color.white.opacity(0.45))
+          .padding(.horizontal, 4)
+
+        VStack(spacing: 4) {
+          ForEach(store.waitingAgents) { agent in
+            Button {
+              store.onSelectAgent?(agent.id)
+            } label: {
+              HStack(spacing: 10) {
+                SWAAgentNodeBadge(initial: String(agent.name.prefix(1)), env: agent.environment, hex: agent.colorHex)
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(agent.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white)
+                  Text(agent.thread)
+                    .font(.system(size: 11))
+                    .foregroundColor(Color.white.opacity(0.55))
+                    .lineLimit(1)
+                }
+                Spacer()
+                Text("Waiting")
+                  .font(.system(size: 10.5, weight: .semibold))
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 2)
+                  .background(Color.white.opacity(0.92))
+                  .foregroundColor(Color(red: 0.03, green: 0.03, blue: 0.05))
+                  .clipShape(Capsule())
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 6)
+              .background(Color.white.opacity(0.05))
+              .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      } else {
+        Text(store.waitingCount > 0 ? "\(store.waitingCount) agent(s) waiting on you" : "All agents caught up.")
+          .font(.system(size: 12))
+          .foregroundColor(Color.white.opacity(0.5))
+          .padding(.horizontal, 4)
+      }
+
+      Divider().background(Color.white.opacity(0.1))
+
+      HStack {
+        Text("Hold to talk")
+          .font(.system(size: 12.5))
+          .foregroundColor(.white)
+        Spacer()
+        Text("⌥ Space")
+          .font(.system(size: 11, weight: .semibold, design: .monospaced))
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .background(store.isHoldingHotkey ? Color.white : Color.white.opacity(0.08))
+          .foregroundColor(store.isHoldingHotkey ? Color.black : Color.white)
+          .clipShape(RoundedRectangle(cornerRadius: 5))
+      }
+      .padding(.horizontal, 4)
+
+      HStack {
+        Text("Hands-free")
+          .font(.system(size: 12.5))
+          .foregroundColor(.white)
+        Spacer()
+        Toggle(
+          "",
+          isOn: Binding(
+            get: { store.handsFree },
+            set: { newValue in
+              store.handsFree = newValue
+              store.onToggleHandsFree?(newValue)
+            }
+          )
+        )
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .controlSize(.small)
+      }
+      .padding(.horizontal, 4)
+
+      Button {
+        store.onOpenWindow?()
+      } label: {
+        HStack {
+          Text("Open window")
+            .font(.system(size: 12.5))
+            .foregroundColor(.white)
+          Spacer()
+          Text("⌘ O")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.08))
+            .foregroundColor(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+      }
+      .buttonStyle(.plain)
+    }
+    .padding(12)
+    .frame(width: 320)
+    .background(Color(red: 0.047, green: 0.047, blue: 0.071))
+  }
+}
+
+private struct SWAAgentNodeBadge: View {
+  let initial: String
+  let env: String
+  let hex: String
+
+  var body: some View {
+    let tint = Self.color(from: hex)
+    let isWork = env.lowercased() == "work"
+    Text(initial)
+      .font(.system(size: 10.5, weight: .bold))
+      .foregroundColor(.white)
+      .frame(width: 24, height: 24)
+      .background(tint.opacity(0.24))
+      .overlay(
+        Group {
+          if isWork {
+            RoundedRectangle(cornerRadius: 7).stroke(tint.opacity(0.75), lineWidth: 1.4)
+          } else {
+            Circle().stroke(tint.opacity(0.75), lineWidth: 1.4)
+          }
+        }
+      )
+      .clipShape(isWork ? AnyShape(RoundedRectangle(cornerRadius: 7)) : AnyShape(Circle()))
+  }
+
+  private static func color(from hex: String) -> Color {
+    var raw = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.hasPrefix("#") { raw.removeFirst() }
+    guard raw.count == 6, let val = UInt32(raw, radix: 16) else {
+      return Color(red: 0.69, green: 0.74, blue: 0.93)
+    }
+    return Color(
+      red: Double((val >> 16) & 0xFF) / 255.0,
+      green: Double((val >> 8) & 0xFF) / 255.0,
+      blue: Double(val & 0xFF) / 255.0
+    )
+  }
+}
