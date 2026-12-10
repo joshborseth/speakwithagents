@@ -89,6 +89,9 @@ jobs:
           test -d "$APP"
           test -s "$APP/main.jsbundle" || { echo "::error::main.jsbundle missing from iOS app"; exit 1; }
           test -x "$APP/$APP_NAME" || { echo "::error::iOS executable missing or not executable"; exit 1; }
+          WIDGET="$APP/PlugIns/SWAWidgetExtension.appex"
+          test -x "$WIDGET/SWAWidgetExtension" || { echo "::error::Live Activity widget extension missing from iOS app"; exit 1; }
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$WIDGET/Info.plist")" = com.apple.widgetkit-extension
 
           rm -rf build/ipa build/release
           mkdir -p build/ipa/Payload build/release
