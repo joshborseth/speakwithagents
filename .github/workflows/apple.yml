@@ -132,13 +132,14 @@ jobs:
             -workspace SpeakWithAgents.xcworkspace \
             -scheme SpeakWithAgents-macOS \
             -configuration "$BUILD_CONFIGURATION" \
-            -destination 'generic/platform=macOS' \
-            CONFIGURATION_BUILD_DIR="$PWD/build/macos" \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$PWD/build/DerivedData" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
             build
+          cp -R "$PWD/build/DerivedData/Build/Products/$BUILD_CONFIGURATION/SpeakWithAgents.app" "$PWD/build/macos/SpeakWithAgents.app"
 
       - name: Upload unsigned macOS .app artifact
         uses: actions/upload-artifact@v4
