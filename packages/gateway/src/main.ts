@@ -125,7 +125,7 @@ const serve = Command.make(
     ).pipe(
       Layer.provide(appServices),
       Layer.provide(AppClusterLive(settings.dbPath, settings.hearTimeoutSeconds)),
-      Layer.provide(BunHttpServer.layer({ port: settings.port })),
+      Layer.provide(BunHttpServer.layer({ port: settings.port, hostname: process.env.SWA_HOST ?? "127.0.0.1" })),
       Layer.provide(TracingLive(settings.trace, settings.otlpEndpoint)),
       Layer.launch
     )
