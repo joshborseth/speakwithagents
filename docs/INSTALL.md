@@ -88,6 +88,31 @@ AltStore works the same way with AltServer running on a computer on the same net
    Mode** and restart the phone when asked.
 3. Allow microphone access when SpeakWithAgents asks.
 
+## Connecting the app to your gateway
+
+The app talks to a SpeakWithAgents gateway running next to your T3 Code server. Until you
+connect one, it offers demo agents so you can try the interface.
+
+1. Make the gateway reachable from your devices over HTTPS. With Tailscale, on the gateway
+   machine:
+
+   ```bash
+   tailscale serve --bg --https=5443 http://127.0.0.1:8787
+   ```
+
+   The app needs `wss://`: iOS refuses unencrypted connections to other machines.
+2. Print the URL to paste into the app (it contains the gateway's access token, so treat it like
+   a password):
+
+   ```bash
+   cd packages/gateway
+   bun src/main.ts pair --public-url wss://<your-machine>.<your-tailnet>.ts.net:5443/rpc
+   ```
+
+3. In the app, open **Gateway settings** (shown at first launch, or the gear on the main screen),
+   paste the URL into **Personal gateway** (and a second gateway's URL into **Work gateway** if
+   you run one), and tap **Save & connect**.
+
 ## Building from source in Xcode (fallback)
 
 Use this if you prefer to sign the apps yourself, or the downloads above do not work. You need a
