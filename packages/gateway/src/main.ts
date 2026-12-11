@@ -13,6 +13,7 @@ import {
   loadGatewaySettings
 } from "./config/GatewayConfig.ts"
 import { EventLogRouteLive, EventLogStoreLive } from "./eventlog/EventLogServerLayer.ts"
+import { SpeechHistoryLive } from "./eventlog/SpeechHistory.ts"
 import { SpeechJournalLive } from "./eventlog/SpeechJournal.ts"
 import { TracingLive } from "./observability/Tracing.ts"
 import { GatewayHubLive } from "./rpc/GatewayHub.ts"
@@ -22,7 +23,7 @@ import { FakeTtsLive, KokoroTtsLive } from "./speech/Tts.ts"
 import { SqliteLive } from "./store/SqliteLive.ts"
 import { SqlGatewayStoreLive } from "./store/GatewayStore.ts"
 import { HostRouterLive } from "./t3/HostRouter.ts"
-import { DryRunT3ClientLayer, FakeT3ClientLayer, LiveT3ClientLayer } from "./t3/T3Client.ts"
+import { DryRunT3ClientLayerWith, FakeT3ClientLayer, LiveT3ClientLayer } from "./t3/T3Client.ts"
 
 const VERSION = "0.1.0"
 const HEX_VERSION = "3.7.0"
@@ -69,7 +70,10 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
       mcpTokenFile: settings.t3McpTokenFile,
       wsBearerFile: settings.t3WsBearerFile
     })
-  const t3Layer = settings.dryRunActions ? DryRunT3ClientLayer.pipe(Layer.provide(baseT3Layer)) : baseT3Layer
+  const t3Layer = settings.dryRunActions
+    // Smoke threads run on the Host's small model, not whatever the owner uses in the project.
+    ? DryRunT3ClientLayerWith({ smokeModel: settings.hostModel }).pipe(Layer.provide(baseT3Layer))
+    : baseT3Layer
 
   const useHex = !settings.demoMode && (yield* fs.exists(settings.hexBin))
   const useKokoro = !settings.demoMode && (yield* fs.exists(settings.kokoroPython))
@@ -109,6 +113,7 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
     Layer.provideMerge(sttLayer),
     Layer.provideMerge(ttsLayer),
     Layer.provideMerge(SpeechJournalLive),
+    Layer.provideMerge(SpeechHistoryLive),
     Layer.provideMerge(storage),
     Layer.provideMerge(GatewayConfig.layer(settings))
   )

@@ -33,12 +33,13 @@ public struct SWALiveActivityWidget: Widget {
         }
         DynamicIslandExpandedRegion(.trailing) {
           VStack(alignment: .trailing, spacing: 4) {
-            Text(context.state.phase.uppercased())
+            Text(context.state.phaseLabel.uppercased())
               .font(.system(size: 10, weight: .bold))
               .tracking(0.8)
               .foregroundColor(tint)
             if context.state.waitingCount > 0 {
-              Text("\(context.state.waitingCount) waiting")
+              Text(context.state.waitingLabel)
+                .lineLimit(1)
                 .font(.system(size: 11, weight: .semibold))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
@@ -119,7 +120,8 @@ private struct SWALockScreenBannerView: View {
           SWAEnvironmentBadge(environment: state.environment)
           Spacer(minLength: 4)
           if state.waitingCount > 0 {
-            Text("\(state.waitingCount) waiting")
+            Text(state.waitingLabel)
+              .lineLimit(1)
               .font(.system(size: 11, weight: .semibold))
               .padding(.horizontal, 7)
               .padding(.vertical, 2)
@@ -127,7 +129,7 @@ private struct SWALockScreenBannerView: View {
               .foregroundColor(Color(red: 0.03, green: 0.03, blue: 0.05))
               .clipShape(Capsule())
           } else {
-            Text(state.phase.capitalized)
+            Text(state.phaseLabel)
               .font(.system(size: 11, weight: .semibold))
               .foregroundColor(tint)
           }
@@ -225,6 +227,27 @@ private struct SWAMiniTangleGlyph: View {
       let dotR = r * 0.14
       let dot = Path(ellipseIn: CGRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2))
       context.fill(dot, with: .color(tint.opacity(active ? 0.95 : 0.65)))
+    }
+  }
+}
+
+@available(iOS 16.2, *)
+private extension SWAVoiceActivityAttributes.ContentState {
+  /// "Ada waiting", "Ada +2" when others wait too, or "3 waiting" without a name.
+  var waitingLabel: String {
+    guard let name = waitingAgentName, !name.isEmpty else {
+      return "\(waitingCount) waiting"
+    }
+    return waitingCount > 1 ? "\(name) +\(waitingCount - 1)" : "\(name) waiting"
+  }
+
+  /// The lower-case phase token from the app, for display ("handsfree" -> "Hands-free").
+  var phaseLabel: String {
+    switch phase {
+    case "handsfree":
+      return "Hands-free"
+    default:
+      return phase.capitalized
     }
   }
 }

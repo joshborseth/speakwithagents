@@ -20,9 +20,10 @@ type NativeTangleProps = Omit<LivingTangleProps, "phase"> & { readonly phase: st
 const SWALivingTangleView = Native.hostedView<NativeTangleProps>("SWALivingTangle")
 
 /**
- * Nocturne Living Tangle native GPU/Metal/CoreAnimation hosted view.
- * Renders the dense writhing nerve-fiber creature that reacts to voice phase,
- * audio level, and per-agent MovementSignature.
+ * The Nocturne Living Tangle: a native hosted view (`SWALivingTangleView`)
+ * that draws with Core Graphics in `draw(_:)`. It renders the writhing
+ * nerve-fiber creature that reacts to voice phase, audio level and the
+ * speaking agent's MovementSignature.
  */
 export const LivingTangle = <Msg>(
   h: Native.H<Msg>,

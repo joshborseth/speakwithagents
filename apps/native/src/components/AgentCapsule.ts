@@ -1,7 +1,9 @@
-import { Glass, Pressable, SFSymbol } from "@effect/ui-native/kit"
+import { Pressable, SFSymbol } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { Agent, AgentId, VoicePhase } from "@swa/protocol"
 import { envTheme, hexWithAlpha, Nocturne, statusBadge } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
+import { needsYou } from "../machine/Attention.ts"
 
 export interface AgentCapsuleProps<Msg> {
   readonly agents: ReadonlyArray<Agent>
@@ -148,7 +150,7 @@ export const AgentSectionHeader = <Msg>(
  * circles and Work rounded-squares.
  */
 export const AgentCapsule = <Msg>(h: Native.H<Msg>, props: AgentCapsuleProps<Msg>) => {
-  const waitingCount = props.agents.filter((a) => a.status === "waiting").length
+  const waitingCount = props.agents.filter(needsYou).length
   const focused = props.focusedAgentId
     ? props.agents.find((a) => a.id === props.focusedAgentId)
     : undefined
@@ -163,9 +165,13 @@ export const AgentCapsule = <Msg>(h: Native.H<Msg>, props: AgentCapsuleProps<Msg
       ? `${waitingCount} waiting`
       : `${props.agents.length} live`
 
+  // Centered on the screen, with the gear's width (14 + 38 + 8) kept clear on
+  // both sides so a long label can't run under it.
   return h.view
     .style({
+      alignSelf: "stretch",
       alignItems: "center",
+      paddingHorizontal: 60,
       zIndex: 12
     })
     .children(
@@ -180,8 +186,9 @@ export const AgentCapsule = <Msg>(h: Native.H<Msg>, props: AgentCapsuleProps<Msg
         .prop("role", "button")
         .prop("accessibilityLabel", `${capsuleText}, ${waitBadge}`)
         .prop("accessibilityState", { expanded: props.open })
+        .style({ maxWidth: "100%" })
         .children(
-          Glass(h, { props: { cornerRadius: 999, material: "ultraThin" } })
+          h.view
             .style({
               flexDirection: "row",
               alignItems: "center",
@@ -192,15 +199,17 @@ export const AgentCapsule = <Msg>(h: Native.H<Msg>, props: AgentCapsuleProps<Msg
               borderRadius: Nocturne.radii.pill,
               backgroundColor: props.open ? Nocturne.colors.glassActive : Nocturne.colors.glass,
               borderWidth: 1,
-              borderColor: props.open ? Nocturne.colors.hairStrong : Nocturne.colors.hair
+              borderColor: props.open ? Nocturne.colors.hairStrong : Nocturne.colors.hair,
+              overflow: "hidden"
             })
             .children(
+              GlassBackdrop(h, "ultraThin"),
               h.view
                 .style({ flexDirection: "row", alignItems: "center", gap: 4 })
                 .children(
                   ...props.agents.map((agent) => {
                     const theme = envTheme(agent.environment)
-                    const isWaiting = agent.status === "waiting"
+                    const isWaiting = needsYou(agent)
                     return h.view
                       .key(agent.id)
                       .style({
@@ -216,7 +225,9 @@ export const AgentCapsule = <Msg>(h: Native.H<Msg>, props: AgentCapsuleProps<Msg
                 ),
               h.text
                 .prop("testID", "capsule-label")
+                .prop("numberOfLines", 1)
                 .style({
+                  flexShrink: 1,
                   color: Nocturne.colors.ink,
                   fontSize: 13,
                   fontWeight: "600"
@@ -300,7 +311,7 @@ export const AgentSwitcherPopover = <Msg>(h: Native.H<Msg>, props: AgentCapsuleP
           bottom: 0,
           backgroundColor: Nocturne.colors.scrim
         }),
-      Glass(h, { props: { cornerRadius: Nocturne.radii.popover, material: "popover" } })
+      h.view
         .prop("testID", "agent-switcher-popover")
         .style({
           position: "absolute",
@@ -312,9 +323,11 @@ export const AgentSwitcherPopover = <Msg>(h: Native.H<Msg>, props: AgentCapsuleP
           borderWidth: 1,
           borderColor: Nocturne.colors.hairStrong,
           padding: 12,
-          gap: 4
+          gap: 4,
+          overflow: "hidden"
         })
         .children(
+          GlassBackdrop(h, "popover"),
           Pressable(h, {
             onPress: props.onFocusAgent(null),
             props: { pressedStyle: { backgroundColor: Nocturne.colors.glassActive } }

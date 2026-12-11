@@ -10,6 +10,7 @@ import { GatewayClient } from "../src/services/GatewayClient.ts"
 import { GlobalHotkeyService } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 import {
+  chooseHistorySource,
   eventLogUrl,
   SpeechHistory,
   SpeechHistoryError,
@@ -40,7 +41,7 @@ const userSaid = (id: string, text: string, at: number): SpeechLogEntry => ({
 })
 
 /**
- * A source whose behaviour each test scripts per URL: a queue to feed
+ * A source whose behaviour each test scripts per `/eventlog` URL: a queue to feed
  * entries, or a failure. Records every `open`.
  */
 const makeFakeSource = Effect.gen(function*() {
@@ -56,9 +57,12 @@ const makeFakeSource = Effect.gen(function*() {
       return q
     })
   const layer = Layer.succeed(SpeechLogSource, {
-    open: (url) =>
+    kind: "eventlog",
+    open: (target) =>
       Stream.unwrap(
         Effect.gen(function*() {
+          // Keyed by the /eventlog URL the real client would dial.
+          const url = eventLogUrl(target.url)
           yield* Ref.update(opened, (list) => [...list, url])
           const failure = failures.get(url)
           if (failure !== undefined) return Stream.fail(failure)
@@ -240,3 +244,160 @@ describe("SpeechHistory", () => {
     }))
 })
 
+describe("history over ListSpeechHistory (no WebCrypto)", () => {
+  const listCalls = (gateway: Effect.Success<ReturnType<typeof GatewayClient.makeFake>>, environment: string) =>
+    Effect.map(gateway.calls, (calls) =>
+      calls.filter((c) => c._tag === "ListSpeechHistory" && c.environment === environment).length)
+
+  it("picks the event log only where WebCrypto exists", () => {
+    expect(chooseHistorySource(true)).toBe("eventlog")
+    expect(chooseHistorySource(false)).toBe("rpc")
+  })
+
+  it.effect("layerAuto switches source on WebCrypto", () =>
+    Effect.gen(function*() {
+      const gateway = yield* GatewayClient.makeFake()
+      const kindWith = (webCrypto: boolean) =>
+        SpeechLogSource.use((s) => Effect.succeed(s.kind)).pipe(
+          Effect.provide(SpeechLogSource.layerAuto({ webCrypto: () => webCrypto }).pipe(Layer.provide(gateway.layer)))
+        )
+      expect(yield* kindWith(true)).toBe("eventlog")
+      expect(yield* kindWith(false)).toBe("rpc")
+    }))
+
+  it.effect("lists each gateway's history on connect and again on every reconnect, and never polls", () =>
+    Effect.gen(function*() {
+      const gateway = yield* GatewayClient.makeFake()
+      yield* gateway.setHistory("work", [userSaid("u1", "status?", 1), agentSpoke("a1", "All green.", 2)])
+      yield* gateway.setHistory("personal", [])
+      yield* Effect.gen(function*() {
+        const history = yield* SpeechHistory
+        const received = yield* Ref.make<ReadonlyArray<string>>([])
+        yield* history.items.pipe(
+          Stream.runForEach((batch) => Ref.update(received, (all) => [...all, ...batch.map((l) => l.id)])),
+          Effect.forkScoped
+        )
+        yield* flush
+        expect(yield* listCalls(gateway, "work")).toBe(0)
+
+        yield* connectBoth(gateway)
+        yield* flush
+        expect(yield* Ref.get(received)).toEqual(["log:u1", "log:a1"])
+        expect(yield* listCalls(gateway, "work")).toBe(1)
+        expect(yield* listCalls(gateway, "personal")).toBe(1)
+        expect((yield* history.states).work._tag).toBe("Reading")
+
+        // Staying connected lists nothing more.
+        yield* TestClock.adjust("10 minutes")
+        yield* flush
+        expect(yield* listCalls(gateway, "work")).toBe(1)
+
+        // Work drops and comes back: it lists again (the transcript dedupes by id); personal is untouched.
+        yield* gateway.setHistory("work", [agentSpoke("a1", "All green.", 2), agentSpoke("a2", "Merged.", 3)])
+        yield* gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "Connecting", attempt: 1 } })
+        yield* flush
+        expect((yield* history.states).work._tag).toBe("Off")
+        yield* gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "Connected" } })
+        yield* flush
+        expect(yield* listCalls(gateway, "work")).toBe(2)
+        expect(yield* listCalls(gateway, "personal")).toBe(1)
+        expect(yield* Ref.get(received)).toEqual(["log:u1", "log:a1", "log:a1", "log:a2"])
+      }).pipe(
+        Effect.provide(
+          SpeechHistory.layer().pipe(
+            Layer.provide(SpeechLogSource.layerRpc()),
+            Layer.provide(gateway.layer)
+          )
+        )
+      )
+    }))
+
+  it.effect("an older gateway without the RPC means no history, logged once, never retried", () =>
+    Effect.gen(function*() {
+      const gateway = yield* GatewayClient.makeFake()
+      yield* gateway.setHistory("work", "Unknown request tag: ListSpeechHistory")
+      yield* gateway.setHistory("personal", [agentSpoke("p1", "Personal line.", 1)])
+      yield* Effect.gen(function*() {
+        const history = yield* SpeechHistory
+        const received = yield* Ref.make(0)
+        yield* history.items.pipe(Stream.runForEach((b) => Ref.update(received, (n) => n + b.length)), Effect.forkScoped)
+        yield* connectBoth(gateway)
+        yield* flush
+        yield* TestClock.adjust("5 minutes")
+        yield* flush
+        const states = yield* history.states
+        expect(states.work._tag === "Unavailable" && states.work.reason).toContain("older than ListSpeechHistory")
+        expect(yield* listCalls(gateway, "work")).toBe(1)
+        // The other gateway is unaffected.
+        expect(yield* Ref.get(received)).toBe(1)
+      }).pipe(
+        Effect.provide(
+          SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerRpc()), Layer.provide(gateway.layer))
+        )
+      )
+    }))
+
+  it.effect("any other failure retries with backoff", () =>
+    Effect.gen(function*() {
+      const gateway = yield* GatewayClient.makeFake()
+      yield* gateway.setHistory("work", "GatewayUnavailable: event log not ready")
+      yield* Effect.gen(function*() {
+        const history = yield* SpeechHistory
+        yield* connectBoth(gateway)
+        yield* flush
+        expect((yield* history.states).work._tag).toBe("Retrying")
+        yield* gateway.setHistory("work", [agentSpoke("w1", "Back.", 1)])
+        yield* TestClock.adjust("2 seconds")
+        yield* flush
+        expect(yield* listCalls(gateway, "work")).toBe(2)
+        expect((yield* history.states).work._tag).toBe("Reading")
+      }).pipe(
+        Effect.provide(
+          SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerRpc()), Layer.provide(gateway.layer))
+        )
+      )
+    }))
+
+  it.effect("RPC history reaches the voice session's transcript, deduped against live lines", () =>
+    Effect.gen(function*() {
+      const gateway = yield* GatewayClient.makeFake()
+      const audio = yield* AudioBridge.makeFake()
+      const feedback = yield* FeedbackService.makeFake()
+      const liveActivity = yield* LiveActivityService.makeFake()
+      const hotkey = yield* GlobalHotkeyService.makeFake()
+      const deps = Layer.mergeAll(audio.layer, feedback.layer, liveActivity.layer, hotkey.layer, gateway.layer)
+      const layer = VoiceSession.historyBridge.pipe(
+        Layer.provide(SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerRpc()), Layer.provide(gateway.layer))),
+        Layer.provideMerge(VoiceSession.layerLive.pipe(Layer.provide(deps)))
+      )
+      yield* gateway.setHistory("work", [agentSpoke("old", "Old line.", 1_000), agentSpoke("utt-live", "Live line.", 10_000)])
+      yield* Effect.gen(function*() {
+        const session = yield* VoiceSession
+        yield* TestClock.adjust("10 seconds")
+        yield* gateway.emitEvent({
+          _tag: "UtteranceStarted",
+          utteranceId: "utt-live",
+          speaker: "agent",
+          agentId: GEORGE,
+          agentName: "George",
+          threadTitle: "Auth refactor",
+          environment: "work",
+          colorHex: george.colorHex,
+          accentHex: george.accentHex,
+          movement: HOST_MOVEMENT,
+          text: "Live line.",
+          canExpandMore: false,
+          attachments: []
+        })
+        yield* flush
+        yield* connectBoth(gateway)
+        yield* flush
+        // A reconnect lists the same lines again; nothing doubles.
+        yield* gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "Connecting", attempt: 1 } })
+        yield* flush
+        yield* gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "Connected" } })
+        yield* flush
+        expect((yield* session.snapshot).transcript.map((l) => l.id)).toEqual(["log:old", "utt-live"])
+      }).pipe(Effect.provide(layer))
+    }))
+})

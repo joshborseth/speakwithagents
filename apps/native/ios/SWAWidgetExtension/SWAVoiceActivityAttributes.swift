@@ -7,6 +7,11 @@ import Foundation
 // `SWALiveActivityWidget.swift`). This one file is compiled into both targets, so the two
 // sides cannot drift: ActivityKit matches a running activity to the widget's
 // `ActivityConfiguration` by this type and its Codable shape.
+//
+// The fields mirror what `LiveActivityService.ts` (`toNativeLiveActivity`) sends to
+// `SWALiveActivity.sync`: `phase` is lower case (`idle`, `listening`, `thinking`, `speaking`,
+// `waiting`, `handsfree`, ...), `agentName` is the current speaker, `caption` is the thread
+// title or "<agent> needs you", and `waitingAgentName` is the agent waiting on the user, if any.
 @available(iOS 16.2, *)
 public struct SWAVoiceActivityAttributes: ActivityAttributes {
   public struct ContentState: Codable, Hashable {
@@ -15,6 +20,9 @@ public struct SWAVoiceActivityAttributes: ActivityAttributes {
     public var environment: String
     public var colorHex: String
     public var waitingCount: Int
+    /// The agent waiting on the user (the first one, when several are), or nil.
+    /// Optional, so state encoded by an older build still decodes.
+    public var waitingAgentName: String?
     public var caption: String
     public var level: Double
 
@@ -24,6 +32,7 @@ public struct SWAVoiceActivityAttributes: ActivityAttributes {
       environment: String,
       colorHex: String,
       waitingCount: Int,
+      waitingAgentName: String?,
       caption: String,
       level: Double
     ) {
@@ -32,6 +41,7 @@ public struct SWAVoiceActivityAttributes: ActivityAttributes {
       self.environment = environment
       self.colorHex = colorHex
       self.waitingCount = waitingCount
+      self.waitingAgentName = waitingAgentName
       self.caption = caption
       self.level = level
     }

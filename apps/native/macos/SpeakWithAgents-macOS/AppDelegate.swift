@@ -58,6 +58,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     super.init()
   }
 
+  /// The app is dark only. Setting the appearance on the application (before any window
+  /// exists) covers every window, popover, menu and alert the app owns, so nothing follows a
+  /// light system appearance by accident. The menu bar and its status item keep the system's
+  /// own appearance: the status item glyph is a template image the menu bar tints.
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    NSApp.appearance = NSAppearance(named: .darkAqua)
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     // Hosted native views must be registered before the surface renders them.
     SWANativeBootstrap.registerViews()
@@ -84,8 +92,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
   @MainActor
   func showMainWindow() {
-    let window = mainWindow ?? makeMainWindow()
-    mainWindow = window
+    let window: NSWindow
+    if let existing = mainWindow {
+      window = existing
+    } else {
+      window = makeMainWindow()
+      mainWindow = window
+    }
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
   }
@@ -95,23 +108,62 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let rootView = reactNativeFactory.rootViewFactory.view(withModuleName: "SpeakWithAgents")
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
-      styleMask: [.titled, .closable, .miniaturizable, .resizable],
+      styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
     )
     window.title = "SpeakWithAgents"
-    // The JS app draws its own title row under this bar; keep the system bar quiet and dark.
+    // The title bar is transparent and untitled, over a dark backdrop that fills the whole
+    // window, so the bar is the app's #030305 whatever the system appearance (a light runner
+    // drew it white when the bar showed only the window background). The React Native surface
+    // sits below the bar, inside the content layout rect, so the traffic lights never overlap
+    // the app and the bar stays a drag handle; a surface under the bar would swallow the
+    // mouse-downs that move the window. The JS app draws its own title row below the bar.
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
+    window.titlebarSeparatorStyle = .none
     window.appearance = NSAppearance(named: .darkAqua)
-    window.backgroundColor = NSColor(srgbRed: 3.0 / 255.0, green: 3.0 / 255.0, blue: 5.0 / 255.0, alpha: 1.0)
+    window.backgroundColor = Self.backgroundColor
     // Closing hides the window; the same window and React Native surface come back on reopen.
     window.isReleasedWhenClosed = false
     window.minSize = NSSize(width: 720, height: 480)
-    window.contentView = rootView
+
+    let backdrop = SWAWindowBackdrop(frame: NSRect(origin: .zero, size: window.frame.size))
+    backdrop.autoresizingMask = [.width, .height]
+    window.contentView = backdrop
+    // In window coordinates, which for a full-size content view are the backdrop's own.
+    // Fixed top margin (the title bar), flexible size: the surface follows window resizes.
+    rootView.frame = window.contentLayoutRect
+    rootView.autoresizingMask = [.width, .height]
+    backdrop.addSubview(rootView)
     window.center()
     _ = window.setFrameAutosaveName("SpeakWithAgentsMainWindow")
     return window
+  }
+
+  /// The app background (#030305), as in the JS theme and the launch screen.
+  static var backgroundColor: NSColor {
+    NSColor(srgbRed: 3.0 / 255.0, green: 3.0 / 255.0, blue: 5.0 / 255.0, alpha: 1.0)
+  }
+}
+
+/// Fills the whole main window, the strip under the transparent title bar included, with the
+/// app background. Its color is fixed, so it never follows the system appearance.
+private final class SWAWindowBackdrop: NSView {
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+  }
+
+  required init?(coder: NSCoder) {
+    super.init(coder: coder)
+    wantsLayer = true
+  }
+
+  override var wantsUpdateLayer: Bool { true }
+
+  override func updateLayer() {
+    layer?.backgroundColor = AppDelegate.backgroundColor.cgColor
   }
 }
 

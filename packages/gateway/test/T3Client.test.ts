@@ -14,6 +14,7 @@ import { DRY_RUN_HOST_PROJECT_TITLE, DRY_RUN_HOST_THREAD_TITLE } from "../src/t3
 import {
   answerForQuestion,
   DryRunT3ClientLayer,
+  DryRunT3ClientLayerWith,
   FakeT3ClientLayer,
   LiveT3ClientLayerWith,
   T3Client,
@@ -326,6 +327,11 @@ describe("live T3 client: tool calls", () => {
     server.tools.t3_thread_launch = () => ({
       structured: { threadId: THREAD, link: null, projectId: PROJECT, modelSelection: { model: "claude-haiku-5-5" }, runId: RUN, status: "running" }
     })
+    // The project has no default model (like a Scratch folder): T3 would refuse a launch without one.
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    server.tools.t3_thread_list = () => ({
+      structured: { threads: [threadListItem({ providerInstanceId: "claudeAgent", model: "claude-sonnet-5" })] }
+    })
     return Effect.gen(function*() {
       const t3 = yield* T3Client
       const id = yield* t3.launchThread({
@@ -347,7 +353,13 @@ describe("live T3 client: tool calls", () => {
         message: "hello"
       })
       expect(String(first?.clientRequestId)).toMatch(/^swa-[0-9a-f-]{36}$/)
-      expect(second).toMatchObject({ scratch: true, title: "SWA smoke x" })
+      expect(second).toMatchObject({
+        scratch: true,
+        title: "SWA smoke x",
+        // No model given and no project default: the model the project's latest thread runs.
+        modelSelection: { instanceId: "claudeAgent", model: "claude-sonnet-5" }
+      })
+      expect(server.callsOf("t3_thread_list")).toEqual([{ projectId: PROJECT, limit: 20 }])
       expect(second).not.toHaveProperty("projectId")
     }).pipe(Effect.provide(liveLayer(server)))
   })
@@ -772,6 +784,27 @@ describe("DryRunT3ClientLayer", () => {
       expect(real.startsWith("dry-run-")).toBe(true)
       expect((yield* t3.listThreads()).some((t) => t.title === "Real work")).toBe(false)
     }).pipe(Effect.provide(dry)))
+
+  it.effect("gives smoke launches the configured small model unless one is named", () => {
+    const seen: Array<unknown> = []
+    const recording = Layer.effect(
+      T3Client,
+      Effect.map(T3Client, (inner) => ({
+        ...inner,
+        launchThread: (args: Parameters<typeof inner.launchThread>[0]) => {
+          seen.push(args.modelSelection)
+          return inner.launchThread(args)
+        }
+      }))
+    ).pipe(Layer.provide(FakeT3ClientLayer("work")))
+    const small = { instanceId: "claudeAgent", model: "claude-haiku-5-5" }
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      yield* t3.launchThread({ projectId: "proj-work", title: "SWA smoke m", message: "hi" })
+      yield* t3.launchThread({ projectId: "proj-work", title: "SWA smoke n", message: "hi", modelSelection: { instanceId: "a", model: "b" } })
+      expect(seen).toEqual([small, { instanceId: "a", model: "b" }])
+    }).pipe(Effect.provide(DryRunT3ClientLayerWith({ smokeModel: small }).pipe(Layer.provide(recording))))
+  })
 
   it.effect("allows the Host thread only by its exact title, and only the Host project", () =>
     Effect.gen(function*() {

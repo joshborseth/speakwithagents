@@ -14,15 +14,16 @@ import { redactTokens } from "../settings/gatewayUrl.ts"
 import { Nocturne } from "../theme/Nocturne.ts"
 import { GatewayClient, type GatewayConfig, type GatewayStatus } from "./GatewayClient.ts"
 
-/** One spoken line from a gateway's `/eventlog`. Receipts are not transcript lines. */
+/** One spoken line from a gateway's history (`/eventlog` or `ListSpeechHistory`). Receipts are not transcript lines. */
 export type SpeechLogEntry =
   | { readonly _tag: "UserSaid"; readonly payload: Events.UserSaidPayload }
   | { readonly _tag: "HostReplied"; readonly payload: Events.HostRepliedPayload }
   | { readonly _tag: "AgentSpoke"; readonly payload: Events.AgentSpokePayload }
 
 /**
- * Why a gateway's history could not be read. `Unsupported` means this
- * JavaScript engine can't run the event-log client at all, so it is not retried.
+ * Why a gateway's history could not be read. `Unsupported` means it can never
+ * work for this engine or gateway (no WebCrypto for the event-log client, or a
+ * gateway older than `ListSpeechHistory`), so it is not retried.
  */
 export class SpeechHistoryError extends Data.TaggedError("SpeechHistoryError")<{
   readonly reason: "Unsupported" | "Failed"
@@ -97,17 +98,35 @@ export const hasWebCrypto = (): boolean => {
   return typeof c === "object" && c !== null && typeof Reflect.get(c, "subtle") === "object"
 }
 
+/** Where one gateway's history comes from. */
+export interface HistoryTarget {
+  readonly environment: Environment
+  /** The gateway's `/rpc` URL (with its token). */
+  readonly url: string
+}
+
+/** Which history source this engine can use. */
+export type HistorySourceKind = "eventlog" | "rpc"
+
+/** `/eventlog` needs WebCrypto to sign in; without it (Hermes today) history comes from `ListSpeechHistory`. */
+export const chooseHistorySource = (webCrypto: boolean): HistorySourceKind => (webCrypto ? "eventlog" : "rpc")
+
+const OLD_GATEWAY = /Unknown request tag/i
+
 /**
- * Reads one gateway's speech log: its history, then new lines as the gateway
- * writes them, until the connection ends.
+ * Reads one gateway's speech history. The stream stays open while the
+ * gateway is connected: the event-log source appends lines as the gateway
+ * writes them; the RPC source lists once (live lines arrive on
+ * `SubscribeEvents` anyway).
  */
 export class SpeechLogSource extends Context.Service<SpeechLogSource, {
-  readonly open: (url: string) => Stream.Stream<SpeechLogEntry, SpeechHistoryError>
+  readonly kind: HistorySourceKind
+  readonly open: (target: HistoryTarget) => Stream.Stream<SpeechLogEntry, SpeechHistoryError>
 }>()("swa/SpeechLogSource") {
   /**
    * The `effect/eventlog` client: an in-memory journal, a fresh identity per
    * connection and the unencrypted remote over the gateway's `/eventlog`
-   * WebSocket (NDJSON, store `"default"`).
+   * WebSocket (schema-binary frames, store `"default"`).
    */
   static readonly layerRemote = (options: {
     readonly webSocketConstructor?: Layer.Layer<Socket.WebSocketConstructor> | undefined
@@ -115,7 +134,8 @@ export class SpeechLogSource extends Context.Service<SpeechLogSource, {
     readonly webCrypto?: (() => boolean) | undefined
   } = {}): Layer.Layer<SpeechLogSource> =>
     Layer.succeed(SpeechLogSource, {
-      open: (url) =>
+      kind: "eventlog",
+      open: ({ url }) =>
         Stream.unwrap(
           Effect.gen(function*() {
             if (!(options.webCrypto ?? hasWebCrypto)()) {
@@ -136,9 +156,10 @@ export class SpeechLogSource extends Context.Service<SpeechLogSource, {
               pingInterval: "10 seconds",
               pingTimeout: "15 seconds"
             }).pipe(
-              Layer.provide(Socket.layerWebSocket(url, { openTimeout: "10 seconds" })),
+              Layer.provide(Socket.layerWebSocket(eventLogUrl(url), { openTimeout: "10 seconds" })),
               Layer.provide(options.webSocketConstructor ?? Socket.layerWebSocketConstructorGlobal),
-              Layer.provide(RpcSerialization.layerNdjson)
+              // The gateway serves `/eventlog` with schema-binary frames (its entries are bytes).
+              Layer.provide(RpcSerialization.layerSchemaBinary())
             )
             const identity = Layer.effect(EventLog.Identity, EventLog.makeIdentity).pipe(
               Layer.provide(EventLogEncryption.layerSubtle)
@@ -158,6 +179,64 @@ export class SpeechLogSource extends Context.Service<SpeechLogSource, {
           })
         )
     })
+
+  /**
+   * `ListSpeechHistory` on the gateway's own `/rpc` connection: one list per
+   * (re)connect. A gateway older than that RPC gives no history, quietly.
+   */
+  static readonly layerRpc = (options: { readonly limit?: number | undefined } = {}): Layer.Layer<
+    SpeechLogSource,
+    never,
+    GatewayClient
+  > =>
+    Layer.effect(
+      SpeechLogSource,
+      Effect.gen(function*() {
+        const gateway = yield* GatewayClient
+        return {
+          kind: "rpc" as const,
+          open: ({ environment }) =>
+            gateway.listSpeechHistory(environment, options.limit ?? 200).pipe(
+              Effect.mapError((error) =>
+                OLD_GATEWAY.test(error.reason)
+                  ? new SpeechHistoryError({
+                    reason: "Unsupported",
+                    message: "this gateway is older than ListSpeechHistory, so there is no history"
+                  })
+                  : new SpeechHistoryError({ reason: "Failed", message: error.reason })
+              ),
+              Effect.map((entries): ReadonlyArray<SpeechLogEntry> => entries),
+              Stream.fromEffect,
+              Stream.flatMap((entries) => Stream.fromIterable(entries)),
+              // Done until the next reconnect, which opens it again.
+              Stream.concat(Stream.never)
+            )
+        }
+      })
+    )
+
+  /**
+   * The event-log client where this engine has WebCrypto, `ListSpeechHistory`
+   * otherwise (Hermes on device today).
+   */
+  static readonly layerAuto = (options: {
+    readonly webCrypto?: (() => boolean) | undefined
+    readonly webSocketConstructor?: Layer.Layer<Socket.WebSocketConstructor> | undefined
+    readonly limit?: number | undefined
+  } = {}): Layer.Layer<SpeechLogSource, never, GatewayClient> =>
+    Layer.unwrap(
+      Effect.gen(function*() {
+        const kind = chooseHistorySource((options.webCrypto ?? hasWebCrypto)())
+        yield* Effect.logInfo(
+          kind === "eventlog"
+            ? "[history] reading /eventlog (WebCrypto available)"
+            : "[history] no WebCrypto here: loading history with ListSpeechHistory"
+        )
+        return kind === "eventlog"
+          ? SpeechLogSource.layerRemote({ webSocketConstructor: options.webSocketConstructor })
+          : SpeechLogSource.layerRpc({ limit: options.limit })
+      })
+    )
 }
 
 /** How one gateway's history is doing, for logs and tests. */
@@ -169,17 +248,20 @@ export type HistoryState =
 
 const OFF: HistoryState = { _tag: "Off" }
 
-/** The URL each environment's history should read now: only while its RPC connection is up. */
-const targets = (config: GatewayConfig, status: GatewayStatus): Record<Environment, string | null> => ({
-  personal: config.personalUrl && status.personal._tag === "Connected" ? config.personalUrl : null,
-  work: config.workUrl && status.work._tag === "Connected" ? config.workUrl : null
-})
+const ENVIRONMENTS: ReadonlyArray<Environment> = ["personal", "work"]
+
+/** The URL an environment's history should read now: only while its RPC connection is up. */
+const targetUrl = (environment: Environment, config: GatewayConfig, status: GatewayStatus): string | null => {
+  const url = environment === "personal" ? config.personalUrl : config.workUrl
+  return url && status[environment]._tag === "Connected" ? url : null
+}
 
 /**
- * The transcript history of every connected gateway, from its `/eventlog`.
- * One reader per gateway, started and stopped with its RPC connection. A
- * reader that fails is logged and retried with backoff; it never affects the
- * voice path or the other gateway.
+ * The transcript history of every connected gateway. One reader per gateway,
+ * started on connect, restarted on every reconnect and stopped on
+ * disconnect. A reader that fails is logged and retried with backoff; one
+ * that can't work here (no WebCrypto, an older gateway) logs once and stops.
+ * It never affects the voice path or the other gateway.
  */
 export class SpeechHistory extends Context.Service<SpeechHistory, {
   /** Batches of logged lines (history first, then live), already mapped to transcript lines. */
@@ -203,15 +285,18 @@ export class SpeechHistory extends Context.Service<SpeechHistory, {
       const setState = (environment: Environment, state: HistoryState) =>
         SubscriptionRef.update(statesRef, (s) => ({ ...s, [environment]: state }))
 
-      const readOnce = (environment: Environment, url: string) =>
-        source.open(eventLogUrl(url)).pipe(
+      const readOnce = (target: HistoryTarget) =>
+        source.open(target).pipe(
           Stream.chunks,
           Stream.runForEach((batch) => PubSub.publish(pubsub, batch.map(toTranscriptItem))),
           Effect.tapError((error) =>
-            Effect.logWarning(`[history] ${environment} event log: ${error.message}`).pipe(
-              Effect.andThen(setState(environment, error.reason === "Unsupported"
-                ? { _tag: "Unavailable", reason: error.message }
-                : { _tag: "Retrying", reason: error.message }))
+            Effect.logWarning(`[history] ${target.environment}: ${error.message}`).pipe(
+              Effect.andThen(setState(
+                target.environment,
+                error.reason === "Unsupported"
+                  ? { _tag: "Unavailable", reason: error.message }
+                  : { _tag: "Retrying", reason: error.message }
+              ))
             )
           )
         )
@@ -220,8 +305,8 @@ export class SpeechHistory extends Context.Service<SpeechHistory, {
         url === null
           ? setState(environment, OFF)
           : setState(environment, { _tag: "Reading" }).pipe(
-            Effect.andThen(readOnce(environment, url)),
-            // The connection closed cleanly: read again after a pause (lines already shown are skipped).
+            Effect.andThen(readOnce({ environment, url })),
+            // The event log closed cleanly: read again after a pause (lines already shown are skipped).
             Effect.andThen(Effect.sleep(retryBase)),
             Effect.retry({
               while: (error) => error.reason !== "Unsupported",
@@ -232,20 +317,16 @@ export class SpeechHistory extends Context.Service<SpeechHistory, {
             Effect.catch(() => Effect.void)
           )
 
-      yield* Stream.zipLatest(gateway.config, gateway.status).pipe(
-        Stream.map(([config, status]) => targets(config, status)),
-        Stream.changesWith((a, b) => a.personal === b.personal && a.work === b.work),
-        Stream.switchMap((t) =>
-          Stream.fromEffect(
-            Effect.all([follow("personal", t.personal), follow("work", t.work)], {
-              concurrency: "unbounded",
-              discard: true
-            })
-          )
-        ),
-        Stream.runDrain,
-        Effect.forkScoped
-      )
+      // Each gateway on its own, so one reconnecting doesn't reread the other.
+      for (const environment of ENVIRONMENTS) {
+        yield* Stream.zipLatest(gateway.config, gateway.status).pipe(
+          Stream.map(([config, status]) => targetUrl(environment, config, status)),
+          Stream.changes,
+          Stream.switchMap((url) => Stream.fromEffect(follow(environment, url))),
+          Stream.runDrain,
+          Effect.forkScoped
+        )
+      }
 
       return {
         items: Stream.fromPubSub(pubsub),

@@ -12,6 +12,7 @@ import {
   SpeechError,
   SttResult
 } from "./Domain.ts"
+import { SpeechHistoryEntry } from "./Events.ts"
 
 export const ListAgents = Rpc.make("ListAgents", {
   success: Schema.Array(Agent),
@@ -145,6 +146,17 @@ export const Speak = Rpc.make("Speak", {
   stream: true
 })
 
+/**
+ * The most recent spoken lines (`UserSaid`, `HostReplied`, `AgentSpoke`; never `ActionExecuted`)
+ * from this gateway's event log, oldest first. `limit` defaults to 200 and is clamped to 1..500.
+ * For clients that cannot use `/eventlog` (no WebCrypto, e.g. Hermes).
+ */
+export const ListSpeechHistory = Rpc.make("ListSpeechHistory", {
+  payload: { limit: Schema.optionalKey(Schema.Int) },
+  success: Schema.Array(SpeechHistoryEntry),
+  error: GatewayUnavailable
+})
+
 export class GatewayRpcs extends RpcGroup.make(
   ListAgents,
   SubscribeEvents,
@@ -157,5 +169,6 @@ export class GatewayRpcs extends RpcGroup.make(
   Interrupt,
   RespondPending,
   Speak,
-  SetHandsFree
+  SetHandsFree,
+  ListSpeechHistory
 ) {}

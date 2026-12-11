@@ -199,11 +199,14 @@ const toUnavailable = (e: T3Error) => new GatewayUnavailable({ reason: t3ErrorRe
 
 const NullableString = Schema.optional(Schema.NullOr(Schema.String))
 
+const ModelSelectionWire = Schema.Struct({ instanceId: Schema.String, model: Schema.String })
+
 const ProjectListOut = Schema.Struct({
   projects: Schema.Array(Schema.Struct({
     id: Schema.String,
     title: Schema.String,
-    workspaceRoot: Schema.String
+    workspaceRoot: Schema.String,
+    defaultModelSelection: Schema.optional(Schema.NullOr(ModelSelectionWire))
   }))
 })
 
@@ -218,6 +221,8 @@ const ThreadListItem = Schema.Struct({
   waitingForInput: Schema.optional(Schema.NullOr(Schema.Boolean)),
   parentThreadId: NullableString,
   latestRunId: NullableString,
+  providerInstanceId: NullableString,
+  model: NullableString,
   updatedAt: Schema.String
 })
 
@@ -654,6 +659,13 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
       Effect.catchTag("SessionLost", (e) =>
         Effect.fail(new T3TransportError({ operation: name, reason: "MCP session refused twice", status: e.status }))),
       Effect.flatMap(decodeWith(schema, name)),
+      // Every failed T3 call is logged with the tool, T3's own error text and the argument names.
+      Effect.tapError((e) =>
+        isNoSteerableRun(e)
+          // Expected: "restart" on a thread with no running turn; sendMessage falls back.
+          ? Effect.logDebug(`[t3] ${name}: no running turn to restart; falling back`)
+          : Effect.logWarning(`[t3] ${name} failed: ${t3ErrorReason(e)} (args: ${Object.keys(args).join(", ")})`)
+      ),
       Effect.withSpan("t3.callTool", { attributes: { tool: name } })
     )
 
@@ -676,6 +688,21 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
         needed.every((id) => cached.projects.some((p) => p.projectId === id))
       const projects = fresh ? cached.projects : yield* fetchProjects
       return new Map(projects.map((p) => [p.projectId, p.name]))
+    })
+
+  /**
+   * The model to launch with in a project when the caller named none: the project's default
+   * model, else the model of its most recent thread (what the user already runs there). `null`
+   * when neither exists (T3 then uses the project default, or refuses with its own error).
+   */
+  const modelFor = (projectId: string) =>
+    Effect.gen(function*() {
+      const projects = yield* callTool("t3_project_list", { limit: 100 }, ProjectListOut)
+      const fromProject = projects.projects.find((p) => p.id === projectId)?.defaultModelSelection
+      if (fromProject) return { instanceId: fromProject.instanceId, model: fromProject.model }
+      const recent = yield* callTool("t3_thread_list", { projectId, limit: 20 }, ThreadListOut)
+      const used = recent.threads.find((t) => t.providerInstanceId && t.model)
+      return used?.providerInstanceId && used.model ? { instanceId: used.providerInstanceId, model: used.model } : null
     })
 
   // ----- pending requests (approvals are only ever named by needs_input milestones) -----
@@ -1079,10 +1106,13 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
 
     launchThread: ({ projectId, title, message, modelSelection, runtimeMode, scratch }) =>
       Effect.gen(function*() {
+        // T3 refuses a launch with no model when the target (always, for a Scratch folder) has
+        // no default model, so pick one explicitly.
+        const model = modelSelection ?? (yield* modelFor(projectId))
         const out = yield* callTool("t3_thread_launch", {
           ...(scratch ? { scratch: true } : { projectId }),
           title,
-          ...(modelSelection ? { modelSelection } : {}),
+          ...(model ? { modelSelection: model } : {}),
           ...(runtimeMode ? { runtimeMode } : {}),
           interactionMode: "default",
           message,
@@ -1196,7 +1226,11 @@ export const dryRunAllowsTitle = (title: string): boolean =>
  * Smoke threads it launches go into a new T3 Scratch folder (never a real project checkout) and
  * run in approval-required mode unless a mode is given. Turn on with `SWA_DRY_RUN_ACTIONS=1`.
  */
-export const DryRunT3ClientLayer = Layer.effect(
+export const DryRunT3ClientLayerWith = (options: {
+  /** Model for smoke threads launched without one (the gateway passes the Host's small model). */
+  readonly smokeModel?: T3ModelSelection | undefined
+} = {}) =>
+  Layer.effect(
   T3Client,
   Effect.gen(function*() {
     const inner = yield* T3Client
@@ -1229,7 +1263,13 @@ export const DryRunT3ClientLayer = Layer.effect(
       launchThread: (args) => {
         if (args.title === DRY_RUN_HOST_THREAD_TITLE) return inner.launchThread(args)
         if (args.title.startsWith(DRY_RUN_SMOKE_PREFIX)) {
-          return inner.launchThread({ ...args, scratch: true, runtimeMode: args.runtimeMode ?? "approval-required" })
+          const modelSelection = args.modelSelection ?? options.smokeModel
+          return inner.launchThread({
+            ...args,
+            ...(modelSelection ? { modelSelection } : {}),
+            scratch: true,
+            runtimeMode: args.runtimeMode ?? "approval-required"
+          })
         }
         return Effect.logWarning(`[dry-run] would launch thread "${args.title}"; skipped`).pipe(
           Effect.andThen(randomUuid),
@@ -1249,6 +1289,9 @@ export const DryRunT3ClientLayer = Layer.effect(
     }
   })
 )
+
+/** {@link DryRunT3ClientLayerWith} with no smoke model (smoke launches use the project's model). */
+export const DryRunT3ClientLayer = DryRunT3ClientLayerWith()
 
 // ---------------------------------------------------------------------------------------------
 // Fake (demo mode and tests)

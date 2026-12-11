@@ -109,18 +109,49 @@ describe("SWAAudioBridge contract", () => {
         const fiber = yield* audio.pcmChunks.pipe(Stream.take(2), Stream.runCollect, Effect.forkChild)
         yield* Effect.yieldNow
         expect(native.calls.some((c) => c.method === "addListener" && c.args[0] === "SWAAudioChunk")).toBe(true)
-        native.emit("SWAAudioChunk", { seq: 1, pcm16Base64: "AQID/w==" })
+        native.emit("SWAAudioChunk", { seq: 1, pcm16Base64: "AQID/w==", sampleRate: 16_000, final: false, level: 0.5, rms: 0.12 })
         native.emit("SWAAudioChunk", { seq: "bad" })
-        native.emit("SWAAudioChunk", { seq: 2, pcm16Base64: "", final: true })
+        native.emit("SWAAudioChunk", { seq: 2, pcm16Base64: "", sampleRate: 16_000, final: true, level: 0, rms: 0 })
         const chunks = yield* Fiber.join(fiber)
-        expect(chunks.map((c) => [c.seq, Array.from(c.pcm16), c.sampleRate, c.final])).toEqual([
-          [1, [1, 2, 3, 255], 16_000, false],
-          [2, [], 16_000, true]
+        expect(chunks.map(({ chunk: c, rms }) => [c.seq, Array.from(c.pcm16), c.sampleRate, c.final, rms])).toEqual([
+          [1, [1, 2, 3, 255], 16_000, false, 0.12],
+          [2, [], 16_000, true, 0]
         ])
         expect(native.calls.some((c) => c.method === "removeListeners")).toBe(true)
 
         yield* audio.playPcmChunk(new AudioChunk({ seq: 0, pcm16: new Uint8Array([1, 2, 3, 255]), sampleRate: 24_000, final: false }))
         expect(native.calls.at(-1)).toEqual({ module: "SWAAudioBridge", method: "playPcmChunk", args: ["AQID/w==", 24_000] })
+      }).pipe(Effect.provide(AudioBridge.layerNative.pipe(Layer.provide(native.layer))))
+    }))
+})
+
+describe("SWAAudioBridge playback and capture results", () => {
+  it.effect("SWAPlaybackEnded: drained / interrupted / deviceChanged end playback; stopped does not", () =>
+    Effect.gen(function*() {
+      const native = makeDevice({ SWAAudioBridge: { addListener: noop, removeListeners: noop } })
+      yield* Effect.gen(function*() {
+        const audio = yield* AudioBridge
+        const fiber = yield* audio.playbackEnded.pipe(Stream.take(3), Stream.runCollect, Effect.forkChild)
+        yield* Effect.yieldNow
+        native.emit("SWAPlaybackEnded", { reason: "stopped" })
+        native.emit("SWAPlaybackEnded", { reason: "drained" })
+        native.emit("swaAudioState", { playing: false })
+        native.emit("SWAPlaybackEnded", { reason: "bogus" })
+        native.emit("SWAPlaybackEnded", { reason: "interrupted" })
+        native.emit("SWAPlaybackEnded", { reason: "deviceChanged" })
+        expect(Array.from(yield* Fiber.join(fiber))).toEqual(["drained", "interrupted", "deviceChanged"])
+      }).pipe(Effect.provide(AudioBridge.layerNative.pipe(Layer.provide(native.layer))))
+    }))
+
+  it.effect("startCapture: a cancelled start is not a running capture", () =>
+    Effect.gen(function*() {
+      let result: unknown = { sampleRate: 16_000, channels: 1, format: "pcm_s16le" }
+      const native = makeDevice({ SWAAudioBridge: { startCapture: () => Promise.resolve(result) } })
+      yield* Effect.gen(function*() {
+        const audio = yield* AudioBridge
+        yield* audio.startCapture
+        result = { sampleRate: 16_000, channels: 1, format: "pcm_s16le", cancelled: true }
+        expect((yield* Effect.flip(audio.startCapture)).code).toBe("CANCELLED")
       }).pipe(Effect.provide(AudioBridge.layerNative.pipe(Layer.provide(native.layer))))
     }))
 })

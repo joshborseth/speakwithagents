@@ -235,3 +235,43 @@ describe("durable deliveries through the hub", () => {
       expect(yield* deliveries.offer(offer("run:1"))).toBe("duplicate")
     }).pipe(Effect.provide(DeliveriesLive(60).pipe(Layer.provide(NodeSqliteLive(":memory:"))))))
 })
+
+/** An `AgentUpdated` for `agentId` that carries no unheard text: apps drop the banner on it. */
+const clearsBanner = (agentId: AgentId) => (e: GatewayEvent) =>
+  e._tag === "AgentUpdated" && e.agent.id === agentId && e.agent.unheardSummary === undefined && e.reason === undefined
+
+describe("every connected app drops the banner when a delivery ends", () => {
+  it.effect("on the hear timeout", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const deliveries = yield* TurnDeliveries
+      const events: Array<GatewayEvent> = []
+      yield* recordAll(hub, events)
+      const ticker = yield* Effect.forkChild(
+        Effect.forever(TestClock.adjust("100 millis").pipe(Effect.andThen(Effect.promise(() => new Promise((r) => setTimeout(r, 1))))))
+      )
+      yield* hub.handleMilestone(settledGeorge)
+      const bannerAt = events.findIndex((e) => e._tag === "AgentUpdated" && e.agent.unheardSummary !== undefined)
+      expect(bannerAt).toBeGreaterThanOrEqual(0)
+      while ((yield* deliveries.pending(george)) !== null || !events.slice(bannerAt + 1).some(clearsBanner(george))) {
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 2)))
+      }
+      yield* Fiber.interrupt(ticker)
+      expect(utterances(events)).toEqual([])
+    }).pipe(Effect.scoped, Effect.provide(hubLayer({ hearTimeoutSeconds: 60 }))), 30_000)
+
+  it.live("when another device hears it", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const deliveries = yield* TurnDeliveries
+      const events: Array<GatewayEvent> = []
+      yield* hub.handleMilestone(settledGeorge)
+      const pending = yield* deliveries.pending(george)
+      expect(pending).not.toBeNull()
+      // This device only listens; the delivery is completed elsewhere (e.g. the phone's HearWaiting).
+      yield* recordAll(hub, events)
+      if (pending) yield* deliveries.markHeard(pending)
+      yield* eventually(Effect.sync(() => events.some(clearsBanner(george))))
+      expect(yield* deliveries.pending(george)).toBeNull()
+    }).pipe(Effect.scoped, Effect.provide(hubLayer())))
+})

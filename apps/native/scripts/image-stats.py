@@ -6,9 +6,16 @@
       give or take a few stray pixels). Prints a JSON line with the numbers either way.
       Both app screens are dark, so this counts colors rather than testing brightness.
 
-  image-stats.py diff <png-a> <png-b> [--crop-top F] [--crop-bottom F]
+  image-stats.py diff <png-a> <png-b> [--crop-top F] [--crop-bottom F] [--min-change F]
       Prints a JSON line with the share of sampled pixels that changed between the two
-      images (to see whether an animation moved). Always exits 0.
+      images (to see whether an animation moved). Exits 3 when that share is below
+      --min-change (default 0: never), else 0.
+
+  image-stats.py region <png> --x0 F --x1 F --y0 F --y1 F [--min-share F]
+      Prints a JSON line with the share of near-white pixels (every channel at least
+      NEAR_WHITE_MIN, channels within NEAR_WHITE_SPREAD of each other) inside the box
+      x0..x1, y0..y1 (fractions of the width and height, from the top left). Exits 3 when
+      the share is below --min-share, else 0. Used to see that a light button is drawn.
 
 --crop-top / --crop-bottom drop that fraction of the image height first (the iOS status
 bar and home indicator, the macOS title bar), so system chrome alone cannot pass the
@@ -34,6 +41,8 @@ import zlib
 MAX_EDGE = 360  # pixels on the long edge after shrinking
 MIN_DISTINCT_COLORS = 6  # after quantizing to 4 bits per channel
 MIN_NON_DOMINANT_SHARE = 0.004  # at least 0.4% of pixels differ from the main color
+NEAR_WHITE_MIN = 205  # the talk button is #f4f4f8 to #e7e7ef; dark glass is below 40
+NEAR_WHITE_SPREAD = 40  # near white means gray-ish, not a bright accent color
 
 
 def shrink(path: str, workdir: str) -> str:
@@ -136,15 +145,24 @@ def read_png(path: str) -> tuple[int, int, int, bytes]:
     return width, height, channels, bytes(out)
 
 
-def pixels(path: str, crop_top: float, crop_bottom: float, workdir: str) -> list[tuple[int, int, int]]:
+def pixels(
+    path: str,
+    crop_top: float,
+    crop_bottom: float,
+    workdir: str,
+    crop_left: float = 0.0,
+    crop_right: float = 0.0,
+) -> list[tuple[int, int, int]]:
     width, height, channels, raw = read_png(shrink(path, workdir))
     first = int(height * crop_top)
     last = max(first + 1, int(height * (1.0 - crop_bottom)))
+    left = int(width * crop_left)
+    right = max(left + 1, int(width * (1.0 - crop_right)))
     step = max(1, max(width, height) // MAX_EDGE)
     result = []
     for y in range(first, min(last, height), step):
         base = y * width * channels
-        for x in range(0, width, step):
+        for x in range(left, min(right, width), step):
             i = base + x * channels
             if channels >= 3:
                 result.append((raw[i], raw[i + 1], raw[i + 2]))
@@ -185,17 +203,42 @@ def diff(args: argparse.Namespace, workdir: str) -> int:
     changed = sum(
         1 for i in range(n) if abs(a[i][0] - b[i][0]) + abs(a[i][1] - b[i][1]) + abs(a[i][2] - b[i][2]) > 24
     )
+    share = changed / (n or 1)
     print(
         json.dumps(
             {
                 "images": [os.path.basename(args.image), os.path.basename(args.other)],
                 "sampledPixels": n,
-                "changedShare": round(changed / (n or 1), 4),
+                "changedShare": round(share, 4),
+                "minChange": args.min_change,
                 "sameSize": len(a) == len(b),
             }
         )
     )
-    return 0
+    return 3 if share < args.min_change or n == 0 else 0
+
+
+def region(args: argparse.Namespace, workdir: str) -> int:
+    for name in ("x0", "x1", "y0", "y1"):
+        if not 0.0 <= getattr(args, name) <= 1.0:
+            raise ValueError(f"--{name} must be between 0 and 1")
+    if args.x0 >= args.x1 or args.y0 >= args.y1:
+        raise ValueError("empty region")
+    pix = pixels(args.image, args.y0, 1.0 - args.y1, workdir, args.x0, 1.0 - args.x1)
+    white = sum(1 for r, g, b in pix if min(r, g, b) >= NEAR_WHITE_MIN and max(r, g, b) - min(r, g, b) <= NEAR_WHITE_SPREAD)
+    share = white / (len(pix) or 1)
+    print(
+        json.dumps(
+            {
+                "image": os.path.basename(args.image),
+                "region": [args.x0, args.x1, args.y0, args.y1],
+                "sampledPixels": len(pix),
+                "nearWhiteShare": round(share, 4),
+                "minShare": args.min_share,
+            }
+        )
+    )
+    return 3 if share < args.min_share or not pix else 0
 
 
 def main() -> int:
@@ -206,12 +249,19 @@ def main() -> int:
         p.add_argument("image")
         if name == "diff":
             p.add_argument("other")
+            p.add_argument("--min-change", type=float, default=0.0)
         p.add_argument("--crop-top", type=float, default=0.0)
         p.add_argument("--crop-bottom", type=float, default=0.0)
+    p = sub.add_parser("region")
+    p.add_argument("image")
+    for name in ("--x0", "--x1", "--y0", "--y1"):
+        p.add_argument(name, type=float, required=True)
+    p.add_argument("--min-share", type=float, default=0.0)
     args = parser.parse_args()
+    commands = {"blank": blank, "diff": diff, "region": region}
     with tempfile.TemporaryDirectory(prefix="swa-image-") as workdir:
         try:
-            return blank(args, workdir) if args.command == "blank" else diff(args, workdir)
+            return commands[args.command](args, workdir)
         except (OSError, ValueError, zlib.error, KeyError, struct.error) as error:
             print(json.dumps({"image": args.image, "error": str(error)}))
             return 2

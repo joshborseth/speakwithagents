@@ -345,6 +345,30 @@ describe("voice actions through the Host thread", () => {
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
+  it.effect("an explicit start command is started even when the Host answers host_reply (seen live)", () => {
+    const script = new Script()
+    script.hostReply = () => directive({ action: "host_reply", spoken: "Got it, starting a new SWA smoke start thread." })
+    return Effect.gen(function*() {
+      const r = yield* say("Start a new thread SWA smoke start. Reply with one short friendly sentence and do nothing else.")
+      const launch = script.agentOps("launchThread").find((c) => c.args.host === false)
+      expect(launch?.args).toMatchObject({
+        title: "SWA smoke start",
+        message: "SWA smoke start. Reply with one short friendly sentence and do nothing else."
+      })
+      expect(r.receipt?.kind).toBe("started")
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+
+  it.effect("a host_reply to an utterance that only mentions a new thread is not overridden", () => {
+    const script = new Script()
+    script.hostReply = () => directive({ action: "host_reply", spoken: "No new threads today." })
+    return Effect.gen(function*() {
+      const r = yield* say("Did anyone start a new thread today?")
+      expect(script.agentOps("launchThread")).toEqual([])
+      expect(r.receipt).toBeNull()
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+
   it.effect("start with no usable project launches nothing and says why", () => {
     const script = new Script()
     script.projects = [{ projectId: "proj-host", name: "SpeakWithAgents Host", path: "/h" }]

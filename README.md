@@ -61,7 +61,7 @@ bun run gateway serve --demo --env personal --port 8787
    bun run gateway serve --env personal --port 8787 --db ./data/personal.sqlite
    ```
 
-Every setting is read in one place (`packages/gateway/src/config/GatewayConfig.ts`); `.env.example` lists them all. Invalid values (for example a non-numeric `SWA_HOST_TIMEOUT_MS` or an unknown `HEX_MODEL`) stop the gateway at startup with a message naming the variable. One SQLite file (WAL mode) holds the cluster, the turn-delivery workflows and the event log. A turn waiting to be heard survives a restart, and a turn already spoken is not offered again. `/rpc` and `/eventlog` both require the gateway token. `/eventlog` is read-only for clients and uses Effect RPC's binary framing (`RpcSerialization.layerSchemaBinary()`).
+Every setting is read in one place (`packages/gateway/src/config/GatewayConfig.ts`); `.env.example` lists them all. Invalid values (for example a non-numeric `SWA_HOST_TIMEOUT_MS` or an unknown `HEX_MODEL`) stop the gateway at startup with a message naming the variable. One SQLite file (WAL mode) holds the cluster, the turn-delivery workflows and the event log. A turn waiting to be heard survives a restart, and a turn already spoken is not offered again. `/rpc` and `/eventlog` both require the gateway token. `/eventlog` is read-only for clients and uses Effect RPC's binary framing (`RpcSerialization.layerSchemaBinary()`). Clients without WebCrypto (Hermes), which cannot sign in to `/eventlog`, read the same lines through the `ListSpeechHistory` RPC on `/rpc`.
 
 ## Download & install (Mac and iPhone)
 
@@ -74,13 +74,15 @@ Step-by-step instructions, including first launch and building from source, are 
 
 ## Building & sideloading on Apple devices (free Apple ID)
 
-GitHub Actions builds the apps on macOS runners: `.github/workflows/apple.yml` on every pull request (workflow artifacts) and `.github/workflows/release.yml` on every push to `main` (the `nightly` release); both use `.github/workflows/build-apple.yml`. The same workflow also launches both apps as smoke tests (the iOS app in a simulator, the Mac app on the runner), once plain and once with `-swa.demo YES`, and fails when an app crashes, logs a fatal JavaScript error or renders a blank screen; a nightly release is published only when they pass. Screenshots, logs and crash reports are kept as the `launch-smoke-ios-simulator` and `launch-smoke-macos` workflow artifacts. To run them on your own Mac after `pod install`:
+GitHub Actions builds the apps on macOS runners: `.github/workflows/apple.yml` on every pull request (workflow artifacts) and `.github/workflows/release.yml` on every push to `main` (the `nightly` release); both use `.github/workflows/build-apple.yml`. The same workflow also launches both apps as smoke tests (the iOS app in a simulator, the Mac app on the runner), once plain and once with `-swa.demo YES -swa.forceMotion YES`, and fails when an app crashes, logs a fatal JavaScript error, renders a blank screen or (in the demo) shows a Living Tangle that does not move; a nightly release is published only when they pass. They also warn when the hold-to-talk button is missing from the bottom dock. Screenshots and `summary.md` are kept as the small `launch-smoke-ios-screenshots` and `launch-smoke-macos-screenshots` workflow artifacts; logs and crash reports as `launch-smoke-ios-logs` and `launch-smoke-macos-logs`. To run them on your own Mac after `pod install`:
 
 ```bash
 cd apps/native
 APP="$(scripts/build-ios-simulator.sh | tail -n 1)" && scripts/ios-simulator-smoke.sh "$APP" ios/build/launch-smoke
 scripts/macos-launch-smoke.sh /path/to/SpeakWithAgents.app macos/build/launch-smoke
-``` To build and run on your iPhone from Xcode with a free Apple ID instead (7-day re-sign, no paid Developer Program required):
+```
+
+To build and run on your iPhone from Xcode with a free Apple ID instead (7-day re-sign, no paid Developer Program required):
 
 ```bash
 cd apps/native

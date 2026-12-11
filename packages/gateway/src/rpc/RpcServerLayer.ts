@@ -31,6 +31,7 @@ export const StatusRoute = HttpRouter.add(
       ok: true,
       environment: cfg.environment,
       demoMode: cfg.demoMode,
+      dryRunActions: cfg.dryRunActions,
       stt: stt.provider,
       tts: tts.provider
     })

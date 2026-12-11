@@ -1,7 +1,8 @@
-import { Glass, Pressable } from "@effect/ui-native/kit"
+import { Pressable } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { TranscriptItem } from "@swa/protocol"
 import { envTheme, hexWithAlpha, Nocturne } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface TranscriptPanelProps<Msg> {
   readonly open: boolean
@@ -30,12 +31,7 @@ export const TranscriptPanel = <Msg>(h: Native.H<Msg>, props: TranscriptPanelPro
 
   const { isMac } = props
 
-  return Glass(h, {
-    props: {
-      cornerRadius: isMac ? 0 : Nocturne.radii.sheet,
-      material: "sheet"
-    }
-  })
+  return h.view
     .prop("testID", isMac ? "mac-transcript-drawer" : "phone-transcript-sheet")
     .style(
       isMac
@@ -48,7 +44,8 @@ export const TranscriptPanel = <Msg>(h: Native.H<Msg>, props: TranscriptPanelPro
           zIndex: 35,
           backgroundColor: Nocturne.colors.surface,
           borderLeftWidth: 1,
-          borderLeftColor: Nocturne.colors.hair
+          borderLeftColor: Nocturne.colors.hair,
+          overflow: "hidden"
         }
         : {
           position: "absolute",
@@ -61,10 +58,12 @@ export const TranscriptPanel = <Msg>(h: Native.H<Msg>, props: TranscriptPanelPro
           borderTopWidth: 1,
           borderTopColor: Nocturne.colors.hairStrong,
           borderTopLeftRadius: Nocturne.radii.sheet,
-          borderTopRightRadius: Nocturne.radii.sheet
+          borderTopRightRadius: Nocturne.radii.sheet,
+          overflow: "hidden"
         }
     )
     .children(
+      GlassBackdrop(h, "sheet"),
       !isMac &&
         h.view.style({
           width: 38,

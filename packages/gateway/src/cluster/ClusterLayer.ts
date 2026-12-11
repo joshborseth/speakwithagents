@@ -2,6 +2,7 @@ import { Layer } from "effect"
 import { ClusterWorkflowEngine, SingleRunner } from "effect/cluster"
 import { Digest } from "effect/crypto"
 import { AgentThreadLive } from "./AgentThread.ts"
+import { DeliveryNoticesLive } from "./DeliveryNotices.ts"
 import { TurnDeliveriesLive } from "./TurnDeliveries.ts"
 import { TurnDeliveryLive } from "./TurnWorkflow.ts"
 
@@ -18,10 +19,12 @@ export const WorkflowEngineLive = ClusterWorkflowEngine.layer.pipe(
 
 /**
  * Durable deliveries: the `AgentThread` entity, the `TurnDelivery` workflow and the
- * `TurnDeliveries` service the hub calls. Requires the gateway's `SqlClient`.
+ * `TurnDeliveries` service the hub calls, plus the `DeliveryNotices` the workflow sends the hub.
+ * Requires the gateway's `SqlClient`.
  */
 export const DeliveriesLive = (hearTimeoutSeconds: number) =>
   TurnDeliveriesLive.pipe(
     Layer.provideMerge(Layer.mergeAll(AgentThreadLive, TurnDeliveryLive(hearTimeoutSeconds))),
-    Layer.provide(WorkflowEngineLive)
+    Layer.provide(WorkflowEngineLive),
+    Layer.provideMerge(DeliveryNoticesLive)
   )

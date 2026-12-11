@@ -6,10 +6,14 @@ name: Build Apple Apps (reusable)
 #   SpeakWithAgents-macOS -> SpeakWithAgents-macOS.zip (ad-hoc signed universal .app, zipped with ditto)
 # and proves the apps start, with launch smoke tests (apps/native/scripts/*-smoke.sh) that
 # fail the run when an app crashes, exits, logs a fatal JS error or renders a blank screen:
-#   launch-smoke-ios-simulator -> screenshots, video, logs, crash reports, xcodebuild log
-#   launch-smoke-macos         -> window and screen captures, logs, crash reports
+#   launch-smoke-ios-screenshots   -> summary.md and the simulator screenshots (small)
+#   launch-smoke-macos-screenshots -> summary.md, window and full-screen captures (small)
+#   launch-smoke-ios-logs          -> logs, crash reports, gzipped xcodebuild log, and a
+#                                     screen recording only when the motion check failed
+#   launch-smoke-macos-logs        -> logs and crash reports
 # Each smoke test launches the app twice: plain (first run: gateway settings) and with
-# `-swa.demo YES` (the demo agents). See summary.md in each artifact, or the job summary.
+# `-swa.demo YES -swa.forceMotion YES` (the demo agents; the Living Tangle must move). See
+# summary.md, or the job summary.
 
 on:
   workflow_call:
@@ -253,12 +257,26 @@ jobs:
             "apps/native/macos/build/macos/$APP_NAME.app" \
             apps/native/macos/build/launch-smoke
 
-      - name: Upload macOS launch smoke results
+      # Two artifacts, so the screenshots download quickly on their own.
+      - name: Upload macOS launch smoke screenshots
         if: always() && inputs.configuration == 'Release'
         uses: actions/upload-artifact@v7
         with:
-          name: launch-smoke-macos
-          path: apps/native/macos/build/launch-smoke
+          name: launch-smoke-macos-screenshots
+          path: |
+            apps/native/macos/build/launch-smoke/summary.md
+            apps/native/macos/build/launch-smoke/*/*.png
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Upload macOS launch smoke logs
+        if: always() && inputs.configuration == 'Release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: launch-smoke-macos-logs
+          path: |
+            apps/native/macos/build/launch-smoke
+            !apps/native/macos/build/launch-smoke/*/*.png
           if-no-files-found: warn
           retention-days: ${{ inputs.retention-days }}
 
@@ -328,11 +346,32 @@ jobs:
           SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
         run: apps/native/scripts/ios-simulator-smoke.sh "$APP_PATH" "$SMOKE_DIR" "$SIMULATOR_UDID"
 
-      - name: Upload iOS launch smoke results
+      # The full xcodebuild log is tens of megabytes of text.
+      - name: Compress the xcodebuild log
+        if: always()
+        run: |
+          log="$SMOKE_DIR/xcodebuild-simulator.log"
+          if [ -f "$log" ]; then gzip -9 -f "$log"; fi
+
+      # Two artifacts, so the screenshots download quickly on their own.
+      - name: Upload iOS launch smoke screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: launch-smoke-ios-simulator
-          path: apps/native/ios/build/launch-smoke
+          name: launch-smoke-ios-screenshots
+          path: |
+            apps/native/ios/build/launch-smoke/summary.md
+            apps/native/ios/build/launch-smoke/*/*.png
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention-days }}
+
+      - name: Upload iOS launch smoke logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: launch-smoke-ios-logs
+          path: |
+            apps/native/ios/build/launch-smoke
+            !apps/native/ios/build/launch-smoke/*/*.png
           if-no-files-found: warn
           retention-days: ${{ inputs.retention-days }}

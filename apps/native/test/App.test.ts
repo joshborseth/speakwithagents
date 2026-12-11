@@ -37,12 +37,10 @@ const makeAppEnv = (mode: "demo" | "live" = "demo") =>
       Layer.provideMerge(platform)
     )
 
-    const layer = Layer.mergeAll(
-      TestHost.layer(),
-      TestDevice.layer("ios"),
-      Layer.mergeAll(DispatchVoiceAction.layer, ApplyGatewaySettings.layer, ReadPasteboard.layer).pipe(
-        Layer.provideMerge(Layer.merge(session, settings.layer))
-      )
+    // TestHost beneath the services, so `settle` waits for their fibers too.
+    const layer = Layer.mergeAll(DispatchVoiceAction.layer, ApplyGatewaySettings.layer, ReadPasteboard.layer).pipe(
+      Layer.provideMerge(Layer.merge(session, settings.layer)),
+      Layer.provideMerge(Layer.merge(TestHost.layer(), TestDevice.layer("ios")))
     )
 
     return { audio, feedback, liveActivity, hotkey, gateway, layer }
@@ -152,12 +150,19 @@ describe("Home App (iOS + macOS Play)", () => {
         const play = yield* Play.make(Home, {})
         yield* TestHost.settle
 
-        // Silent-tap "More" chip does NOT open mic
+        // The demo's waiting agents show their banner from launch.
+        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Waiting")
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("George has a question")
+
+        // Silent-tap "More" chip does NOT open mic, and in demo answers without a gateway.
         yield* play.expect(Locator.testId("more-chip")).toExist()
         yield* play.fire(Locator.testId("more-chip"), "press")
-        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Idle")
+        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Waiting")
+        yield* play.expect(Locator.testId("live-caption")).toHaveText(
+          "Tokens are now signed payloads instead of random hex. Existing sessions migrate on first request, so nobody is logged out. Staging hasn't run yet."
+        )
         expect((yield* env.audio.state).captureStarted).toBe(0)
-        expect((yield* env.gateway.calls).some((c) => c._tag === "RequestMore")).toBe(true)
+        expect((yield* env.gateway.calls).some((c) => c._tag === "RequestMore")).toBe(false)
 
         // Emit AgentWaiting -> WaitingBanner appears + work waitingChime + LiveActivity sync
         yield* env.gateway.emitEvent({
@@ -238,7 +243,9 @@ describe("Home App (iOS + macOS Play)", () => {
           status: "waiting",
           pending: new PendingQuestion({ requestId, kind: "approval", summary: "Approve?", options: [] }),
           hasMoreDetail: false,
-          updatedAtMs: 1
+          updatedAtMs: 1,
+          // Heard with the answer: the banner must not come back for it.
+          unheardSummary: "George wants to run the migration."
         })
 
       yield* Effect.gen(function*() {
@@ -252,6 +259,18 @@ describe("Home App (iOS + macOS Play)", () => {
         yield* play.expect(Locator.testId("waiting-banner")).toExist()
         yield* play.expect(Locator.testId("waiting-banner-choices")).toBeAbsent()
 
+        yield* env.gateway.setRespondResult(
+          new ActionReceipt({
+            id: "rcpt-42",
+            kind: "approved",
+            summary: "Approved · Auth refactor",
+            heardText: "Approve",
+            agentId: AgentId.make("agent-george"),
+            agentName: "George",
+            environment: "work",
+            timestampMs: 2
+          })
+        )
         yield* env.gateway.emitEvent({ _tag: "AgentWaiting", agent: waiting("req-42"), chime: "work", spokenPrompt: "George." })
         yield* TestClock.adjust("1 millis")
         yield* TestHost.settle
@@ -265,6 +284,137 @@ describe("Home App (iOS + macOS Play)", () => {
         expect(responded[0]).toMatchObject({ requestId: "req-42", decision: "accept", answer: null })
         expect((yield* env.audio.state).captureStarted).toBe(0)
         yield* play.expect(Locator.testId("waiting-banner")).toBeAbsent()
+        yield* play.expect(Locator.testId("action-receipt-summary")).toHaveText("Approved · Auth refactor · George")
       }).pipe(Effect.provide(env.layer))
+    }))
+
+  it.effect("a banner answer that fails puts the question back, with its chips and the reason", () =>
+    Effect.gen(function*() {
+      const env = yield* makeAppEnv("live")
+      const georgePersona = personaById("george")!
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* env.gateway.setRespondResult("Gateway unavailable: T3 is restarting")
+        yield* env.gateway.emitEvent({
+          _tag: "AgentWaiting",
+          agent: new Agent({
+            id: AgentId.make("agent-george"),
+            projectId: "proj-auth",
+            projectName: "Core Auth",
+            title: "Auth refactor",
+            environment: "work",
+            persona: georgePersona,
+            status: "waiting",
+            pending: new PendingQuestion({ requestId: "req-7", kind: "approval", summary: "Approve?", options: [] }),
+            hasMoreDetail: false,
+            updatedAtMs: 1,
+            unheardSummary: "George wants to run the migration."
+          }),
+          chime: "work",
+          spokenPrompt: "George."
+        })
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        yield* play.fire(Locator.testId("waiting-banner-accept"), "press")
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        expect((yield* env.gateway.calls).filter((c) => c._tag === "RespondPending")).toHaveLength(1)
+        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Waiting")
+        yield* play.expect(Locator.testId("waiting-banner-accept")).toExist()
+        yield* play.expect(Locator.testId("live-caption")).toHaveText(
+          "Couldn't answer George: Gateway unavailable: T3 is restarting"
+        )
+      }).pipe(Effect.provide(env.layer))
+    }))
+
+  it.effect("an unheard reply shows its summary in the banner, which goes when it is resolved elsewhere", () =>
+    Effect.gen(function*() {
+      const env = yield* makeAppEnv("live")
+      const georgePersona = personaById("george")!
+      const idle = new Agent({
+        id: AgentId.make("agent-george"),
+        projectId: "proj-auth",
+        projectName: "Core Auth",
+        title: "Auth refactor",
+        environment: "work",
+        persona: georgePersona,
+        status: "idle",
+        pending: null,
+        hasMoreDetail: false,
+        updatedAtMs: 1
+      })
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* env.gateway.emitEvent({ _tag: "AgentsSnapshot", environment: "work", agents: [idle] })
+        yield* env.gateway.emitEvent({
+          _tag: "AgentUpdated",
+          agent: new Agent({ ...idle, unheardSummary: "George finished the auth refactor; staging is next." }),
+          reason: "run_settled"
+        })
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("George has an update")
+        yield* play.expect(Locator.testId("waiting-banner-summary")).toHaveText(
+          "George finished the auth refactor; staging is next."
+        )
+        yield* play.expect(Locator.testId("waiting-banner-choices")).toBeAbsent()
+
+        yield* env.gateway.emitEvent({ _tag: "AgentUpdated", agent: idle })
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("waiting-banner")).toBeAbsent()
+      }).pipe(Effect.provide(env.layer))
+    }))
+})
+
+/** Every `glass` element under `node`. */
+const glassElements = (node: TestHost.TestNode): ReadonlyArray<TestHost.TestElement> =>
+  node._tag === "Text"
+    ? []
+    : [...(node.tag === "glass" ? [node] : []), ...node.children.flatMap(glassElements)]
+
+describe("glass surfaces", () => {
+  // The first CI launch drew the dock and the capsule as empty pills: children
+  // of a native Glass are clipped to its unclamped cornerRadius. Glass is now
+  // only ever a childless backdrop behind a surface that clips it.
+  it.effect("every Glass is a childless backdrop, first under a surface that clips it", () =>
+    Effect.gen(function*() {
+      const env = yield* makeAppEnv("demo")
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        const seen = new Set<string>()
+        const check = () => {
+          const glass = glassElements(play.root.container)
+          for (const element of glass) {
+            const surface = element.parent!
+            seen.add(String(surface.props.testID ?? surface.parent?.props.testID ?? "?"))
+            expect(element.children).toEqual([])
+            expect(element.props).toMatchObject({
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              pointerEvents: "none",
+              cornerRadius: 0
+            })
+            expect(surface.children[0]).toBe(element)
+            expect(surface.props.overflow).toBe("hidden")
+          }
+          return glass.length
+        }
+        expect(check()).toBeGreaterThanOrEqual(2)
+        yield* play.fire(Locator.testId("agent-capsule"), "press")
+        yield* TestHost.settle
+        check()
+        yield* play.fire(Locator.testId("agent-capsule"), "press")
+        yield* play.fire(Locator.testId("transcript-toggle"), "press")
+        yield* TestHost.settle
+        check()
+        expect([...seen]).toEqual(expect.arrayContaining(["control-dock", "agent-capsule", "agent-switcher-popover"]))
+      }).pipe(Effect.provide(env.layer), Effect.scoped)
     }))
 })

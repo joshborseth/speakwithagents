@@ -62,7 +62,8 @@ Requires iOS 17 or later. Apple limits free Apple IDs as follows:
 
 - an installed app stops opening **7 days** after it was signed, until you refresh (re-sign) it;
 - at most 3 sideloaded apps can be active at once, and at most 10 app IDs can be registered per
-  7 days.
+  7 days. SpeakWithAgents needs **two** of those app IDs (the app and its Live Activity widget
+  extension), so it counts double toward the limit; refreshing the installed app reuses them.
 
 Use a secondary Apple ID if you prefer: the sideloading tools sign in to Apple with it.
 

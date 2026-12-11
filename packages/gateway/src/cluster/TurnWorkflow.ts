@@ -2,6 +2,7 @@ import { AgentId, NotSpokenAttachment } from "@swa/protocol"
 import { Effect, Schema } from "effect"
 import { Activity, DurableClock, DurableDeferred, Workflow } from "effect/workflow"
 import { AgentThread } from "./AgentThread.ts"
+import { DeliveryNotices } from "./DeliveryNotices.ts"
 
 export const TurnDeliveryPayload = {
   agentId: AgentId,
@@ -66,7 +67,12 @@ export const TurnDeliveryLive = (hearTimeoutSeconds: number) =>
         name: "resolve",
         execute: Effect.gen(function*() {
           const thread = (yield* AgentThread.client)(payload.agentId)
-          yield* thread.ResolveTurn({ turnId: payload.turnId, outcome })
+          const { cleared } = yield* thread.ResolveTurn({ turnId: payload.turnId, outcome })
+          // This turn was still the pending one and just stopped being unheard: tell the hub,
+          // so connected apps drop its banner. (Superseded turns are announced by their successor.)
+          if (cleared?.turnId === payload.turnId && outcome !== "superseded") {
+            yield* (yield* DeliveryNotices).publish({ agentId: payload.agentId, turnId: payload.turnId, outcome })
+          }
         }).pipe(Effect.orDie)
       })
 

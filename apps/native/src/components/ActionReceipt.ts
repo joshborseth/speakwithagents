@@ -1,7 +1,8 @@
-import { Glass, Pressable, SFSymbol } from "@effect/ui-native/kit"
+import { Pressable, SFSymbol } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { ActionReceipt as ActionReceiptModel } from "@swa/protocol"
 import { envTheme, Nocturne } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface ActionReceiptBarProps<Msg> {
   readonly receipt: ActionReceiptModel | null
@@ -27,7 +28,7 @@ export const ActionReceiptBar = <Msg>(h: Native.H<Msg>, props: ActionReceiptBarP
         (() => {
           const receipt = props.receipt
           const env = envTheme(receipt.environment)
-          return Glass(h, { props: { cornerRadius: 999, material: "hudWindow" } })
+          return h.view
             .prop("testID", "action-receipt")
             .prop("accessibilityLabel", `${receipt.summary}, ${receipt.agentName}`)
             .style({
@@ -40,9 +41,11 @@ export const ActionReceiptBar = <Msg>(h: Native.H<Msg>, props: ActionReceiptBarP
               backgroundColor: Nocturne.colors.surfaceElevated,
               borderWidth: 1,
               borderColor: env.line,
-              maxWidth: 360
+              maxWidth: 360,
+              overflow: "hidden"
             })
             .children(
+              GlassBackdrop(h, "hudWindow"),
               SFSymbol(h, {
                 props: {
                   name: "checkmark.circle.fill",

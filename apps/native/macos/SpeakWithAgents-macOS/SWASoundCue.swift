@@ -194,11 +194,29 @@ open class SWAFeedbackBridge: NSObject {
 
   // MARK: - Playback & Trackpad Haptics
 
-  private func playSamples(_ samples: [Float]) {
-    guard !samples.isEmpty else { return }
+  private func playSamples(_ rawSamples: [Float]) {
+    guard !rawSamples.isEmpty else { return }
+    let count = rawSamples.count
+    // Short linear fade to exact silence at the end: the chimes are still ringing when their
+    // buffers end, and a hard cut there is an audible click.
+    var samples = rawSamples
+    let fadeLength = max(1, min(count, Int(sampleRate * 0.008)))
+    let fadeStart = count - fadeLength
+    for i in fadeStart..<count {
+      samples[i] *= Float(count - 1 - i) / Float(fadeLength)
+    }
+    // While the microphone is capturing, play through the voice engine: echo cancellation then
+    // removes the cue from what the microphone sends, so it cannot look like speech.
+    if SWAAudioBridge.playCueThroughVoiceEngine(samples, sampleRate: sampleRate) {
+      return
+    }
     do {
       if cueEngine == nil || cuePlayer == nil {
         let engine = AVAudioEngine()
+        // No output device (headless CI runner, Mac with no speakers): connecting to the mixer
+        // would raise an Objective-C exception on a 0 Hz output format. Skip the cue.
+        let hardwareOutput = engine.outputNode.outputFormat(forBus: 0)
+        guard hardwareOutput.sampleRate > 0, hardwareOutput.channelCount > 0 else { return }
         let player = AVAudioPlayerNode()
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: cueFormat)
@@ -209,7 +227,6 @@ open class SWAFeedbackBridge: NSObject {
       if !engine.isRunning {
         try engine.start()
       }
-      let count = samples.count
       guard let buffer = AVAudioPCMBuffer(
         pcmFormat: cueFormat,
         frameCapacity: AVAudioFrameCount(count)
@@ -217,16 +234,8 @@ open class SWAFeedbackBridge: NSObject {
         let ptr = buffer.floatChannelData?[0]
       else { return }
       buffer.frameLength = AVAudioFrameCount(count)
-      // Short linear fade to exact silence at the end: the chimes are still ringing when their
-      // buffers end, and a hard cut there is an audible click.
-      let fadeLength = max(1, min(count, Int(sampleRate * 0.008)))
-      let fadeStart = count - fadeLength
       for i in 0..<count {
-        var sample = samples[i]
-        if i >= fadeStart {
-          sample *= Float(count - 1 - i) / Float(fadeLength)
-        }
-        ptr[i] = sample
+        ptr[i] = samples[i]
       }
       player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
       // Always call play(): after the engine stopped (idle stop, or a configuration change when
@@ -237,6 +246,7 @@ open class SWAFeedbackBridge: NSObject {
     } catch {
       // Cue playback is non-critical. Drop the engine so the next cue builds a fresh one
       // (needed after the media server resets, which invalidates every audio object).
+      NSLog("[SWAFeedback] cue playback unavailable: %@", error.localizedDescription)
       cuePlayer?.stop()
       cueEngine?.stop()
       cuePlayer = nil

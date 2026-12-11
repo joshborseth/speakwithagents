@@ -177,6 +177,9 @@ private final class SWAMacControlsCoordinator: NSObject {
     pop.contentSize = NSSize(width: 320, height: 330)
     pop.behavior = .transient
     pop.animates = true
+    // The popover is always dark, like the app: its chrome and arrow, and any system control
+    // inside, would otherwise follow the system's light appearance around the dark content.
+    pop.appearance = NSAppearance(named: .darkAqua)
     pop.contentViewController = NSHostingController(rootView: SWAMenuBarPopoverView(store: menuStore))
     popover = pop
 
@@ -188,6 +191,12 @@ private final class SWAMacControlsCoordinator: NSObject {
   private func updateStatusItemBadge(waitingCount: Int) {
     guard let button = statusItem?.button else { return }
     button.title = waitingCount > 0 ? " \(waitingCount)" : ""
+    let handsFree = store?.handsFree ?? false
+    var tip = handsFree ? "SpeakWithAgents — hands-free is on" : "SpeakWithAgents — Hold ⌥ Space to talk"
+    if waitingCount > 0 {
+      tip += waitingCount == 1 ? " · 1 agent waiting" : " · \(waitingCount) agents waiting"
+    }
+    button.toolTip = tip
   }
 
   @objc private func togglePopover(_ sender: AnyObject?) {

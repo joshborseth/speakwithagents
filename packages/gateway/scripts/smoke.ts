@@ -152,7 +152,15 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
     timeoutMs = options.timeoutMs
   ) =>
     Effect.gen(function*() {
-      const started = yield* waitEvent(description, from, (e): e is Started => e._tag === "UtteranceStarted" && match(e), timeoutMs)
+      const started = yield* waitEvent(description, from, (e): e is Started => e._tag === "UtteranceStarted" && match(e), timeoutMs).pipe(
+        Effect.catch((failure) => {
+          // Say what was spoken instead, so a mismatch explains itself.
+          const heard = events
+            .slice(from)
+            .flatMap((e) => (e._tag === "UtteranceStarted" ? [`${e.speaker} ${e.agentName}: "${e.text}"`] : []))
+          return fail(`${failure.message}; spoken meanwhile: ${heard.length > 0 ? heard.join(" | ") : "nothing"}`)
+        })
+      )
       yield* waitEvent(
         `the end of ${description}`,
         from,
@@ -211,10 +219,18 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
       const title = `${SMOKE_PREFIX} ${name}`
       const text = `Start a new thread ${title}. ${prompt}`
       log(`  you: "${text}"`)
+      const from = mark()
       const res = yield* client.SendSpokenText({ text, focusAgentId: null })
       const receipt = res.receipt
       if (!receipt || receipt.kind !== "started" || !receipt.agentId) {
-        return yield* fail(`the start request was not executed (receipt: ${receipt ? receipt.kind : "none"})`)
+        // Say what the Host answered instead, so the failure explains itself.
+        const said = yield* waitEvent(
+          "the Host's answer",
+          from,
+          (e): e is Extract<GatewayEvent, { _tag: "UtteranceStarted" }> => e._tag === "UtteranceStarted",
+          5_000
+        ).pipe(Effect.map((e) => `"${e.text}"`), Effect.orElseSucceed(() => "nothing"))
+        return yield* fail(`the start request was not executed (receipt: ${receipt ? receipt.kind : "none"}; the Host said ${said})`)
       }
       const agent = yield* waitAgent(receipt.agentId, `the new thread to be listed`, () => true, 30_000)
       yield* check(agent.title === title, `the new thread is titled "${agent.title}", expected "${title}"`)
@@ -230,6 +246,35 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
 
   const settledOf = (a: Agent) => a.status !== "working" && a.pending === null
 
+  /**
+   * Waits until the agent has settled and nothing it says is still playing: the reply to its
+   * previous turn is spoken a moment after it settles, and speaking to it then would cut that
+   * reply off (and a check could mistake it for the reply to the new words).
+   */
+  const settleThread = (agent: Agent) =>
+    Effect.gen(function*() {
+      const settled = yield* waitAgent(agent.id, `${agent.title} to settle`, settledOf)
+      const mine = (e: GatewayEvent) => e._tag === "UtteranceStarted" && e.agentId === agent.id
+      const open = () => {
+        const started = events.filter(mine) as Array<Extract<GatewayEvent, { _tag: "UtteranceStarted" }>>
+        return started.filter((u) => !events.some((e) => e._tag === "UtteranceEnded" && e.utteranceId === u.utteranceId))
+      }
+      // A reply may still be on its way (summarized and synthesized after the settle).
+      let lastActivity = Date.now()
+      let seen = events.filter(mine).length
+      const deadline = Date.now() + 30_000
+      while (Date.now() < deadline) {
+        const count = events.filter(mine).length
+        if (count !== seen) {
+          seen = count
+          lastActivity = Date.now()
+        }
+        if (open().length === 0 && Date.now() - lastActivity > 3_000) break
+        yield* Effect.sleep("100 millis")
+      }
+      return settled
+    })
+
   return {
     client,
     options,
@@ -243,6 +288,7 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
     startSmokeThread,
     smokeThread,
     settledOf,
+    settleThread,
     status: (token: string | null) =>
       Effect.promise(() =>
         fetch(new URL("/status", options.httpBase), token === null ? {} : { headers: { authorization: `Bearer ${token}` } })
@@ -361,7 +407,7 @@ const scenarios: ReadonlyArray<Scenario> = [
           (e): e is Extract<GatewayEvent, { _tag: "ActionExecuted" }> =>
             e._tag === "ActionExecuted" && e.receipt.kind === "started" && e.receipt.agentId === agent.id
         )
-        yield* ctx.waitUtterance("the Host's confirmation", from, (e) => e.speaker === "host" && /started/i.test(e.text))
+        yield* ctx.waitUtterance("the Host's confirmation", from, (e) => e.speaker === "host" && /\bstart|\bnew thread|\bspin|\blaunch/i.test(e.text))
       })
   },
   {
@@ -370,8 +416,7 @@ const scenarios: ReadonlyArray<Scenario> = [
     acts: true,
     run: (ctx) =>
       Effect.gen(function*() {
-        let agent = yield* ctx.smokeThread("speak", PROMPTS.reply)
-        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to finish its first turn", ctx.settledOf)
+        const agent = yield* ctx.smokeThread("speak", PROMPTS.reply).pipe(Effect.flatMap(ctx.settleThread))
         const from = ctx.mark()
         const res = yield* ctx.sayTo(agent, "Say hi back in one short sentence.")
         yield* check(res.receipt?.kind === "sent", `expected a "sent" receipt, got ${res.receipt?.kind ?? "none"}`)
@@ -448,8 +493,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         yield* check(hostMore.accepted, "RequestMore for the Host was not accepted")
         yield* ctx.waitUtterance("the Host's expanded answer", moreFrom, (e) => e.speaker === "host")
 
-        let agent = yield* ctx.smokeThread("speak", PROMPTS.reply)
-        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to settle", ctx.settledOf)
+        const agent = yield* ctx.smokeThread("speak", PROMPTS.reply).pipe(Effect.flatMap(ctx.settleThread))
         const replyFrom = ctx.mark()
         yield* ctx.sayTo(agent, "Tell me in three sentences what you can help with.")
         yield* ctx.waitUtterance("the agent's reply", replyFrom, (e) => e.speaker === "agent" && e.agentId === agent.id)
@@ -465,8 +509,7 @@ const scenarios: ReadonlyArray<Scenario> = [
     acts: true,
     run: (ctx) =>
       Effect.gen(function*() {
-        let agent = yield* ctx.smokeThread("start", PROMPTS.reply)
-        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to finish", ctx.settledOf)
+        const agent = yield* ctx.smokeThread("start", PROMPTS.reply).pipe(Effect.flatMap(ctx.settleThread))
         log(`  ${agent.persona.name} is ${agent.status}; unheard: ${agent.unheardSummary ? `"${agent.unheardSummary}"` : "none"}`)
         const from = ctx.mark()
         const res = yield* ctx.client.HearWaiting({ agentId: agent.id })
@@ -595,8 +638,11 @@ const main = Effect.gen(function*() {
         console.log(`PASS ${scenario.name} (${(ms / 1000).toFixed(2)}s)`)
       } else {
         const failure = exit.cause.reasons.find((r) => r._tag === "Fail")
-        const reason = failure && failure._tag === "Fail" && failure.error instanceof SmokeFailure
-          ? failure.error.message
+        const error = failure && failure._tag === "Fail" ? failure.error : undefined
+        const reason = error instanceof SmokeFailure
+          ? error.message
+          : typeof error === "object" && error !== null && "_tag" in error
+          ? `${String(error._tag)}: ${"reason" in error ? String(error.reason) : JSON.stringify(error)}`
           : Cause.pretty(exit.cause)
         console.log(`FAIL ${scenario.name} (${(ms / 1000).toFixed(2)}s): ${reason}`)
       }

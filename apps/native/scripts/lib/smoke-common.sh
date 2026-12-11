@@ -10,9 +10,16 @@ SMOKE_FAILURES=0
 SMOKE_WARNINGS=0
 SMOKE_OUT=""
 SMOKE_TITLE=""
+SMOKE_NOTES=""
 
 # How long each launch must stay up before it counts as started, in seconds.
 SMOKE_WAIT_SECONDS="${SWA_SMOKE_WAIT_SECONDS:-15}"
+# Least share of sampled pixels that must change between the two demo screenshots.
+SMOKE_MIN_CHANGE="${SWA_SMOKE_MIN_CHANGE:-0.002}"
+# Least share of near-white pixels in the dock band of the demo screenshot.
+SMOKE_MIN_DOCK_WHITE="${SWA_SMOKE_MIN_DOCK_WHITE:-0.05}"
+# LivingTangle log lines per launch copied into summary.md.
+SMOKE_TANGLE_LINES=25
 
 # Log lines that mean the JavaScript app died or never started. In a Release build an uncaught
 # JS error reaches RCTExceptionsManager, which calls RCTFatal ("Unhandled JS Exception: ...")
@@ -35,6 +42,8 @@ smoke_init() { # out-dir title
   SMOKE_TITLE="$2"
   mkdir -p "$SMOKE_OUT"
   : >"$SMOKE_OUT/summary.md"
+  SMOKE_NOTES="$SMOKE_OUT/.notes.md"
+  : >"$SMOKE_NOTES"
   {
     printf '### Launch smoke test: %s\n\n' "$SMOKE_TITLE"
     printf '| Check | Result | Detail |\n| --- | --- | --- |\n'
@@ -113,13 +122,84 @@ smoke_check_screenshot() { # label png crop-top crop-bottom [fail|warn]
   esac
 }
 
+# Fails the run when two screenshots taken a moment apart are (nearly) identical: the demo
+# launch passes `-swa.forceMotion YES`, so the Living Tangle must be moving. The tangle covers
+# about 5% of the screen; SMOKE_MIN_CHANGE is far below that and far above zero.
+# Returns 0 when the screens changed enough, 1 otherwise.
 smoke_compare_screenshots() { # label png-a png-b crop-top crop-bottom
   local label="$1" a="$2" b="$3" top="$4" bottom="$5"
-  [[ -s "$a" && -s "$b" ]] || return 0
-  local stats
-  if stats="$(python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" diff "$a" "$b" --crop-top "$top" --crop-bottom "$bottom")"; then
-    smoke_record pass "$label: change between screenshots" "$stats"
+  if [[ ! -s "$a" || ! -s "$b" ]]; then
+    smoke_record fail "$label: change between screenshots" "a screenshot is missing"
+    return 1
   fi
+  local stats status=0
+  stats="$(python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" diff "$a" "$b" --crop-top "$top" --crop-bottom "$bottom" \
+    --min-change "$SMOKE_MIN_CHANGE")" || status=$?
+  case "$status" in
+    0)
+      smoke_record pass "$label: change between screenshots" "$stats"
+      return 0
+      ;;
+    3) smoke_record fail "$label: change between screenshots" "the screen did not move (minimum $SMOKE_MIN_CHANGE): $stats" ;;
+    *) smoke_record warn "$label: change between screenshots" "could not compare screenshots: $stats" ;;
+  esac
+  return 1
+}
+
+# Checks that the hold-to-talk button is drawn: the share of near-white pixels in a band
+# around the bottom dock (fractions of the image). The dock's glass pill is dark; the button
+# inside it is near white (#f4f4f8), so an empty pill, the defect this guards against, scores
+# about zero.
+smoke_check_dock() { # label png x0 x1 y0 y1 [warn|fail]
+  local label="$1" png="$2" x0="$3" x1="$4" y0="$5" y1="$6" severity="${7:-warn}"
+  [[ -s "$png" ]] || return 0
+  local stats status=0
+  stats="$(python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" region "$png" --x0 "$x0" --x1 "$x1" --y0 "$y0" --y1 "$y1" \
+    --min-share "$SMOKE_MIN_DOCK_WHITE")" || status=$?
+  case "$status" in
+    0) smoke_record pass "$label: hold-to-talk button drawn" "$stats" ;;
+    3) smoke_record "$severity" "$label: hold-to-talk button drawn" "too few near-white pixels in the dock band: $stats" ;;
+    *) smoke_record warn "$label: hold-to-talk button drawn" "could not analyze screenshot: $stats" ;;
+  esac
+}
+
+# Copies the Living Tangle's own log lines (os_log category `LivingTangle`) next to the logs
+# and into the summary, under the table.
+smoke_tangle_lines() { # label severity-when-none(pass|warn) file...
+  local label="$1" none="$2"
+  shift 2
+  local out="$SMOKE_OUT/$label/living-tangle-lines.txt"
+  mkdir -p "$SMOKE_OUT/$label"
+  local files=() file
+  for file in "$@"; do
+    if [[ -s "$file" ]]; then files+=("$file"); fi
+  done
+  if [[ ${#files[@]} -gt 0 ]]; then
+    grep -h 'LivingTangle' "${files[@]}" 2>/dev/null | awk '!seen[$0]++' >"$out" || true
+  else
+    : >"$out"
+  fi
+  local count
+  count="$(wc -l <"$out" | tr -d ' ')"
+  if [[ "$count" -eq 0 ]]; then
+    rm -f "$out"
+    if [[ "$none" == "warn" ]]; then
+      smoke_record warn "$label: LivingTangle log" "no lines in category LivingTangle"
+    else
+      smoke_record pass "$label: LivingTangle log" "none"
+    fi
+    return 0
+  fi
+  smoke_record pass "$label: LivingTangle log" "$count line(s), below the table"
+  {
+    printf '\n**%s: LivingTangle log** (%s line(s)' "$label" "$count"
+    if [[ "$count" -gt "$SMOKE_TANGLE_LINES" ]]; then
+      printf ', first %s; all in %s/%s' "$SMOKE_TANGLE_LINES" "$label" "$(basename "$out")"
+    fi
+    printf ')\n\n```\n'
+    head -n "$SMOKE_TANGLE_LINES" "$out" | cut -c 1-300
+    printf '```\n'
+  } >>"$SMOKE_NOTES"
 }
 
 # Copies crash reports for `name` written after `marker` was touched.
@@ -171,9 +251,11 @@ smoke_stop_background() { # pid [signal]
 # Writes the summary to the job summary (on GitHub) and exits non-zero on any failure.
 smoke_finish() {
   {
-    printf '\n%s failure(s), %s warning(s). Screenshots, logs and crash reports are in the workflow artifacts.\n' \
+    printf '\n%s failure(s), %s warning(s). Screenshots are in the *-screenshots workflow artifact; logs and crash reports in *-logs.\n' \
       "$SMOKE_FAILURES" "$SMOKE_WARNINGS"
+    if [[ -s "$SMOKE_NOTES" ]]; then cat "$SMOKE_NOTES"; fi
   } >>"$SMOKE_OUT/summary.md"
+  rm -f "$SMOKE_NOTES"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     cat "$SMOKE_OUT/summary.md" >>"$GITHUB_STEP_SUMMARY"
   fi

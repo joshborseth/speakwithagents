@@ -1,10 +1,11 @@
-import { Glass, Pressable, SFSymbol } from "@effect/ui-native/kit"
+import { Pressable, SFSymbol } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { Environment } from "@swa/protocol"
 import type { EnvConnectionState } from "../services/GatewayClient.ts"
 import type { GatewaySettingsState } from "../services/GatewaySettings.ts"
 import { GATEWAY_URL_PLACEHOLDER, maskGatewayUrl, parseGatewayUrl, urlFor } from "../settings/gatewayUrl.ts"
 import { envTheme, Nocturne } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface GatewayDrafts {
   readonly personal: string
@@ -325,7 +326,7 @@ export const GatewaySettingsPanel = <Msg>(h: Native.H<Msg>, props: GatewaySettin
   const { isMac, settings } = props
   const storage = storageText(settings)
 
-  const card = Glass(h, { props: { cornerRadius: isMac ? Nocturne.radii.popover : Nocturne.radii.sheet, material: "hudWindow" } })
+  const card = h.view
     .prop("testID", "settings-card")
     .style({
       width: isMac ? 540 : "100%",
@@ -339,6 +340,7 @@ export const GatewaySettingsPanel = <Msg>(h: Native.H<Msg>, props: GatewaySettin
       overflow: "hidden"
     })
     .children(
+      GlassBackdrop(h, "hudWindow"),
       h.view
         .style({
           flexDirection: "row",

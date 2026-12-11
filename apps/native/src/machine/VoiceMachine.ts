@@ -31,12 +31,15 @@ import { FeedbackService } from "../services/FeedbackService.ts"
 import { GatewayClient } from "../services/GatewayClient.ts"
 import { GlobalHotkeyService } from "../services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../services/LiveActivityService.ts"
+import type { NativeCallError } from "../services/NativeModule.ts"
 import { SpeechHistory } from "../services/SpeechHistory.ts"
 import { Nocturne, phaseLabel } from "../theme/Nocturne.ts"
+import { needsYou } from "./Attention.ts"
 import { DEMO_AGENTS, DEMO_TRANSCRIPT } from "./DemoData.ts"
-import { makeMicUplink, type MicOutcome, type MicUplink } from "./MicUplink.ts"
+import { CUE_HANGOVER, makeMicUplink, type MicOutcome, type MicUplink, SPEECH_TAIL_HANGOVER } from "./MicUplink.ts"
 import { appendLine, mergeHistory } from "./Transcript.ts"
 
+export { needsYou } from "./Attention.ts"
 export { DEMO_AGENTS, DEMO_TRANSCRIPT } from "./DemoData.ts"
 
 export const VoiceState = State({
@@ -59,6 +62,10 @@ export const VoiceEvent = Event({
   GatewayEventReceived: { event: GatewayEvent },
   /** The current utterance finished playing (or, in demo mode, its pretend playback did). */
   PlaybackEnded: {},
+  /** Native playback ended by itself (`SWAPlaybackEnded`): played out, or cut by the system. */
+  NativePlaybackEnded: { reason: Schema.Literals(["drained", "interrupted", "deviceChanged"]) },
+  /** In hands-free, the user started talking over the agent; `sessionId` is the session now open for it. */
+  HandsFreeBargeIn: { sessionId: SessionId },
   RequestedMore: { agentId: Schema.NullOr(AgentId) },
   TappedWaitingBanner: { agentId: AgentId },
   /** Approve / decline / pick an answer from the waiting banner, without speaking. */
@@ -69,6 +76,16 @@ export const VoiceEvent = Event({
   },
   /** The gateway transcribed a mic session to nothing, or failed to. */
   NothingHeard: { sessionId: SessionId, reason: Schema.NullOr(Schema.String) },
+  /** The gateway transcribed a mic session to words (it routes them next). */
+  MicHeard: { sessionId: SessionId },
+  /** A mic session couldn't open (no gateway for it), or the gateway couldn't route what it heard. */
+  MicFailed: { sessionId: SessionId, stage: Schema.Literals(["open", "route"]), reason: Schema.String },
+  /** The app went to the background (`active: false`) or came back. */
+  ForegroundChanged: { active: Schema.Boolean },
+  /** Approving or answering from the banner failed: put the agent back as it was. */
+  PendingResponseFailed: { previous: Agent, optimisticAtMs: Schema.Number, message: Schema.String },
+  /** Re-check whether a resting session should show Waiting (on start). */
+  RecheckedAttention: {},
   /** No reply came while Thinking. */
   ReplyTimedOut: {},
   /** A call the user made failed; say so in the caption. */
@@ -116,8 +133,11 @@ export class VoiceTiming extends Context.Service<VoiceTiming, {
   readonly think: Duration.Input
   readonly speak: Duration.Input
   readonly receiptDuration: Duration.Input
-  /** Extra wait after the estimated end of playback, for device output latency. */
-  readonly playbackTail: Duration.Input
+  /**
+   * The speaking phase normally ends on native's "playback drained" event.
+   * If that never comes, it ends this long after the estimated end of the audio.
+   */
+  readonly playbackFallbackTail: Duration.Input
   /** How long a released mic waits for the microphone's last chunk. */
   readonly micFinalGrace: Duration.Input
 }>()("swa/VoiceTiming") {
@@ -125,7 +145,7 @@ export class VoiceTiming extends Context.Service<VoiceTiming, {
     think: "600 millis",
     speak: "1500 millis",
     receiptDuration: "3 seconds",
-    playbackTail: "250 millis",
+    playbackFallbackTail: "2 seconds",
     micFinalGrace: "600 millis"
   })
 }
@@ -147,6 +167,8 @@ interface InternalContext {
   readonly activeUtteranceId: string | null
   /** When the queued audio of the active utterance will have played. */
   readonly playbackEndsAtMs: number
+  /** The gateway has sent all of the active utterance (`UtteranceEnded`). */
+  readonly utteranceEnded: boolean
   readonly activeSessionId: SessionId | null
   /** The released mic session whose transcription Thinking waits for. */
   readonly awaitingSessionId: SessionId | null
@@ -203,13 +225,24 @@ const offlineSpeaker = (): VoiceSnapshot["activeSpeaker"] => ({
   movement: HOST_MOVEMENT
 })
 
+
+/**
+ * Native's `drained` counts only once the gateway has sent the whole
+ * utterance and near the estimated end: native already ignores gaps under
+ * 250 ms, but a drain from before this utterance's audio was queued can still
+ * arrive after it (native events and the socket are separate channels).
+ */
+const DRAIN_SLACK_MS = 500
+
 const buildSnapshot = (phase: VoicePhase, ctx: InternalContext): VoiceSnapshot => {
   const focusAgent = ctx.focusedAgentId
     ? ctx.agents.find((a) => a.id === ctx.focusedAgentId)
     : undefined
   const waitingAgent =
-    (ctx.waitingBannerAgentId ? ctx.agents.find((a) => a.id === ctx.waitingBannerAgentId) : undefined) ??
-      ctx.agents.find((a) => a.status === "waiting")
+    (ctx.waitingBannerAgentId
+      ? ctx.agents.find((a) => a.id === ctx.waitingBannerAgentId && needsYou(a))
+      : undefined) ??
+      ctx.agents.find(needsYou)
 
   let speaker = ctx.activeSpeaker
   let caption = ctx.caption
@@ -233,7 +266,8 @@ const buildSnapshot = (phase: VoicePhase, ctx: InternalContext): VoiceSnapshot =
         : IDLE_CAPTION
     }
   } else if (phase === "Waiting" && waitingAgent) {
-    speaker = agentSpeaker(waitingAgent)
+    // An agent the user picked stays on stage; the banner names the waiting one.
+    speaker = agentSpeaker(focusAgent ?? waitingAgent)
     if (!caption) caption = `Tap the banner above to hear ${waitingAgent.persona.name}.`
   }
 
@@ -327,13 +361,16 @@ const publishSnapshot = (phase: VoicePhase) =>
     const snap = buildSnapshot(phase, ctx)
     yield* SubscriptionRef.set(rt.snapshotsRef, snap)
 
-    // Hands-free listens for speech only while nothing plays, so the agent's
-    // own voice can't open a mic session.
+    // Hands-free listens while it rests, and while an agent speaks with the
+    // stricter barge-in thresholds (the agent's voice is echo-cancelled).
+    const speaking = phase === "HostSpeaking" || phase === "AgentSpeaking"
     yield* rt.mic.setVoiceActivation(
-      phase === "HandsFree" ? { focusAgentId: ctx.focusedAgentId, handsFree: true } : null
+      ctx.handsFree && (phase === "HandsFree" || speaking)
+        ? { focusAgentId: ctx.focusedAgentId, handsFree: true, bargeIn: speaking }
+        : null
     )
 
-    const waitingAgents = snap.agents.filter((a) => a.status === "waiting")
+    const waitingAgents = snap.agents.filter(needsYou)
     const primaryWaiting =
       (snap.waitingBannerAgentId
         ? waitingAgents.find((a) => a.id === snap.waitingBannerAgentId)
@@ -377,10 +414,13 @@ const say = <S extends { readonly _tag: VoicePhase }>(state: S, caption: string)
     return state
   })
 
-const micUnavailableCaption = (message: string) =>
-  /permission/i.test(message)
+/** What to say when the microphone didn't start. Nothing when a later press overtook it. */
+const micUnavailableCaption = (error: NativeCallError) =>
+  error.code === "CANCELLED"
+    ? ""
+    : error.code === "MIC_PERMISSION_DENIED" || /permission/i.test(error.message)
     ? "Microphone access is off. Turn it on in Settings to talk."
-    : `Couldn't start the microphone: ${message}`
+    : `Couldn't start the microphone: ${error.message}`
 
 /**
  * Starts the microphone and a mic session. On failure (permission denied)
@@ -389,7 +429,7 @@ const micUnavailableCaption = (message: string) =>
 const startListening = Effect.gen(function*() {
   const rt = yield* VoiceRuntime
   const started = yield* Effect.result(rt.audio.startCapture)
-  if (started._tag === "Failure") return micUnavailableCaption(started.failure.message)
+  if (started._tag === "Failure") return micUnavailableCaption(started.failure)
   const ctx = yield* SubscriptionRef.get(rt.store)
   const sessionId = yield* rt.newSessionId
   yield* rt.mic.start({ sessionId, focusAgentId: ctx.focusedAgentId, handsFree: ctx.handsFree })
@@ -407,7 +447,7 @@ const settle = Effect.gen(function*() {
       yield* SubscriptionRef.update(rt.store, (s) => ({
         ...s,
         handsFree: false,
-        caption: micUnavailableCaption(started.failure.message)
+        caption: micUnavailableCaption(started.failure)
       }))
       yield* background(rt.gateway.setHandsFree(false))
       return VoiceState.Idle
@@ -415,11 +455,73 @@ const settle = Effect.gen(function*() {
     return VoiceState.HandsFree
   }
   // A waiting agent keeps its banner up until it is heard or answered.
-  return ctx.agents.some((a) => a.status === "waiting") ? VoiceState.Waiting : VoiceState.Idle
+  return ctx.agents.some(needsYou) ? VoiceState.Waiting : VoiceState.Idle
 })
 
 const transitionTo = <S extends { readonly _tag: VoicePhase }>(next: S) =>
   Effect.as(publishSnapshot(next._tag), next)
+
+const isResting = (state: { readonly _tag: string }) => state._tag === "Idle" || state._tag === "Waiting"
+
+/**
+ * Idle or Waiting, from whether an agent needs the user now. Agents waiting
+ * at launch, after a reconnect or in a snapshot get their banner; Waiting with
+ * nobody left waiting goes back to Idle.
+ */
+const rest = Effect.gen(function*() {
+  const ctx = yield* getStore
+  const waiting = ctx.agents.filter(needsYou)
+  if (waiting.length === 0) return VoiceState.Idle
+  if (!waiting.some((a) => a.id === ctx.waitingBannerAgentId)) {
+    yield* updateStore((s) => ({
+      ...s,
+      waitingBannerAgentId: waiting[0]!.id,
+      // The idle hint would sit under the banner; Waiting has its own.
+      caption: s.caption === IDLE_CAPTION ? "" : s.caption
+    }))
+  }
+  return VoiceState.Waiting
+})
+
+/** Ends push-to-talk: the rest of the audio goes out, the session closes, Thinking waits for the reply. */
+const releaseTalk = Effect.gen(function*() {
+  const rt = yield* VoiceRuntime
+  const ctx = yield* SubscriptionRef.get(rt.store)
+  const focusAgent = ctx.focusedAgentId
+    ? ctx.agents.find((a) => a.id === ctx.focusedAgentId)
+    : undefined
+
+  yield* rt.audio.stopCapture
+  yield* rt.mic.finish
+  yield* rt.feedback.thinkingPulse
+  yield* SubscriptionRef.update(rt.store, (s) => ({
+    ...s,
+    activeSessionId: null,
+    awaitingSessionId: s.activeSessionId,
+    activeSpeaker: {
+      ...hostSpeaker(),
+      threadTitle: focusAgent ? `Routing to ${focusAgent.persona.name}` : "Routing across threads"
+    },
+    caption: focusAgent
+      ? `Routing to ${focusAgent.persona.name} · ${focusAgent.title}`
+      : "Routing across threads…"
+  }))
+  return yield* transitionTo(VoiceState.Thinking)
+})
+
+/** What a failed mic session says. */
+const micFailedCaption = (stage: "open" | "route", reason: string) =>
+  stage === "open" ? `Couldn't reach the gateway: ${reason}` : `That didn't go through: ${reason}`
+
+/** The push-to-talk session ended while the button was still held: drop it and say why. */
+const abandonListening = (caption: string) =>
+  Effect.gen(function*() {
+    const rt = yield* VoiceRuntime
+    yield* rt.audio.stopCapture
+    yield* rt.mic.cancel
+    yield* updateStore((s) => ({ ...s, activeSessionId: null, caption }))
+    return yield* transitionTo(yield* settle)
+  })
 
 /** Shows a receipt for 3 seconds with the confirm tick. */
 const showReceipt = (receipt: ActionReceipt) =>
@@ -431,6 +533,16 @@ const showReceipt = (receipt: ActionReceipt) =>
     yield* SubscriptionRef.update(rt.store, (s) => ({ ...s, activeReceipt: receipt }))
     yield* scheduleSelf((r) => r.receiptTimer, rt.timing.receiptDuration, VoiceEvent.ClearedReceipt({ receiptId: receipt.id }))
   })
+
+/** The utterance's audio has played: back to hands-free (if on), Waiting or Idle. */
+const endSpeaking = Effect.gen(function*() {
+  const rt = yield* VoiceRuntime
+  yield* cancelTimer((r) => r.playbackTimer)
+  // The last of the agent's voice still rings in the room for a moment.
+  yield* rt.mic.suppress(SPEECH_TAIL_HANGOVER)
+  yield* updateStore((s) => ({ ...s, activeUtteranceId: null, playbackEndsAtMs: 0, utteranceEnded: false, caption: "" }))
+  return yield* transitionTo(yield* settle)
+})
 
 const isSpeaking = (state: { readonly _tag: string }) => state._tag === "HostSpeaking" || state._tag === "AgentSpeaking"
 
@@ -454,8 +566,15 @@ export const voiceMachine = Machine.make({
         playbackEndsAtMs: 0,
         bargeInCount: s.bargeInCount + 1
       }))
-      yield* background(rt.gateway.interrupt({ agentId: ctx.activeSpeaker.agentId, interruptThread: false }))
       const failed = yield* startListening
+      // The new session's `OpenMic` already barged in on its own gateway; an
+      // `Interrupt` there after it would drop the reply. Stop the others.
+      const sessionId = failed === null ? (yield* getStore).activeSessionId ?? undefined : undefined
+      yield* background(rt.gateway.interrupt({
+        agentId: ctx.activeSpeaker.agentId,
+        interruptThread: false,
+        exceptMicSession: sessionId
+      }))
       if (failed !== null) return yield* say(yield* settle, failed)
       return yield* transitionTo(VoiceState.Listening)
     }).pipe(Effect.withSpan("voice.bargeIn", { attributes: { from: state._tag } })))
@@ -473,38 +592,79 @@ export const voiceMachine = Machine.make({
       }).pipe(Effect.withSpan("voice.pressTalk"))
   )
   // Release talk -> stop mic, send the rest of the audio and close the session, enter Thinking.
-  .on(VoiceState.Listening, VoiceEvent.ReleasedTalk, () =>
+  .on(VoiceState.Listening, VoiceEvent.ReleasedTalk, () => releaseTalk)
+  // The session ended while the button is still held (the system ended the
+  // capture): words were heard, so wait for the reply as on release.
+  .on(VoiceState.Listening, VoiceEvent.MicHeard, ({ event, state }) =>
+    Effect.gen(function*() {
+      if ((yield* getStore).activeSessionId !== event.sessionId) return state
+      return yield* releaseTalk
+    }))
+  // Nothing (or no transcription) came of the held session: say so now, not after release.
+  .on(VoiceState.Listening, VoiceEvent.NothingHeard, ({ event, state }) =>
+    Effect.gen(function*() {
+      if ((yield* getStore).activeSessionId !== event.sessionId) return state
+      return yield* abandonListening(
+        event.reason === null ? "I didn't catch that. Hold to talk and try again." : `Couldn't transcribe that: ${event.reason}`
+      )
+    }))
+  // A mic session that couldn't open or whose words couldn't be routed: leave at once with the reason.
+  .on(
+    [VoiceState.Listening, VoiceState.Thinking, VoiceState.HandsFree],
+    VoiceEvent.MicFailed,
+    ({ event, state }) =>
+      Effect.gen(function*() {
+        const ctx = yield* getStore
+        const caption = micFailedCaption(event.stage, event.reason)
+        switch (state._tag) {
+          case "Listening":
+            return ctx.activeSessionId === event.sessionId ? yield* abandonListening(caption) : state
+          case "Thinking":
+            // A hands-free utterance's Thinking (from `HostThinking`) has no awaited session.
+            if (ctx.awaitingSessionId !== null && ctx.awaitingSessionId !== event.sessionId) return state
+            yield* updateStore((s) => ({ ...s, awaitingSessionId: null }))
+            return yield* say(yield* settle, caption)
+          default:
+            return yield* say(state, caption)
+        }
+      })
+  )
+  // The utterance's audio has played -> hands-free (if on) or Idle.
+  .on([VoiceState.HostSpeaking, VoiceState.AgentSpeaking], VoiceEvent.PlaybackEnded, () => endSpeaking)
+  .on([VoiceState.HostSpeaking, VoiceState.AgentSpeaking], VoiceEvent.NativePlaybackEnded, ({ event, state }) =>
+    Effect.gen(function*() {
+      // The system cut the sound (a call, headphones unplugged): the utterance is over.
+      if (event.reason !== "drained") return yield* endSpeaking
+      const ctx = yield* getStore
+      const now = yield* Clock.currentTimeMillis
+      if (!ctx.utteranceEnded || now < ctx.playbackEndsAtMs - DRAIN_SLACK_MS) return state
+      return yield* endSpeaking
+    }))
+  // Hands-free barge-in: the user talks over the agent. Cut the voice at once;
+  // MicUplink is already opening the session for what they're saying.
+  .on([VoiceState.HostSpeaking, VoiceState.AgentSpeaking], VoiceEvent.HandsFreeBargeIn, ({ event }) =>
     Effect.gen(function*() {
       const rt = yield* VoiceRuntime
       const ctx = yield* SubscriptionRef.get(rt.store)
-      const focusAgent = ctx.focusedAgentId
-        ? ctx.agents.find((a) => a.id === ctx.focusedAgentId)
-        : undefined
-
-      yield* rt.audio.stopCapture
-      yield* rt.mic.finish
-      yield* rt.feedback.thinkingPulse
+      yield* rt.audio.stopPlayback
+      yield* cancelTimer((r) => r.playbackTimer)
       yield* SubscriptionRef.update(rt.store, (s) => ({
         ...s,
-        activeSessionId: null,
-        awaitingSessionId: s.activeSessionId,
-        activeSpeaker: {
-          ...hostSpeaker(),
-          threadTitle: focusAgent ? `Routing to ${focusAgent.persona.name}` : "Routing across threads"
-        },
-        caption: focusAgent
-          ? `Routing to ${focusAgent.persona.name} · ${focusAgent.title}`
-          : "Routing across threads…"
+        activeUtteranceId: null,
+        playbackEndsAtMs: 0,
+        utteranceEnded: false,
+        bargeInCount: s.bargeInCount + 1,
+        caption: ""
       }))
-      return yield* transitionTo(VoiceState.Thinking)
-    }))
-  // The utterance's audio has played -> hands-free (if on) or Idle.
-  .on([VoiceState.HostSpeaking, VoiceState.AgentSpeaking], VoiceEvent.PlaybackEnded, () =>
-    Effect.gen(function*() {
-      yield* cancelTimer((r) => r.playbackTimer)
-      yield* updateStore((s) => ({ ...s, activeUtteranceId: null, playbackEndsAtMs: 0, caption: "" }))
-      return yield* transitionTo(yield* settle)
-    }))
+      // No snap sound here: it would land in the recording of what the user is saying.
+      // The session's `OpenMic` barged in on its own gateway; only the others get `Interrupt`.
+      yield* background(rt.gateway.interrupt({
+        agentId: ctx.activeSpeaker.agentId,
+        interruptThread: false,
+        exceptMicSession: event.sessionId
+      }))
+      return yield* transitionTo(VoiceState.HandsFree)
+    }).pipe(Effect.withSpan("voice.handsFreeBargeIn")))
   // The gateway heard nothing in the last mic session.
   .on(VoiceState.Thinking, VoiceEvent.NothingHeard, ({ event, state }) =>
     Effect.gen(function*() {
@@ -553,11 +713,12 @@ export const voiceMachine = Machine.make({
           yield* rt.mic.setVoiceActivation(null)
           yield* SubscriptionRef.update(rt.store, (s) => ({ ...s, handsFree: false, caption: "" }))
           yield* background(rt.gateway.setHandsFree(false))
-          return yield* transitionTo(state._tag === "HandsFree" ? VoiceState.Idle : state)
+          // Back to rest: Waiting (with its banner) when an agent is waiting.
+          return yield* transitionTo(state._tag === "HandsFree" ? yield* settle : state)
         }
         yield* rt.feedback.pressToTalkTick
         const started = yield* Effect.result(rt.audio.startCapture)
-        if (started._tag === "Failure") return yield* say(state, micUnavailableCaption(started.failure.message))
+        if (started._tag === "Failure") return yield* say(state, micUnavailableCaption(started.failure))
         yield* SubscriptionRef.update(rt.store, (s) => ({ ...s, handsFree: true, caption: "" }))
         yield* background(rt.gateway.setHandsFree(true))
         return yield* transitionTo(isSpeaking(state) ? state : VoiceState.HandsFree)
@@ -579,9 +740,17 @@ export const voiceMachine = Machine.make({
       const rt = yield* VoiceRuntime
       const ctx = yield* SubscriptionRef.get(rt.store)
       const targetId = event.agentId ?? ctx.activeSpeaker.agentId ?? ctx.focusedAgentId
-      yield* background(rt.gateway.requestMore(targetId))
+      const demo = (yield* Ref.get(rt.modeRef)) === "demo"
+      // Demo mode has no gateway: it answers below by itself.
+      if (!demo) {
+        yield* background(
+          rt.gateway.requestMore(targetId).pipe(
+            Effect.catch((error) => rt.sendSelf(VoiceEvent.ActionFailed({ message: `Couldn't get more: ${error.reason}` })))
+          )
+        )
+      }
 
-      if ((yield* Ref.get(rt.modeRef)) === "demo") {
+      if (demo) {
         const targetAgent = (targetId ? ctx.agents.find((a) => a.id === targetId) : undefined) ??
           ctx.agents.find((a) => a.persona.id === "george") ??
           ctx.agents[0]
@@ -623,14 +792,25 @@ export const voiceMachine = Machine.make({
         yield* rt.audio.stopPlayback
         yield* cancelTimer((r) => r.playbackTimer)
       }
-      yield* background(rt.gateway.hearWaiting(event.agentId))
+      // Demo mode has no gateway: its Thinking task plays the agent's prompt.
+      if ((yield* Ref.get(rt.modeRef)) !== "demo") {
+        yield* background(
+          rt.gateway.hearWaiting(event.agentId).pipe(
+            Effect.catch((error) =>
+              rt.sendSelf(VoiceEvent.ActionFailed({
+                message: `Couldn't play ${agent?.persona.name ?? "the agent"}: ${error.reason}`
+              }))
+            )
+          )
+        )
+      }
       yield* SubscriptionRef.update(rt.store, (s) => ({
         ...s,
         focusedAgentId: event.agentId,
         waitingBannerAgentId: event.agentId,
         activeUtteranceId: null,
         activeSpeaker: agent ? agentSpeaker(agent) : s.activeSpeaker,
-        caption: agent?.pending?.summary ?? `Listening to ${agent?.persona.name ?? "agent"}…`
+        caption: agent?.unheardSummary ?? agent?.pending?.summary ?? `Listening to ${agent?.persona.name ?? "agent"}…`
       }))
       return yield* transitionTo(VoiceState.Thinking)
     }))
@@ -645,8 +825,10 @@ export const voiceMachine = Machine.make({
       if (agent === undefined || pending === null || pending === undefined) return state
       const heardText = event.answer ?? (event.decision === "accept" ? "Approve" : "Decline")
       const now = yield* Clock.currentTimeMillis
+      // Shown as handled at once; a held reply is heard with it, so it goes too.
+      const { unheardSummary: _heard, ...handled } = agent
       const resolved = new Agent({
-        ...agent,
+        ...handled,
         status: "working",
         pending: null,
         updatedAtMs: now
@@ -686,15 +868,49 @@ export const voiceMachine = Machine.make({
               onSuccess: (receipt) =>
                 rt.sendSelf(VoiceEvent.GatewayEventReceived({ event: { _tag: "ActionExecuted", receipt } })),
               onFailure: (error) =>
-                rt.sendSelf(VoiceEvent.ActionFailed({ message: `Couldn't answer ${agent.persona.name}: ${error.reason}` }))
+                rt.sendSelf(VoiceEvent.PendingResponseFailed({
+                  previous: agent,
+                  optimisticAtMs: now,
+                  message: `Couldn't answer ${agent.persona.name}: ${error.reason}`
+                }))
             })
           )
         )
       }
-      const stillWaiting = ctx.agents.some((a) => a.id !== agent.id && a.status === "waiting")
+      const stillWaiting = ctx.agents.some((a) => a.id !== agent.id && needsYou(a))
       return yield* transitionTo(state._tag === "Waiting" && !stillWaiting ? yield* settle : state)
     }))
-  .onAny(VoiceEvent.ActionFailed, ({ event, state }) => say(state, event.message))
+  // The banner's answer didn't reach the agent: it is waiting again, unless the gateway has said otherwise since.
+  .onAny(VoiceEvent.PendingResponseFailed, ({ event, state }) =>
+    Effect.gen(function*() {
+      yield* updateStore((s) => {
+        const current = s.agents.find((a) => a.id === event.previous.id)
+        const untouched = current !== undefined && current.pending === null &&
+          current.updatedAtMs === event.optimisticAtMs
+        return untouched ? { ...s, agents: upsertAgent(s.agents, event.previous) } : s
+      })
+      return yield* say(isResting(state) ? yield* rest : state, event.message)
+    }))
+  .on([VoiceState.Idle, VoiceState.Waiting], VoiceEvent.RecheckedAttention, () =>
+    Effect.gen(function*() {
+      return yield* transitionTo(yield* rest)
+    }))
+  // Background: a held push-to-talk can't be released there, so it is sent as it is.
+  // Foreground: sockets may have died meanwhile; check them and refresh the agents.
+  .onAny(VoiceEvent.ForegroundChanged, ({ event, state }) =>
+    Effect.gen(function*() {
+      const rt = yield* VoiceRuntime
+      if (!event.active) return state._tag === "Listening" ? yield* releaseTalk : state
+      if ((yield* Ref.get(rt.modeRef)) === "live") yield* background(rt.gateway.resync)
+      return state
+    }))
+  // A call the user made failed: say so, and don't sit in Thinking waiting for a reply that won't come.
+  .onAny(VoiceEvent.ActionFailed, ({ event, state }) =>
+    Effect.gen(function*() {
+      if (state._tag !== "Thinking") return yield* say(state, event.message)
+      yield* updateStore((s) => ({ ...s, awaitingSessionId: null }))
+      return yield* say(yield* settle, event.message)
+    }))
   .onAny(VoiceEvent.HistoryReceived, ({ event, state }) =>
     Effect.gen(function*() {
       yield* updateStore((s) => ({ ...s, transcript: mergeHistory(s.transcript, event.items) }))
@@ -735,9 +951,11 @@ export const voiceMachine = Machine.make({
       yield* rt.mic.cancel
       yield* cancelTimer((r) => r.receiptTimer)
       yield* cancelTimer((r) => r.playbackTimer)
+      // The fresh session starts with hands-free off: the client must stop re-sending it on.
+      if ((yield* getStore).handsFree) yield* background(rt.gateway.setHandsFree(false))
       yield* Ref.set(rt.modeRef, event.mode)
       yield* SubscriptionRef.set(rt.store, initialContextFor(event.mode, event.connected))
-      return yield* transitionTo(event.mode === "live" && !event.connected ? VoiceState.Offline : VoiceState.Idle)
+      return yield* transitionTo(event.mode === "live" && !event.connected ? VoiceState.Offline : yield* rest)
     }))
   // Clear 3-second action receipt once its timer expires.
   .onAny(VoiceEvent.ClearedReceipt, ({ event, state }) =>
@@ -753,20 +971,37 @@ export const voiceMachine = Machine.make({
       switch (gw._tag) {
         case "AgentsSnapshot": {
           yield* updateStore((s) => ({ ...s, agents: mergeEnvironmentAgents(s.agents, gw.environment, gw.agents) }))
-          return yield* transitionTo(state)
+          return yield* transitionTo(isResting(state) ? yield* rest : state)
         }
 
         case "AgentUpdated": {
-          yield* updateStore((s) => ({ ...s, agents: upsertAgent(s.agents, gw.agent) }))
-          // The waiting agent was answered (here or on the other device): leave Waiting.
-          if (state._tag === "Waiting" && gw.agent.status !== "waiting") {
-            const ctx = yield* getStore
-            if (!ctx.agents.some((a) => a.status === "waiting")) {
-              yield* updateStore((s) => ({ ...s, waitingBannerAgentId: null, caption: "" }))
-              return yield* transitionTo(yield* settle)
-            }
+          const before = (yield* getStore).agents.find((a) => a.id === gw.agent.id)
+          const nowNeeds = needsYou(gw.agent)
+          yield* updateStore((s) => ({
+            ...s,
+            agents: upsertAgent(s.agents, gw.agent),
+            // Heard, answered, withdrawn or timed out (here or on the other device): its banner goes.
+            waitingBannerAgentId: !nowNeeds && s.waitingBannerAgentId === gw.agent.id ? null : s.waitingBannerAgentId
+          }))
+          // A reply the gateway holds unheard: chime and banner, like a question
+          // (questions get theirs from `AgentWaiting`).
+          if (
+            nowNeeds && gw.agent.status !== "waiting" && gw.agent.unheardSummary !== undefined &&
+            (before === undefined || !needsYou(before))
+          ) {
+            yield* rt.feedback.waitingChime(gw.agent.environment)
+            const takeOver = state._tag === "Idle" || state._tag === "Waiting"
+            yield* updateStore((s) => ({
+              ...s,
+              waitingBannerAgentId: gw.agent.id,
+              ...(takeOver ? { activeSpeaker: agentSpeaker(gw.agent), caption: "" } : {})
+            }))
+            return yield* transitionTo(takeOver ? VoiceState.Waiting : state)
           }
-          return yield* transitionTo(state)
+          if (state._tag === "Waiting" && !(yield* getStore).agents.some(needsYou)) {
+            yield* updateStore((s) => ({ ...s, caption: "" }))
+          }
+          return yield* transitionTo(isResting(state) ? yield* rest : state)
         }
 
         case "AgentWaiting": {
@@ -783,11 +1018,21 @@ export const voiceMachine = Machine.make({
 
         case "HostThinking": {
           const now = yield* Clock.currentTimeMillis
+          // Words from another device on this gateway: its barge-in already cut
+          // what this device was playing, so stop here too.
+          if (isSpeaking(state)) {
+            yield* rt.audio.stopPlayback
+            yield* cancelTimer((r) => r.playbackTimer)
+            yield* updateStore((s) => ({ ...s, activeUtteranceId: null, playbackEndsAtMs: 0, utteranceEnded: false }))
+          }
           yield* updateStore((s) => {
+            // `targetHint` is the focused agent's id: say its name.
+            const target = gw.targetHint ? s.agents.find((a) => a.id === gw.targetHint)?.persona.name ?? "the agent" : null
             const heard = gw.heardText.trim()
             const userTurn = heard.length > 0
               ? new TranscriptItem({
-                id: `tx-you-${now}`,
+                // The logged `UserSaid` id, when the gateway sends it, so history dedupes by id.
+                id: gw.userSaidId ?? `tx-you-${now}`,
                 speaker: "you",
                 agentId: s.focusedAgentId,
                 agentName: "You",
@@ -807,9 +1052,9 @@ export const voiceMachine = Machine.make({
                 awaitingSessionId: null,
                 activeSpeaker: {
                   ...hostSpeaker(),
-                  threadTitle: gw.targetHint ? `Routing to ${gw.targetHint}` : "Routing across threads"
+                  threadTitle: target !== null ? `Routing to ${target}` : "Routing across threads"
                 },
-                caption: gw.targetHint ? `Routing to ${gw.targetHint}` : `“${gw.heardText}”`
+                caption: target !== null ? `Routing to ${target}` : `“${gw.heardText}”`
               })
             }
           })
@@ -838,11 +1083,14 @@ export const voiceMachine = Machine.make({
             return yield* transitionTo(state)
           }
           yield* cancelTimer((r) => r.playbackTimer)
+          // One voice at a time: a new utterance (from either gateway) replaces
+          // the one playing, whose late audio is then dropped by id.
           if (isSpeaking(state)) yield* rt.audio.stopPlayback
           yield* updateStore((s) => ({
             ...s,
             activeUtteranceId: gw.utteranceId,
             playbackEndsAtMs: now,
+            utteranceEnded: false,
             awaitingSessionId: null,
             transcript: appendLine(s.transcript, item),
             activeSpeaker: {
@@ -879,14 +1127,15 @@ export const voiceMachine = Machine.make({
           if (!isSpeaking(state) || (ctx.activeUtteranceId !== null && ctx.activeUtteranceId !== gw.utteranceId)) {
             return state
           }
-          // The gateway sends the whole utterance faster than it plays: wait
-          // for the queued audio before leaving the speaking phase, so the
-          // talk button keeps barging in until the voice stops.
+          // The gateway sends the whole utterance faster than it plays. The
+          // speaking phase (and barge-in with it) lasts until native says the
+          // audio has played (`PlaybackDrained`); this timer is the fallback.
           const now = yield* Clock.currentTimeMillis
           const remaining = Math.max(0, ctx.playbackEndsAtMs - now)
+          yield* updateStore((s) => ({ ...s, utteranceEnded: true }))
           yield* scheduleSelf(
             (r) => r.playbackTimer,
-            Duration.sum(Duration.millis(remaining), Duration.fromInputUnsafe(rt.timing.playbackTail)),
+            Duration.sum(Duration.millis(remaining), Duration.fromInputUnsafe(rt.timing.playbackFallbackTail)),
             VoiceEvent.PlaybackEnded
           )
           return state
@@ -963,8 +1212,8 @@ export const voiceMachine = Machine.make({
 const initialContextFor = (mode: SessionMode, connected: boolean): InternalContext => {
   const seedAgents = mode === "demo" ? DEMO_AGENTS : []
   const seedTranscript = mode === "demo" ? DEMO_TRANSCRIPT : []
-  const initialWaiting = seedAgents.find((a) => a.persona.id === "george" && a.status === "waiting") ??
-    seedAgents.find((a) => a.status === "waiting")
+  const initialWaiting = seedAgents.find((a) => a.persona.id === "george" && needsYou(a)) ??
+    seedAgents.find(needsYou)
   return {
     agents: seedAgents,
     transcript: seedTranscript,
@@ -973,6 +1222,7 @@ const initialContextFor = (mode: SessionMode, connected: boolean): InternalConte
     waitingBannerAgentId: initialWaiting?.id ?? null,
     activeUtteranceId: null,
     playbackEndsAtMs: 0,
+    utteranceEnded: false,
     activeSessionId: null,
     awaitingSessionId: null,
     handsFree: false,
@@ -988,7 +1238,7 @@ const initialContextFor = (mode: SessionMode, connected: boolean): InternalConte
 const makeVoiceSessionEffect = (initialMode: SessionMode) =>
   Effect.gen(function*() {
     const audio = yield* AudioBridge
-    const feedback = yield* FeedbackService
+    const rawFeedback = yield* FeedbackService
     const liveActivity = yield* LiveActivityService
     const hotkey = yield* GlobalHotkeyService
     const gateway = yield* GatewayClient
@@ -1018,11 +1268,33 @@ const makeVoiceSessionEffect = (initialMode: SessionMode) =>
       scope,
       newSessionId,
       finalGrace: timing.micFinalGrace,
-      onOutcome: (outcome: MicOutcome) =>
-        outcome._tag === "NothingHeard"
-          ? sendSelf(VoiceEvent.NothingHeard({ sessionId: outcome.sessionId, reason: outcome.reason }))
-          : Effect.void
+      onBargeIn: (sessionId) => sendSelf(VoiceEvent.HandsFreeBargeIn({ sessionId })),
+      onOutcome: (outcome: MicOutcome) => {
+        switch (outcome._tag) {
+          case "Heard":
+            return sendSelf(VoiceEvent.MicHeard({ sessionId: outcome.sessionId }))
+          case "NothingHeard":
+            return sendSelf(VoiceEvent.NothingHeard({ sessionId: outcome.sessionId, reason: outcome.reason }))
+          case "Failed":
+            return sendSelf(VoiceEvent.MicFailed({
+              sessionId: outcome.sessionId,
+              stage: outcome.stage,
+              reason: outcome.reason
+            }))
+        }
+      }
     })
+
+    // Every cue the app plays mutes the hands-free speech detector briefly,
+    // so its own tick or chime can't open a mic session.
+    const cue = <E>(effect: Effect.Effect<void, E>) => Effect.andThen(mic.suppress(CUE_HANGOVER), effect)
+    const feedback: Context.Service.Shape<typeof FeedbackService> = {
+      pressToTalkTick: cue(rawFeedback.pressToTalkTick),
+      bargeInSnap: cue(rawFeedback.bargeInSnap),
+      waitingChime: (env) => cue(rawFeedback.waitingChime(env)),
+      thinkingPulse: cue(rawFeedback.thinkingPulse),
+      actionConfirmTick: cue(rawFeedback.actionConfirmTick)
+    }
 
     const actor = yield* Machine.scoped(Machine.spawn(voiceMachine)).pipe(
       Effect.provideService(VoiceRuntime, {
@@ -1045,6 +1317,8 @@ const makeVoiceSessionEffect = (initialMode: SessionMode) =>
     )
     yield* Ref.set(sendSelfRef, (event) => actor.send(event))
     yield* actor.start
+    // Agents seeded as waiting (demo) show their banner from the start.
+    yield* actor.send(VoiceEvent.RecheckedAttention)
 
     // Wire inbound gateway events into the machine.
     yield* gateway.events.pipe(
@@ -1091,9 +1365,15 @@ const makeVoiceSessionEffect = (initialMode: SessionMode) =>
       Effect.forkScoped
     )
 
+    // Native: playback ended by itself.
+    yield* audio.playbackEnded.pipe(
+      Stream.runForEach((reason) => actor.send(VoiceEvent.NativePlaybackEnded({ reason }))),
+      Effect.forkScoped
+    )
+
     // Captured microphone audio goes to the open mic session (or the hands-free endpointer).
     yield* audio.pcmChunks.pipe(
-      Stream.runForEach(mic.offer),
+      Stream.runForEach((captured) => mic.offer(captured.chunk, captured.rms)),
       Effect.forkScoped
     )
 

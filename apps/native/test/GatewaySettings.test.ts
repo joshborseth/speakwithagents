@@ -55,6 +55,14 @@ const makeEnv = (
     return { audio, gateway, store, pasteboard, hotkey, services }
   })
 
+/**
+ * TestHost goes beneath the app's services so their fibers run on its
+ * scheduler and `settle` waits for them; merged beside it they ran on the
+ * default scheduler and `settle` could return before the saved settings loaded.
+ */
+const underTestHost = <A, E, R>(services: Layer.Layer<A, E, R>) =>
+  services.pipe(Layer.provideMerge(Layer.merge(TestHost.layer(), TestDevice.layer("ios"))))
+
 describe("GatewaySettings service", () => {
   it.effect("the -swa.demo launch flag starts straight in demo when nothing is saved", () =>
     Effect.gen(function*() {
@@ -158,8 +166,9 @@ describe("GatewaySettings service", () => {
         expect((yield* settings.current).mode).toBe("demo")
         expect((yield* env.gateway.configs).at(-1)).toEqual({})
         expect(yield* session.mode).toBe("demo")
+        // Its seeded waiting agents show their banner at once.
         const demo = yield* session.snapshot
-        expect(demo.phase).toBe("Idle")
+        expect(demo.phase).toBe("Waiting")
         expect(demo.agents.length).toBe(DEMO_AGENTS.length)
         // Demo keeps the saved URLs for the next launch.
         expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
@@ -167,7 +176,7 @@ describe("GatewaySettings service", () => {
         // A gateway status change never knocks the demo session offline.
         yield* env.gateway.setConnected({ personalConnected: false, workConnected: false })
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* session.snapshot).phase).toBe("Waiting")
 
         yield* settings.clear
         yield* flush
@@ -219,7 +228,7 @@ describe("Gateway settings screen (Play)", () => {
         yield* play.fire(Locator.testId("settings-close"), "press")
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 
@@ -296,7 +305,7 @@ describe("Gateway settings screen (Play)", () => {
         yield* play.expect(Locator.testId("settings-first-run")).toExist()
         expect(yield* env.store.stored).toEqual(EMPTY_GATEWAY_URLS)
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 
@@ -325,7 +334,7 @@ describe("Gateway settings screen (Play)", () => {
         yield* TestClock.adjust("1 millis")
         yield* play.expect(Locator.testId("settings-screen")).toExist()
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 })

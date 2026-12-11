@@ -1,6 +1,7 @@
 import AppKit
 import EffectUINative
 import QuartzCore
+import os
 
 /// Nocturne Living Tangle: native CoreGraphics neural creature view
 /// registered with `@effect/ui-native`'s `EffectUI.register`.
@@ -180,6 +181,14 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   private static let sparkCapacity = 28
   /// A `level` prop above the noise floor counts as live audio for this long.
   private static let liveLevelWindow: Double = 1.2
+  /// Launch argument `-swa.forceMotion YES` (or the same user default):
+  /// animate at 60 fps regardless of Reduce Motion, Low Power Mode, heat or
+  /// window occlusion. For CI smoke tests.
+  public static let forceMotionKey = "swa.forceMotion"
+  private static let log = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "SpeakWithAgents",
+    category: "LivingTangle"
+  )
 
   private static let defaultIdleRGB = RGB(r: 176 / 255, g: 188 / 255, b: 236 / 255)
   private static let defaultAccentRGB = RGB(r: 238 / 255, g: 176 / 255, b: 196 / 255)
@@ -242,6 +251,9 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
 
   private var displayLink: CADisplayLink?
   private var appliedFrameRate: Float = 0
+  private let forceMotion = UserDefaults.standard.bool(forKey: "swa.forceMotion")
+  private var framesDrawn = 0
+  private var lastDrawAt: CFTimeInterval = 0
   private var frameRateCheckAt: Double = 0
   private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -343,12 +355,22 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     updateAnimationState()
   }
 
-  private var reduceMotion: Bool {
+  private var systemReduceMotion: Bool {
     NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
   }
 
-  private var canAnimate: Bool {
-    window != nil && !windowOccluded && !reduceMotion
+  /// Why the frame loop must not run now, or nil when it may.
+  private func animationBlocker() -> String? {
+    if window == nil { return "no-window" }
+    if forceMotion { return nil }
+    if reduceMotion { return "reduce-motion" }
+    if windowOccluded { return "occluded" }
+    return nil
+  }
+
+  private func occlusionDescription() -> String {
+    guard let window = window else { return "none" }
+    return window.occlusionState.contains(.visible) ? "visible" : "not-visible"
   }
 
   private func requestRedraw() {
@@ -356,9 +378,6 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   }
 
   @objc private func reduceMotionChanged() {
-    if reduceMotion {
-      settleForReducedMotion()
-    }
     updateAnimationState()
   }
 
@@ -422,21 +441,78 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     if mode != previousMode {
       applyFrameRate()
     }
-    // Under Reduce Motion the audio level alone does not redraw: a level
-    // stream would otherwise turn the still frame back into an animation.
-    if reduceMotion && changed.keys.contains(where: { $0 != "level" }) {
-      settleForReducedMotion()
+    // While the loop is not running (before the view is in a window, under
+    // Reduce Motion, or while occluded) draw a still frame of the new state.
+    // The audio level alone does not redraw: a level stream would otherwise
+    // turn the still frame back into an animation.
+    if displayLink == nil && changed.keys.contains(where: { $0 != "level" }) {
+      settleToStillFrame()
     }
   }
 
   // MARK: - Animation Loop
 
+  private var reduceMotion: Bool {
+    !forceMotion && systemReduceMotion
+  }
+
+  /// Starts or stops the frame loop. Whenever the loop is not running the
+  /// view still shows a correct still frame of the current state.
   private func updateAnimationState() {
-    if canAnimate {
-      startDisplayLink()
-    } else {
+    if let blocker = animationBlocker() {
+      let action = displayLink == nil ? "skip" : "stop"
       stopDisplayLink()
+      logLoop(action, reason: blocker)
+      settleToStillFrame()
+    } else if displayLink == nil {
+      startDisplayLink()
+      logLoop("start", reason: "ok")
     }
+  }
+
+  private func logLoop(_ action: String, reason: String) {
+    let info = ProcessInfo.processInfo
+    let windowText = Self.yesNo(window != nil)
+    let occlusionText = occlusionDescription()
+    let reduceText = Self.onOff(systemReduceMotion)
+    let forceText = Self.onOff(forceMotion)
+    let lowPowerText = Self.onOff(info.isLowPowerModeEnabled)
+    let thermalText = String(info.thermalState.rawValue)
+    let linkText = displayLink == nil ? "none" : "created"
+    let fpsText = String(Int(appliedFrameRate))
+    let sizeText = Self.sizeText(bounds.size)
+    let line = "loop \(action) reason=\(reason) window=\(windowText) occlusion=\(occlusionText) reduceMotion=\(reduceText) forceMotion=\(forceText) lowPower=\(lowPowerText) thermal=\(thermalText) link=\(linkText) fps=\(fpsText) bounds=\(sizeText)"
+    Self.log.notice("\(line, privacy: .public)")
+  }
+
+  private func logFrameIfNeeded() {
+    framesDrawn += 1
+    let now = CACurrentMediaTime()
+    let drawDt = lastDrawAt > 0 ? now - lastDrawAt : 0
+    lastDrawAt = now
+    guard framesDrawn <= 3 || framesDrawn % 600 == 0 else { return }
+    let countText = String(framesDrawn)
+    let dtText = String(format: "%.4f", drawDt)
+    let sizeText = Self.sizeText(bounds.size)
+    let modeText = String(describing: mode)
+    let fpsText = String(Int(appliedFrameRate))
+    let animatingText = Self.yesNo(displayLink != nil)
+    let line = "frame n=\(countText) dt=\(dtText) bounds=\(sizeText) mode=\(modeText) fps=\(fpsText) animating=\(animatingText)"
+    Self.log.notice("\(line, privacy: .public)")
+  }
+
+  private static func yesNo(_ value: Bool) -> String {
+    value ? "yes" : "no"
+  }
+
+  private static func onOff(_ value: Bool) -> String {
+    value ? "on" : "off"
+  }
+
+  private static func sizeText(_ size: CGSize) -> String {
+    let w = size.width.isFinite ? Int(size.width.rounded()) : -1
+    let h = size.height.isFinite ? Int(size.height.rounded()) : -1
+    return String(w) + "x" + String(h)
   }
 
   private func startDisplayLink() {
@@ -456,13 +532,15 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   }
 
   /// 120 fps while the creature is actively reacting, 60 while it idles,
-  /// 30 in Low Power Mode or when the device is hot.
+  /// 30 in Low Power Mode or when the device is hot; 60 under `forceMotion`.
   private func applyFrameRate() {
     guard let link = displayLink else { return }
     let info = ProcessInfo.processInfo
     let thermal = info.thermalState
     let rate: Float
-    if info.isLowPowerModeEnabled || thermal == .serious || thermal == .critical {
+    if forceMotion {
+      rate = 60
+    } else if info.isLowPowerModeEnabled || thermal == .serious || thermal == .critical {
       rate = 30
     } else {
       switch mode {
@@ -493,9 +571,10 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     requestRedraw()
   }
 
-  /// Reduce Motion: no animation. Snap to the current phase's look and draw
-  /// one still frame, as the mockup does under `prefers-reduced-motion`.
-  private func settleForReducedMotion() {
+  /// Still frame (Reduce Motion, occluded, not yet in a window): snap to the
+  /// current phase's look and draw it, as the mockup does under
+  /// `prefers-reduced-motion`.
+  private func settleToStillFrame() {
     let target = computeTargets(t: simTime)
     curRGB = target.rgb
     curRGB2 = target.rgb2
@@ -863,6 +942,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   // MARK: - CoreGraphics Rendering (y grows downward on both platforms)
 
   private func renderFrame(in g: CGContext) {
+    logFrameIfNeeded()
     let w = bounds.width
     let h = bounds.height
     guard w > 1, h > 1 else { return }

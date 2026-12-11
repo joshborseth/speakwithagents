@@ -4,8 +4,10 @@
 # window is blank:
 #
 #   1. first-run: a plain launch (expected: the gateway settings screen).
-#   2. demo: launched with `-swa.demo YES` (expected: the demo agents and the Living Tangle;
-#      the test does not check which screen it is). Two window captures a moment apart.
+#   2. demo: launched with `-swa.demo YES -swa.forceMotion YES` (the demo agents and the
+#      Living Tangle, animating even where the system asks for reduced motion). Two window
+#      captures 2 s apart must differ (the tangle moves), and the hold-to-talk button must
+#      show in the bottom dock (a warning for now, see DOCK_* below).
 #
 #   apps/native/scripts/macos-launch-smoke.sh <SpeakWithAgents.app> <out-dir>
 #
@@ -17,7 +19,9 @@
 #
 # Note for a developer Mac: the first-run launch reuses this user's preferences, so if you
 # saved gateway URLs before it opens the main screen instead of settings.
-# Environment: SWA_SMOKE_WAIT_SECONDS (15).
+# The LivingTangle os_log lines of each launch are copied into summary.md.
+# Environment: SWA_SMOKE_WAIT_SECONDS (15), SWA_SMOKE_MIN_CHANGE (0.002),
+# SWA_SMOKE_MIN_DOCK_WHITE (0.05).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +39,17 @@ BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 # The window's title bar is system chrome.
 CROP_TOP=0.06
 CROP_BOTTOM=0.0
+# Band around the bottom dock's hold-to-talk button, as fractions of the window capture. The
+# dock sits 26 pt above the bottom (design/mockups/nocturne-d-synapse.html), centered in the
+# area right of the 248 pt agent list; the button is at least 224 pt wide and 48 pt tall.
+# In the runner's 1024x681 window it spans x 0.51-0.73, y 0.88-0.95; in a 1280x800 window
+# x 0.51-0.68. Only a warning until a run has shown the button drawn there; then pass
+# `fail` to smoke_check_dock.
+DOCK_X0=0.45
+DOCK_X1=0.80
+DOCK_Y0=0.84
+DOCK_Y1=0.99
+DOCK_SEVERITY=warn
 
 smoke_init "$OUT" "macOS"
 MARKER="$OUT/.started"
@@ -81,9 +96,9 @@ window_id() { # pid -> prints the window number, retrying while the window appea
   return 1
 }
 
-# launch <name> <capture-count> [app arguments...]
+# launch <name> <plain|demo> [app arguments...]
 launch() {
-  local name="$1" shots="$2"
+  local name="$1" mode="$2"
   shift 2
   local dir="$OUT/$name"
   mkdir -p "$dir"
@@ -113,10 +128,11 @@ launch() {
     smoke_record pass "$name: window" "window $wid"
     screencapture -x -o -l "$wid" "$dir/$name.png" >/dev/null 2>&1 || true
     smoke_check_screenshot "$name" "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"
-    if [[ "$shots" -gt 1 ]]; then
-      sleep 1.5
+    if [[ "$mode" == "demo" ]]; then
+      smoke_check_dock "$name" "$dir/$name.png" "$DOCK_X0" "$DOCK_X1" "$DOCK_Y0" "$DOCK_Y1" "$DOCK_SEVERITY"
+      sleep 2
       screencapture -x -o -l "$wid" "$dir/$name-2.png" >/dev/null 2>&1 || true
-      smoke_compare_screenshots "$name" "$dir/$name.png" "$dir/$name-2.png" "$CROP_TOP" "$CROP_BOTTOM"
+      smoke_compare_screenshots "$name" "$dir/$name.png" "$dir/$name-2.png" "$CROP_TOP" "$CROP_BOTTOM" || true
     fi
   elif [[ -n "$APP_PID" && -n "$WINDOW_ID_TOOL" ]]; then
     smoke_record fail "$name: window" "the app is running but has no on-screen window"
@@ -139,10 +155,13 @@ launch() {
   log show --style compact --info --debug --last 2m --predicate "process == \"$EXECUTABLE\"" \
     >"$dir/os-log-show.txt" 2>&1 || true
   smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt"
+  local none=pass
+  if [[ "$mode" == "demo" ]]; then none=warn; fi
+  smoke_tangle_lines "$name" "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
 }
 
-launch first-run 1
-launch demo 2 -swa.demo YES
+launch first-run plain
+launch demo demo -swa.demo YES -swa.forceMotion YES
 
 # ReportCrash writes reports a few seconds after a crash.
 sleep 5

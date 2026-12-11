@@ -64,3 +64,16 @@ export const SpeechEvents = EventGroup.empty
   .add({ tag: "ActionExecuted", primaryKey: (p) => p.receipt.id, payload: ActionExecutedPayload })
 
 export const SpeechLog = EventLog.schema(SpeechEvents)
+
+/**
+ * One spoken line of the transcript, as returned by the `ListSpeechHistory` RPC. That RPC is the
+ * history source for clients whose JS engine has no WebCrypto (the event-log client's sign-in
+ * needs Ed25519); clients that have WebCrypto can sync `/eventlog` instead. The payloads are the
+ * same schemas the event log stores, so ids line up with live events and logged copies.
+ */
+export const SpeechHistoryEntry = Schema.Union([
+  Schema.TaggedStruct("UserSaid", { payload: UserSaidPayload }),
+  Schema.TaggedStruct("HostReplied", { payload: HostRepliedPayload }),
+  Schema.TaggedStruct("AgentSpoke", { payload: AgentSpokePayload })
+])
+export type SpeechHistoryEntry = typeof SpeechHistoryEntry.Type

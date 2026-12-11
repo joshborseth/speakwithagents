@@ -29,10 +29,10 @@ const platformServices = Layer.mergeAll(
 
 const sessionLayer = VoiceSession.layer.pipe(Layer.provideMerge(platformServices))
 
-// Transcript history from each connected gateway's /eventlog. It needs WebCrypto,
-// which Hermes lacks, so on device it logs why once and stays off.
+// Transcript history from each connected gateway: its /eventlog where this engine
+// has WebCrypto, ListSpeechHistory on every (re)connect where it doesn't (Hermes).
 const historyLayer = VoiceSession.historyBridge.pipe(
-  Layer.provide(SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerRemote()))),
+  Layer.provide(SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerAuto()))),
   Layer.provideMerge(sessionLayer)
 )
 

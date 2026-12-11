@@ -1,5 +1,6 @@
 import { GatewayRpcs, GatewayUnavailable } from "@swa/protocol"
 import { Effect, Stream } from "effect"
+import { SpeechHistory } from "../eventlog/SpeechHistory.ts"
 import { Tts } from "../speech/Tts.ts"
 import { GatewayHub } from "./GatewayHub.ts"
 
@@ -11,6 +12,7 @@ export const RpcHandlersLive = GatewayRpcs.toLayer(
   Effect.gen(function*() {
     const hub = yield* GatewayHub
     const tts = yield* Tts
+    const history = yield* SpeechHistory
 
     return GatewayRpcs.of({
       ListAgents: () =>
@@ -38,7 +40,9 @@ export const RpcHandlersLive = GatewayRpcs.toLayer(
       Speak: ({ lang, text, voice }) => tts.synthesize({ voice, lang, text }),
 
       SetHandsFree: ({ clientId, enabled }) =>
-        hub.setHandsFree(clientId, enabled).pipe(Effect.map((handsFree) => ({ handsFree })))
+        hub.setHandsFree(clientId, enabled).pipe(Effect.map((handsFree) => ({ handsFree }))),
+
+      ListSpeechHistory: ({ limit }) => history.recent(limit)
     })
   })
 )

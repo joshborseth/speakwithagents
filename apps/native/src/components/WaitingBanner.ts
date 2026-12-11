@@ -1,7 +1,8 @@
-import { Glass, Pressable } from "@effect/ui-native/kit"
+import { Pressable } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { Agent, AgentId } from "@swa/protocol"
 import { envTheme, hexWithAlpha, Nocturne } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface WaitingBannerProps<Msg> {
   readonly agent: Agent | null
@@ -56,6 +57,10 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
   const env = envTheme(agent.environment)
 
   const choices = bannerChoices(agent)
+  const asks = agent.status === "waiting" && agent.pending !== null
+  const title = asks ? `${agent.persona.name} has a question` : `${agent.persona.name} has an update`
+  // The exact words HearWaiting will play, when the gateway sent them.
+  const summary = agent.unheardSummary ?? null
   const choiceRow = choices.length === 0 ? null : h.view
     .prop("testID", "waiting-banner-choices")
     .style({ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8, paddingHorizontal: 4 })
@@ -107,9 +112,9 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
       })
         .prop("testID", "waiting-banner")
         .prop("role", "button")
-        .prop("accessibilityLabel", `${agent.persona.name} has a question. Tap to listen.`)
+        .prop("accessibilityLabel", `${title}${summary === null ? "" : `: ${summary}`}. Tap to listen.`)
         .children(
-      Glass(h, { props: { cornerRadius: Nocturne.radii.banner, material: "hudWindow" } })
+      h.view
         .style({
           flexDirection: "row",
           alignItems: "center",
@@ -119,9 +124,11 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
           borderRadius: Nocturne.radii.banner,
           backgroundColor: Nocturne.colors.surfaceElevated,
           borderWidth: 1,
-          borderColor: hexWithAlpha(agent.persona.colorHex, 0.45)
+          borderColor: hexWithAlpha(agent.persona.colorHex, 0.45),
+          overflow: "hidden"
         })
         .children(
+          GlassBackdrop(h, "hudWindow"),
           h.view
             .style({
               width: 34,
@@ -153,7 +160,13 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
                   fontSize: 13.5,
                   fontWeight: "600"
                 })
-                .children(`${agent.persona.name} has a question`),
+                .children(title),
+              summary !== null &&
+                h.text
+                  .prop("testID", "waiting-banner-summary")
+                  .prop("numberOfLines", 2)
+                  .style({ color: Nocturne.colors.ink2, fontSize: 12.5, lineHeight: 16 })
+                  .children(summary),
               h.view
                 .style({ flexDirection: "row", alignItems: "center", gap: 6 })
                 .children(

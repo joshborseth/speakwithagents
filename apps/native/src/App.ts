@@ -21,6 +21,7 @@ import { LivingTangle } from "./components/LivingTangle.ts"
 import { MacSidebar } from "./components/MacSidebar.ts"
 import { TranscriptPanel } from "./components/TranscriptPanel.ts"
 import { WaitingBanner } from "./components/WaitingBanner.ts"
+import { needsYou } from "./machine/Attention.ts"
 import { VoiceEvent, VoiceSession } from "./machine/VoiceMachine.ts"
 import { AudioBridge } from "./services/AudioBridge.ts"
 import { GatewaySettings, GatewaySettingsState, INITIAL_SETTINGS_STATE } from "./services/GatewaySettings.ts"
@@ -70,7 +71,8 @@ const VoiceActionSchema = Schema.Union([
     agentId: AgentId,
     decision: Schema.Literals(["accept", "decline"]),
     answer: Schema.NullOr(Schema.String)
-  })
+  }),
+  Schema.TaggedStruct("ChangedForeground", { active: Schema.Boolean })
 ])
 
 const Message = UiSchema.TaggedEnum({
@@ -189,6 +191,8 @@ export class DispatchVoiceAction extends Command.Service<DispatchVoiceAction>()(
               decision: action.decision,
               answer: action.answer
             }))
+          case "ChangedForeground":
+            return session.send(VoiceEvent.ForegroundChanged({ active: action.active }))
         }
       }
     })
@@ -499,7 +503,18 @@ export const Home = Native.component({
         connected: snapshot.connected
       }),
     MeasuredLevel: ($, { level }) => $.evolve({ level }),
-    ChangedAppState: ($, { state }) => $.evolve({ appState: state }),
+    // Only "background" leaves the foreground: macOS reports "inactive" while
+    // another app is in front, where the global hotkey still talks.
+    ChangedAppState: ($, { state }) =>
+      state === "background" && $.model.appState !== "background"
+        ? $.evolve({ appState: state }).run(
+          DispatchVoiceAction.make({ action: { _tag: "ChangedForeground", active: false } })
+        )
+        : state === "active" && $.model.appState === "background"
+        ? $.evolve({ appState: state }).run(
+          DispatchVoiceAction.make({ action: { _tag: "ChangedForeground", active: true } })
+        )
+        : $.evolve({ appState: state }),
     ResizedWindow: ($, { height, width }) =>
       $.evolve({
         windowWidth: width > 0 ? width : $.model.windowWidth,
@@ -618,7 +633,7 @@ export const Home = Native.component({
       (model.waitingBannerAgentId
         ? model.agents.find((a) => a.id === model.waitingBannerAgentId)
         : undefined) ??
-      model.agents.find((a) => a.status === "waiting") ??
+      model.agents.find(needsYou) ??
       null
     const showWaitingBanner = model.phase === "Waiting" && waitingAgent !== null
     const tangleSize = isMac ? Nocturne.layout.macTangleSize : Nocturne.layout.phoneTangleSize
@@ -633,7 +648,9 @@ export const Home = Native.component({
         alignItems: "center",
         justifyContent: "space-between",
         paddingTop: isMac ? 12 : 10,
-        paddingBottom: isMac ? 24 : 20,
+        // iPhone: SafeArea already keeps the home indicator's inset; the mockup's
+        // dock sits 38 pt above the screen edge, about 4 pt over that inset.
+        paddingBottom: isMac ? 24 : 10,
         overflow: "hidden"
       })
       .children(
@@ -684,7 +701,7 @@ export const Home = Native.component({
               sparkRate: movement.sparkRate,
               twitchiness: movement.twitchiness,
               writheSpeed: movement.writheSpeed,
-              waiting: model.agents.some((a) => a.status === "waiting"),
+              waiting: model.agents.some(needsYou),
               size: tangleSize
             }),
             h.view
