@@ -417,12 +417,14 @@ export const randomUuid: Effect.Effect<string> = Effect.map(
   }
 )
 
-const normalizeAnswer = (s: string) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim()
+const normalizeAnswer = (s: string) =>
+  s.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim()
 
 type Question = typeof UserInputQuestion.Type
 
 /** A negation just before an option's words ("not the weekly one", "no compact", "anything but red"). */
-const NEGATED_BEFORE_RE = /(?:^| )(?:not|no|don't|dont|never|without|except|but)(?: \w+){0,2} $/
+const NEGATED_BEFORE_RE =
+  /(?:^| )(?:not|no|never|without|except|but|cannot|(?:do|does|did|is|are|was|were|has|have|had|should|would|could|must|need|wo|ca)n'?t)(?: [\w']+){0,2} $/
 
 /**
  * T3 answers are keyed by question id; a choice answer is the option's `value` (or its label when

@@ -303,7 +303,7 @@ const CORPUS: ReadonlyArray<Row> = [
   { text: "tell Michael and Emma to stop", roster: R1, focus: "George", acts: [] }, // cases: expect none
   { text: "tell me what you changed", roster: R1, focus: "Michael", acts: ["SEND thread-michael <- \"tell me what you changed\""] }, // cases: expect act
   { text: "approve", roster: R1, focus: "Michael", acts: [] }, // cases: expect none
-  { text: "yes", roster: R1, focus: "Michael", acts: ["SEND thread-michael <- \"yes\""] }, // cases
+  { text: "yes", roster: R1, focus: "Michael", acts: [] }, // cases: nothing pending for Michael, so a bare "yes" is not sent
   { text: "Emma is slower than you", roster: R1, focus: "Michael", acts: ["SEND thread-michael <- \"Emma is slower than you\""] }, // cases
   { text: "approve it", roster: R3, focus: "Michael", acts: [] }, // cases: expect none
   { text: "approve Alice", roster: R3, focus: "George", acts: ["ACCEPT thread-alice"] }, // cases: expect act
@@ -444,6 +444,76 @@ describe("the reviewer's corpus, through the router", () => {
         if (row.acts.length === 0) expect(r.receipt).toBeNull()
       }))
   }
+})
+
+/** Round 7: apostrophe-less negations, what "approve X" may approve, bare decisions to a picked agent. */
+const ROUND7: ReadonlyArray<Spec> = [
+  { name: "George", title: "Auth refactor", pending: { kind: "approval" } },
+  { name: "Michael", title: "Billing webhook fix", status: "working" },
+  { name: "Emma", title: "Approve the invoice", pending: { kind: "approval" } },
+  { name: "Bella", title: "Forecast", pending: { kind: "user_input", options: ["Compact", "Weekly forecast"] } },
+  { name: "Alice", title: "Payments retry", status: "working" }
+]
+
+describe("round 7: negations without apostrophes, approval objects, bare decisions", () => {
+  const rows: ReadonlyArray<Row> = [
+    // 1. Speech-to-text drops apostrophes (and some write curly ones): a negation is a negation.
+    { text: "george dont approve that", roster: ROUND7, acts: [] },
+    { text: "George don’t approve that", roster: ROUND7, acts: [] },
+    { text: "George, don't approve that", roster: ROUND7, acts: [] },
+    { text: "george shouldnt approve that", roster: ROUND7, acts: [] },
+    { text: "dont approve george", roster: ROUND7, host: d("approve", "thread-george"), acts: [] },
+    { text: "i cant approve george", roster: ROUND7, host: d("approve", "thread-george"), acts: [] },
+    { text: "i wont stop michael", roster: ROUND7, host: d("interrupt", "thread-michael"), acts: [] },
+    { text: "never stop michael", roster: ROUND7, host: d("interrupt", "thread-michael"), acts: [] },
+    { text: "george dont", roster: ROUND7, acts: ["DECLINE thread-george"] },
+    { text: "dont", roster: ROUND7, focus: "George", acts: ["DECLINE thread-george"] },
+    { text: "dont do it", roster: ROUND7, focus: "George", acts: ["DECLINE thread-george"] },
+    { text: "bella dont pick compact", roster: ROUND7, acts: [] },
+    { text: "bella doesnt need the weekly forecast", roster: ROUND7, acts: [] },
+    { text: "bella isnt compact better", roster: ROUND7, acts: [] },
+    { text: "george i dont know yet", roster: ROUND7, acts: [] },
+    // 2. Only a pronoun or the request itself is approved; "the invoice" is something else.
+    { text: "emma approve the invoice", roster: ROUND7, acts: [] },
+    { text: "approve the invoice emma", roster: ROUND7, acts: [] },
+    { text: "tell Emma to approve the invoice", roster: ROUND7, acts: [] },
+    { text: "George, approve the pull request from Dave", roster: ROUND7, acts: [] },
+    { text: "George, reject the invoice", roster: ROUND7, acts: [] },
+    { text: "Alice, approve the invoice", roster: ROUND7, acts: ['SEND thread-alice <- "approve the invoice"'] },
+    { text: "tell Alice to approve the invoice", roster: ROUND7, acts: ['SEND thread-alice <- "approve the invoice"'] },
+    { text: "emma approve that", roster: ROUND7, acts: ["ACCEPT thread-emma"] },
+    { text: "approve the request, Emma", roster: ROUND7, acts: ["ACCEPT thread-emma"] },
+    { text: "George, approve that tool call", roster: ROUND7, acts: ["ACCEPT thread-george"] },
+    { text: "George, decline his migration", roster: ROUND7, acts: ["DECLINE thread-george"] },
+    { text: "approve George's migration", roster: ROUND7, acts: ["ACCEPT thread-george"] },
+    { text: "approve the invoice", roster: ROUND7, focus: "Emma", acts: [] },
+    // 3. A bare decision word to a picked agent with nothing pending is not sent.
+    { text: "yes", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "nope", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "go ahead", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "do it", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "dont", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "okay", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "sure", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "yes, go ahead", roster: ROUND7, focus: "Michael", acts: [] },
+    { text: "yes and add a retry header", roster: ROUND7, focus: "Michael", acts: ['SEND thread-michael <- "yes and add a retry header"'] },
+    { text: "yes", roster: ROUND7, focus: "George", acts: ["ACCEPT thread-george"] },
+    { text: "yes", roster: ROUND7, focus: "Bella", acts: [] }
+  ]
+  for (const row of rows) {
+    it.effect(`${label(row)} -> ${row.acts.length === 0 ? "nothing" : row.acts.join("; ")}`, () =>
+      Effect.gen(function*() {
+        const r = yield* runRow(row)
+        expect(r.acts).toEqual(row.acts)
+        expect(r.spoken.trim().length).toBeGreaterThan(0)
+      }))
+  }
+
+  it.effect("a bare decision to a picked agent with nothing pending says so", () =>
+    Effect.gen(function*() {
+      const r = yield* runRow({ text: "yes", roster: ROUND7, focus: "Michael" })
+      expect(r.spoken).toBe("Michael isn't waiting on anything.")
+    }))
 })
 
 describe("more explicit commands and things that must do nothing", () => {

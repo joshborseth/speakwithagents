@@ -372,8 +372,14 @@ describe("bounded buffers", () => {
         )
       )
       yield* eventually(Effect.sync(() => got.length === 1))
+      // A second subscriber that keeps up shows when the whole utterance has been published. Only
+      // then is the slow one released, so what it holds is exactly what its buffer kept.
+      const fast: Array<GatewayEvent> = []
+      yield* Effect.forkScoped(hub.subscribe("fast").pipe(Stream.runForEach((e) => Effect.sync(() => fast.push(e)))))
+      yield* eventually(Effect.sync(() => fast.length >= 1))
       yield* hub.hearWaiting(george)
-      yield* Effect.sleep("100 millis")
+      yield* eventually(Effect.sync(() => fast.some((e) => e._tag === "UtteranceEnded")))
+      expect(fast.filter((e) => e._tag === "UtteranceAudio").length).toBeGreaterThan(SUBSCRIBER_AUDIO_LIMIT)
       yield* Deferred.succeed(release, undefined)
       yield* eventually(Effect.sync(() => got.some((e) => e._tag === "UtteranceEnded")))
       const audio = got.filter((e) => e._tag === "UtteranceAudio").length

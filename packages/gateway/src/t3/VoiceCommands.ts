@@ -16,14 +16,32 @@
  */
 import type { Agent } from "@swa/protocol"
 
-/** Lower case, curly quotes made straight, punctuation dropped, single spaces. */
+/**
+ * Contractions as speech-to-text often writes them, without the apostrophe ("dont", "cant"):
+ * read exactly like the apostrophe form, so a negation is always seen as one.
+ */
+const CONTRACTIONS: Readonly<Record<string, string>> = {
+  dont: "don't", doesnt: "doesn't", didnt: "didn't", wont: "won't", cant: "can't", cannot: "can't",
+  shouldnt: "shouldn't", wouldnt: "wouldn't", couldnt: "couldn't", isnt: "isn't", arent: "aren't",
+  wasnt: "wasn't", werent: "weren't", havent: "haven't", hasnt: "hasn't", hadnt: "hadn't", mustnt: "mustn't",
+  neednt: "needn't", aint: "ain't", im: "i'm", ive: "i've", youre: "you're", thats: "that's", whats: "what's"
+}
+/** One word: lower case, straight apostrophe, the apostrophe form of a contraction. */
+const canonicalWord = (word: string): string => {
+  const w = word.toLowerCase().replace(/[’‘]/g, "'")
+  return CONTRACTIONS[w] ?? w
+}
+
+/** Lower case, curly quotes made straight, contractions spelled out, punctuation dropped, single spaces. */
 export const normalizeWords = (text: string): string =>
   text
     .toLowerCase()
     .replace(/[’‘]/g, "'")
     .replace(/[^a-z0-9' ]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(canonicalWord)
+    .join(" ")
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const wholeWord = (needle: string, haystack: string) =>
@@ -112,7 +130,7 @@ const tokenize = (text: string): Array<Tok> => {
       if (out.length > 0 && out.at(-1)!.w !== ",") out.push({ w: ",", start, end: start + raw.length })
       continue
     }
-    const w = raw.toLowerCase().replace(/’/g, "'").replace(/['-]+$/, "")
+    const w = canonicalWord(raw.replace(/['’-]+$/, ""))
     out.push({ w, start, end: start + raw.length })
   }
   while (out.at(-1)?.w === ",") out.pop()
@@ -301,7 +319,18 @@ const addressed = (then: P): P =>
 const APPROVE_V = lit("approve", "accept", "allow")
 const DECLINE_V = lit("decline", "deny", "reject")
 const STOP_V = lit("stop", "interrupt", "cancel", "abort", "halt")
-const OBJ = alt(lit("it", "that", "this"), seq(lit("the"), np(2)))
+/**
+ * What may be approved or declined: a pronoun, or the pending request itself ("the request",
+ * "that tool call", "his migration"). "approve the invoice" is not an approval of the request.
+ */
+const REQUEST_NOUNS = [
+  "request", "command", "change", "changes", "tool call", "action", "step", "edit", "write", "run", "plan",
+  "permission", "migration", "one", "approval"
+]
+const OBJ = alt(
+  lit("it", "that", "this", "them"),
+  seq(lit("the", "that", "this", "your", "his", "her", "their"), lit(...REQUEST_NOUNS))
+)
 const STOP_OBJ = lit(
   "it", "that", "this", "everything", "working", "working on it", "working on that", "working on this",
   "what you're doing", "what you are doing", "the run", "your run", "the task"
@@ -529,15 +558,25 @@ export const parseCommand = (
     if (inner.target.id !== tell.target.id) return null
     if (inner._tag !== "Tell") return inner
   }
-  // "Michael stop after this step", "tell George to approve it if the tests pass": a command
-  // with more to it is not that command, and sending it would interrupt the run anyway.
-  if (COMMAND_VERBS.has(normalizeWords(tell.message).split(" ")[0] ?? "")) return null
+  // "Michael stop after this step": a stop with more to it is not a stop, and sending it would
+  // interrupt the run anyway. (An approval with more to it, "approve the invoice", stays words
+  // for the agent: one waiting on an approval gets the approval read back instead.)
+  if (STOP_VERBS.has(normalizeWords(tell.message).split(" ")[0] ?? "")) return null
   return tell
 }
 
-const COMMAND_VERBS: ReadonlySet<string> = new Set([
-  "approve", "accept", "allow", "decline", "deny", "reject", "stop", "interrupt", "cancel", "abort", "halt"
+const STOP_VERBS: ReadonlySet<string> = new Set(["stop", "interrupt", "cancel", "abort", "halt"])
+
+/** Only a decision word ("yes", "nope", "go ahead", "sure"): nothing to send on its own. */
+const DECISION_ONLY: ReadonlySet<string> = new Set([
+  "yes", "yeah", "yep", "yup", "no", "nope", "nah", "go ahead", "do it", "don't", "do not", "don't do it",
+  "do not do it", "okay", "ok", "sure", "fine", "yes please", "no thanks", "go for it", "yes do it",
+  "yes go ahead", "no don't", "sounds good", "approve", "approved", "decline", "declined", "alright", "all right"
 ])
+export const isBareDecision = (text: string): boolean => {
+  const words = stripFillers(tokenize(text)).filter((t) => t.w !== ",").map((t) => t.w).join(" ")
+  return DECISION_ONLY.has(words)
+}
 
 /**
  * Words that do not commit to anything: a question, a hedge, or thinking aloud ("the weekly

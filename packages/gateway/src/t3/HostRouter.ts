@@ -11,6 +11,7 @@ import { GatewayStore } from "../store/GatewayStore.ts"
 import { PLACEHOLDER_SUMMARY, randomUuid, T3Client, type T3ModelSelection } from "./T3Client.ts"
 import {
   findNamedAgent,
+  isBareDecision,
   isInstruction,
   isQuestion,
   isTentative,
@@ -1254,6 +1255,11 @@ export const HostRouterLive = (
             return yield* runCommand(command, text, roster)
           }
           if (!command) {
+            // "yes" to a picked agent with nothing pending (a stale banner: the approval was
+            // answered elsewhere): sending it would only interrupt the run.
+            if (!focused.pending && isBareDecision(text)) {
+              return yield* hostSays(`${focused.persona.name} isn't waiting on anything.`, focused)
+            }
             const toks = normalizeWords(text).split(" ")
             const namesOther = roster.some((a) => a.id !== focused.id && toks.includes(a.persona.name.toLowerCase()))
             if (namesOther && ["tell", "ask", "have", "message", "let"].includes(toks.find((w) => !FILLER_WORDS.has(w)) ?? "")) {
@@ -1274,6 +1280,7 @@ export const HostRouterLive = (
               // A bare yes or no with nothing to approve: an answer when it asked something.
               if (focused.pending?.kind === "user_input") return yield* answer(focused, text, text)
               if (!command.casual) return yield* hostSays(`${focused.persona.name} isn't waiting on an approval.`, focused)
+              if (isBareDecision(text)) return yield* hostSays(`${focused.persona.name} isn't waiting on anything.`, focused)
               return yield* wordsFor(focused, text, text, true)
             }
             case "Tell":
