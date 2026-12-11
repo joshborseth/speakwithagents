@@ -33,8 +33,8 @@ $SCENARIOS
 Each scenario prints one PASS or FAIL line with its time. The exit code is 1 if any failed.
 
 How smoke threads get into each state
-  The scenarios create their own throwaway threads by voice, through the Host, with utterances like
-  "Start a new thread SWA smoke answer. <prompt>". A start request that names "SWA smoke ..." keeps
+  The scenarios create their own throwaway threads by voice, with start commands like
+  "Start a new thread called SWA smoke answer. <prompt>". A start request that names "SWA smoke ..." keeps
   that title, so every thread the script creates is titled "SWA smoke <scenario>". The prompt then
   drives the agent into the state the scenario needs:
     - approval:  "Use the Write tool to create the file swa-smoke.txt containing hi." The agent asks
@@ -217,7 +217,8 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
   const startSmokeThread = (name: string, prompt: string) =>
     Effect.gen(function*() {
       const title = `${SMOKE_PREFIX} ${name}`
-      const text = `Start a new thread ${title}. ${prompt}`
+      // The start grammar needs a link word before the task ("called", "to", "for", ...).
+      const text = `Start a new thread called ${title}. ${prompt}`
       log(`  you: "${text}"`)
       const from = mark()
       const res = yield* client.SendSpokenText({ text, focusAgentId: null })
@@ -407,7 +408,10 @@ const scenarios: ReadonlyArray<Scenario> = [
           "Remind me why we said we would start a new thread for the docs.",
           "Spin up is really slow on this machine, why?",
           "New thread? No, keep going in this one.",
-          "approve that?"
+          "approve that?",
+          "Create a new session table in the database",
+          "Sounds good, go ahead",
+          "start a new thread if the build fails"
         ]
         for (const text of utterances) {
           const from = ctx.mark()

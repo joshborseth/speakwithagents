@@ -1073,8 +1073,9 @@ export const GatewayHubLive: Layer.Layer<
           const epoch = yield* bargeIn
           const agents = yield* listAgents(agentId ? { include: [agentId] } : undefined)
           const expanded = yield* host.expandLastMore(agentId, agents)
-          yield* speakIfCurrent(epoch, expanded)
-          return true
+          // False when it did not play (a mic is open, or a barge-in since the tap): the app must
+          // not be told the detail was spoken.
+          return yield* speakIfCurrent(epoch, expanded)
         }).pipe(Effect.withSpan("GatewayHub.requestMore")),
 
       hearWaiting: (agentId) =>

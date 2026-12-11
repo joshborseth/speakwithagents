@@ -146,7 +146,7 @@ const expectSpeakable = (text: string) => {
 const expectResultSpeakable = (r: HostRouteResult) => expectSpeakable(r.narration.shortSpoken)
 
 describe("voice actions through the Host thread", () => {
-  it.effect("route: sends the user's own words (not the Host's rewording) to the named agent and awaits that run", () => {
+  it.effect("tell: sends the user's own words to the named agent without asking the Host, and awaits that run", () => {
     const script = new Script()
     script.hostReply = () =>
       directive({ action: "route", agentId: "thread-emma", message: "Retry the SSO redirect", spoken: "Passing that on." })
@@ -163,8 +163,8 @@ describe("voice actions through the Host thread", () => {
       expect(r.narration.shortSpoken).toBe("Sent to Emma.")
       expect(r.awaitReply?.threadId).toBe("thread-emma")
       expect(r.awaitReply?.runId).toMatch(/^run-/)
-      // The Host is asked with a fresh context so earlier utterances never leak into its answer.
-      expect(script.hostOps("sendMessage")[0]?.args).toMatchObject({ mode: "restart", freshContext: true })
+      // An explicit command acts at once: the Host is not asked at all.
+      expect(script.hostOps("sendMessage")).toEqual([])
       expectResultSpeakable(r)
     }).pipe(Effect.provide(hostLayer(script)))
   })
@@ -191,7 +191,8 @@ describe("voice actions through the Host thread", () => {
       ])
       expect(r.receipt?.kind).toBe("approved")
       expect(r.receipt?.summary).toBe("Approved · George (Auth refactor)")
-      expect(r.narration.shortSpoken).toBe("Approved, George is running it.")
+      // What is spoken is what happened, never the Host's text.
+      expect(r.narration.shortSpoken).toBe("Approved for George.")
       expect(r.awaitReply).toEqual({ threadId: "thread-george", runId: "run-g-1" })
       expect(script.agentOps("sendMessage")).toEqual([])
       expectResultSpeakable(r)
@@ -209,14 +210,16 @@ describe("voice actions through the Host thread", () => {
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
-  it.effect("approve with no agent named (and none picked) acts on nothing and asks who", () => {
+  it.effect("approve with no agent named (and none picked) acts on nothing and says what is pending and how to say it", () => {
     const script = new Script()
     script.hostReply = () => directive({ action: "approve", agentId: "thread-george" })
     return Effect.gen(function*() {
       const r = yield* say("Approve it")
       expect(script.ops("respondApproval")).toEqual([])
       expect(r.receipt).toBeNull()
-      expect(r.narration.shortSpoken).toBe("I didn't catch who that was for.")
+      expect(r.narration.shortSpoken).toBe(
+        "George needs your approval: Run session token migration on staging? Say George, approve, or George, decline."
+      )
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -268,7 +271,7 @@ describe("voice actions through the Host thread", () => {
       expect(r.receipt).toBeNull()
       // It repeats what George is asking for, then how to answer.
       expect(r.narration.shortSpoken).toMatch(/^George needs your approval/)
-      expect(r.narration.shortSpoken).toContain("Say approve or decline.")
+      expect(r.narration.shortSpoken).toContain("Say George, approve, or George, decline.")
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -293,11 +296,13 @@ describe("voice actions through the Host thread", () => {
     return Effect.gen(function*() {
       const r = yield* say("Stop Emma")
       expect(script.agentOps("interruptThread")).toHaveLength(1)
+      // T3 said no_active_run: no "Interrupted" receipt and no "Stopped Emma".
+      expect(r.receipt).toBeNull()
       expect(r.narration.shortSpoken).toBe("Emma wasn't running anything.")
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
-  it.effect("start: launches a thread in the project the Host named, with its title and the task", () => {
+  it.effect("start: launches a thread in the project the user named, titled from their task, without the Host", () => {
     const script = new Script()
     script.projects = [
       { projectId: "proj-host", name: "SpeakWithAgents Host", path: "/nonexistent/host-workspace" },
@@ -310,16 +315,17 @@ describe("voice actions through the Host thread", () => {
       const r = yield* say("Start a new thread on the blog to add a dark mode toggle")
       const launches = script.agentOps("launchThread").filter((c) => c.args.host === false)
       expect(launches.map((c) => c.args)).toEqual([
-        // The Host picks the project and the title; the task is the user's own words.
-        { projectId: "proj-blog", title: "Dark mode toggle", message: "on the blog to add a dark mode toggle", host: false }
+        // The project, the title and the task all come from the user's own words.
+        { projectId: "proj-blog", title: "Add a dark mode toggle", message: "add a dark mode toggle", host: false }
       ])
+      expect(script.hostOps("sendMessage")).toEqual([])
       expect(r.receipt?.kind).toBe("started")
-      expect(r.receipt?.summary).toBe("Started · Dark mode toggle")
+      expect(r.receipt?.summary).toBe("Started · Add a dark mode toggle")
       expect(r.receipt?.heardText).toBe("Start a new thread on the blog to add a dark mode toggle")
       expect(r.receipt?.agentId).toMatch(/^thread-/)
       expect(r.awaitReply?.threadId).toBe(r.receipt?.agentId)
       expect(r.awaitReply?.runId).toMatch(/^run-/)
-      expect(r.narration.shortSpoken).toBe("Started a new thread on Dark mode toggle.")
+      expect(r.narration.shortSpoken).toBe("Started a new thread on Add a dark mode toggle.")
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -355,7 +361,7 @@ describe("voice actions through the Host thread", () => {
         ? directive({ action: "start", message: "Write out the numbers 1 to 5000" })
         : directive({ action: "route", agentId: null, message: "Just say done" })
     return Effect.gen(function*() {
-      const started = yield* say("Start a new thread SWA smoke busy. Write out the numbers 1 to 5000")
+      const started = yield* say("Start a new thread called SWA smoke busy. Write out the numbers 1 to 5000")
       const id = started.receipt!.agentId!
       const t3 = yield* T3Client
       const launchRun = (yield* t3.getThread(id)).latestRunId
@@ -369,17 +375,19 @@ describe("voice actions through the Host thread", () => {
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
-  it.effect("an explicit start command is started even when the Host answers host_reply (seen live)", () => {
+  it.effect("an explicit start command starts without the Host (it once answered host_reply instead, seen live)", () => {
     const script = new Script()
     script.hostReply = () => directive({ action: "host_reply", spoken: "Got it, starting a new SWA smoke start thread." })
     return Effect.gen(function*() {
-      const r = yield* say("Start a new thread SWA smoke start. Reply with one short friendly sentence and do nothing else.")
+      const r = yield* say("Start a new thread called SWA smoke start. Reply with one short friendly sentence and do nothing else.")
       const launch = script.agentOps("launchThread").find((c) => c.args.host === false)
       expect(launch?.args).toMatchObject({
         title: "SWA smoke start",
         message: "SWA smoke start. Reply with one short friendly sentence and do nothing else."
       })
       expect(r.receipt?.kind).toBe("started")
+      expect(r.narration.shortSpoken).toBe("Started a new thread on SWA smoke start.")
+      expect(script.hostOps("sendMessage")).toEqual([])
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -478,7 +486,7 @@ describe("voice action failure paths", () => {
       const r = yield* say("Tell somebody hi")
       expect(script.agentOps("sendMessage")).toEqual([])
       expect(r.receipt).toBeNull()
-      expect(r.narration.shortSpoken).toBe("I didn't catch who that was for.")
+      expect(r.narration.shortSpoken).toBe("George is waiting on you. Want to hear George first?")
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -691,12 +699,12 @@ describe("fallback routing safety (Host slow or down)", () => {
     })
   }
 
-  it.effect("'Okay stop' with nobody named or picked asks who, and stops nothing", () => {
+  it.effect("'Okay stop' with nobody named or picked stops nothing and says how to stop the Host's pick", () => {
     const script = new Script()
     script.hostReply = () => directive({ action: "interrupt", agentId: "thread-michael" })
     return Effect.gen(function*() {
       const r = yield* say("Okay stop")
-      expect(r.narration.shortSpoken).toBe("I didn't catch who that was for.")
+      expect(r.narration.shortSpoken).toBe("Michael is working. Say stop Michael to stop it.")
       expectNoAction(script)
     }).pipe(Effect.provide(hostLayer(script)))
   })
@@ -707,7 +715,9 @@ describe("fallback routing safety (Host slow or down)", () => {
     return Effect.gen(function*() {
       const r = yield* say("Approve George")
       expect(script.ops("respondApproval").map((c) => c.args.decision)).toEqual(["accept"])
-      expect(r.narration.shortSpoken).toMatch(/^The Host isn't reachable/)
+      // Explicit commands never wait on the Host, so there is nothing to fall back from.
+      expect(r.narration.shortSpoken).toBe("Approved for George.")
+      expect(script.hostOps("sendMessage")).toEqual([])
       yield* say("Stop Michael")
       expect(script.agentOps("interruptThread").map((c) => c.args.threadId)).toEqual(["thread-michael"])
       yield* say("Tell Emma to retry the redirect")
@@ -744,7 +754,7 @@ describe("explicit commands and name matching", () => {
     expect(parseCommand("Okay, approve George, please.", agents)).toMatchObject({ _tag: "Approve", target: george })
     expect(parseCommand("George, decline that", agents)).toMatchObject({ _tag: "Decline", target: george })
     expect(parseCommand("tell George to stop", agents)).toMatchObject({ _tag: "Stop", target: george })
-    expect(parseCommand("Approve George's migration", agents)).toBeNull()
+    expect(parseCommand("Approve George's migration", agents)).toMatchObject({ _tag: "Approve", target: george })
     expect(parseCommand("I don't approve of that", agents)).toBeNull()
     expect(parseCommand("Stop, don't approve that", agents)).toBeNull()
     // Casual yes/no only count for a picked agent.
@@ -753,7 +763,7 @@ describe("explicit commands and name matching", () => {
     // "stop" before "approve": a picked agent told to stop is stopped, not declined.
     expect(parseCommand("Stop it", agents, george)).toMatchObject({ _tag: "Stop", target: george })
     // Starting needs a start command at the beginning.
-    expect(parseCommand("Start a new thread to write docs", agents)).toEqual({ _tag: "Start" })
+    expect(parseCommand("Start a new thread to write docs", agents)).toEqual({ _tag: "Start", task: "write docs", project: "" })
     expect(parseCommand("I might start a new thread later", agents)).toBeNull()
   })
 
@@ -775,13 +785,14 @@ describe("explicit commands and name matching", () => {
     expect(findNamedAgent("refactor", agents)).toBeNull()
   })
 
-  it.effect("a Host directive with an agentId the roster does not have never acts, even with a name in the words", () => {
+  it.effect("a Host directive with an agentId the roster does not have never acts", () => {
     const script = new Script()
     script.hostReply = () => directive({ action: "approve", agentId: "thread-nobody" })
     return Effect.gen(function*() {
-      const r = yield* say("Approve George")
+      const r = yield* say("Approve the one that is waiting")
       expect(script.ops("respondApproval")).toEqual([])
-      expect(r.narration.shortSpoken).toBe("I didn't catch who that was for.")
+      expect(r.receipt).toBeNull()
+      expect(r.narration.shortSpoken).toMatch(/^George needs your approval/)
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
@@ -886,7 +897,7 @@ describe("project choice, Host title, stale approvals, questions", () => {
       yield* say("Start a new thread to restart the smart home hub")
       const launches = () => script.agentOps("launchThread").filter((c) => c.args.host === false)
       expect(launches().map((c) => c.args.projectId)).toEqual(["proj-smart"])
-      const r = yield* say("Start a new thread for the web to fix links")
+      const r = yield* say("Start a new thread in web to fix links")
       expect(launches()).toHaveLength(1)
       expect(r.receipt).toBeNull()
       expect(r.narration.shortSpoken).toBe("Which project should that go in: Web app or Web site?")
@@ -971,7 +982,6 @@ const NO_ACTION_CASES: ReadonlyArray<{
   // Questions never approve, decline or stop (item 6).
   { heard: "approve that?", host: directive({ action: "approve", agentId: "thread-george" }) },
   { heard: "Should I approve George?", host: directive({ action: "approve", agentId: "thread-george" }) },
-  { heard: "Can you approve George", host: directive({ action: "approve", agentId: "thread-george" }) },
   { heard: "stop Michael?", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
   { heard: "approve that?", host: directive({ action: "approve", agentId: "thread-george" }), focus: "thread-george" },
   // Negations, quoting, two agents, a name inside a word.
@@ -1090,18 +1100,18 @@ describe("explicit commands that must work (round 5)", () => {
 })
 
 describe("project choice (round 5)", () => {
-  it.effect("the project the user named beats the Host's guess; a hint that fits nothing asks", () => {
+  it.effect("the project the user named beats the Host's guess; a named project that fits nothing asks", () => {
     const script = new Script()
     script.projects = [
       { projectId: "proj-alpha", name: "alpha", path: "/w/alpha" },
       { projectId: "proj-beta", name: "beta", path: "/w/beta" }
     ]
-    script.hostReply = (heard) => directive({ action: "start", project: heard.includes("alpha") ? "beta" : "gamma" })
+    script.hostReply = () => directive({ action: "start", project: "beta" })
     return Effect.gen(function*() {
       yield* say("start a new thread in alpha to fix the login bug")
       const launches = () => script.agentOps("launchThread").filter((c) => c.args.host === false)
       expect(launches().map((c) => c.args.projectId)).toEqual(["proj-alpha"])
-      const r = yield* say("start a new thread to fix the logout bug")
+      const r = yield* say("start a new thread in gamma to fix the logout bug")
       expect(launches()).toHaveLength(1)
       expect(r.narration.shortSpoken).toBe("Which project should that go in: alpha or beta?")
     }).pipe(Effect.provide(hostLayer(script)))

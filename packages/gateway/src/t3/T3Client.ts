@@ -92,6 +92,9 @@ export type T3MilestoneEvent =
     readonly replay?: boolean
   }
 
+/** What T3 said about a stop request. */
+export type T3InterruptOutcome = "interrupted" | "not_running"
+
 export interface T3RunWaitResult {
   /** T3 run status (completed, failed, interrupted, running, ...). */
   readonly status: string
@@ -143,10 +146,14 @@ export class T3Client extends Context.Service<T3Client, {
     readonly runId: string
     readonly timeoutMs: number
   }) => Effect.Effect<T3RunWaitResult, GatewayUnavailable>
+  /**
+   * Stops the thread's active run. Says what T3 reported: "interrupted" (a run was asked to
+   * stop) or "not_running" (T3's `no_active_run`: there was nothing to stop).
+   */
   readonly interruptThread: (
     threadId: AgentId,
     reason: string
-  ) => Effect.Effect<void, GatewayUnavailable>
+  ) => Effect.Effect<T3InterruptOutcome, GatewayUnavailable>
   readonly answerQuestion: (args: {
     readonly threadId: AgentId
     readonly requestId: string
@@ -1186,7 +1193,13 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
         }
       }).pipe(Effect.mapError(toUnavailable)),
 
-    interruptThread: (threadId, reason) => interrupt(threadId, reason).pipe(Effect.asVoid, Effect.mapError(toUnavailable)),
+    interruptThread: (threadId, reason) =>
+      interrupt(threadId, reason).pipe(
+        Effect.map((r): T3InterruptOutcome => (r.status === "no_active_run" ? "not_running" : "interrupted")),
+        Effect.catchTag("T3ToolError", (e) =>
+          e.code === "thread_not_interruptible" ? Effect.succeed<T3InterruptOutcome>("not_running") : Effect.fail(e)),
+        Effect.mapError(toUnavailable)
+      ),
 
     answerQuestion: ({ threadId, requestId, answer }) =>
       Effect.gen(function*() {
@@ -1352,7 +1365,8 @@ export const DryRunT3ClientLayerWith = (options: {
           runId: ""
         }),
       interruptThread: (threadId, reason) =>
-        guard(threadId, `interrupt (${reason})`, inner.interruptThread(threadId, reason), undefined),
+        // Skipped in a dry run, reported like the other skipped actions (as if done).
+        guard(threadId, `interrupt (${reason})`, inner.interruptThread(threadId, reason), "interrupted" as T3InterruptOutcome),
       answerQuestion: (args) =>
         guard(args.threadId, `answer ${args.requestId} with "${args.answer.slice(0, 80)}"`, inner.answerQuestion(args), undefined),
       respondApproval: (args) =>
@@ -1574,9 +1588,12 @@ export const FakeT3ClientLayer = (
           if (open) {
             if (thread.pending) yield* PubSub.publish(pubsub, { _tag: "InputResolved", threadId, requestId: thread.pending.requestId })
             yield* settle(threadId, open, "interrupted", null)
+            return "interrupted" as T3InterruptOutcome
           } else if (thread.status === "working") {
             yield* patchThread(threadId, { status: "idle" })
+            return "interrupted" as T3InterruptOutcome
           }
+          return "not_running" as T3InterruptOutcome
         })
       /** Runs one turn: the trigger prompts open an approval, a question, or a long task. */
       const startTurn = (threadId: AgentId, message: string, runId: string) =>
@@ -1691,6 +1708,7 @@ export const FakeT3ClientLayer = (
           }),
 
         interruptThread: (threadId) => Effect.flatMap(findThread(threadId), () => interruptOpenRun(threadId)),
+
 
         answerQuestion: ({ threadId, requestId, answer }) =>
           Effect.gen(function*() {

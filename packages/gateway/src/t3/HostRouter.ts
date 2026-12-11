@@ -11,11 +11,13 @@ import { GatewayStore } from "../store/GatewayStore.ts"
 import { PLACEHOLDER_SUMMARY, randomUuid, T3Client, type T3ModelSelection } from "./T3Client.ts"
 import {
   findNamedAgent,
+  isInstruction,
   isQuestion,
-  isStartCommand,
-  LEADING_START_RE,
+  isTentative,
+  looseTell,
   normalizeWords,
   parseCommand,
+  significantWords,
   soundsLikeCommand,
   type VoiceCommand
 } from "./VoiceCommands.ts"
@@ -558,6 +560,9 @@ export const MORE_RE =
 const SMOKE_TITLE_RE = /\bSWA smoke\b[^.!?\n]*/i
 
 
+/** Leading words that are not the command itself ("okay tell Michael..."). */
+const FILLER_WORDS: ReadonlySet<string> = new Set(["um", "uh", "so", "okay", "ok", "yeah", "well", "alright", "hey", "please", "now", "just", "and"])
+
 const withNotice = (notice: string, narration: SpokenNarration): SpokenNarration => ({
   ...narration,
   shortSpoken: `${notice} ${narration.shortSpoken}`,
@@ -573,7 +578,7 @@ const asExpanded = (narration: SpokenNarration): SpokenNarration => ({
 /** A short thread title from a task: the first clause, cut at a word boundary. */
 export const titleFromTask = (task: string): string => {
   const smoke = task.match(SMOKE_TITLE_RE)?.[0]
-  const base = (smoke ?? task).replace(/^(?:please\s+)?(?:start a new thread(?: to| for| about)?|new thread(?: to| for)?|spin up(?: a thread)?(?: to| for)?)[\s:,-]*/i, "")
+  const base = (smoke ?? task).replace(/^(?:please\s+)?(?:start a new thread(?: to\b| for\b| about\b)?|new thread(?: to\b| for\b)?|spin up(?: a thread)?(?: to\b| for\b)?)[\s:,-]*/i, "")
     // "in Work to write docs": the project is not part of the title.
     .replace(/^(?:in|on|under)\s+(?:the\s+)?[\w-]+(?:\s+project)?\s+(?:to|for|about)\s+/i, "")
     .split(/[.!?\n]/)[0]!
@@ -582,30 +587,6 @@ export const titleFromTask = (task: string): string => {
   if (cleaned.length <= 60) return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
   const cut = cleaned.slice(0, 60).replace(/\s+\S*$/, "")
   return cut.charAt(0).toUpperCase() + cut.slice(1)
-}
-
-/** The user's own task: their words with the leading start command taken off. */
-export const taskFromUtterance = (heardText: string): string => {
-  const m = heardText.match(LEADING_START_RE)
-  const stripped = (m ? heardText.slice(m[0].length) : heardText)
-    .replace(/^(?:\s+(?:to|for|about|called|named|titled))?[\s:,-]*/i, "")
-    .trim()
-  return stripped.length > 0 ? stripped : heardText.trim()
-}
-
-/**
- * What a new thread is told first. The Host's `message` when it is a real task; seen live, the
- * Host sometimes puts only the title there (the thread then got "SWA smoke speak" and nothing
- * else), so a message that is empty, the title, or one or two words gives way to the user's words.
- */
-export const firstMessageFor = (hostMessage: string, title: string, heardText: string): string => {
-  const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
-  const message = hostMessage.trim()
-  const words = norm(message).split(" ").filter(Boolean).length
-  if (message.length === 0 || words <= 2 || norm(message) === norm(title) || norm(title).includes(norm(message))) {
-    return taskFromUtterance(heardText)
-  }
-  return message
 }
 
 /** T3 errors that mean the remembered Host thread is gone (deleted, archived or unreachable). */
@@ -872,7 +853,31 @@ export const HostRouterLive = (
       const sayPending = (target: Agent, extra = "") =>
         hostSays(`${pendingText(target) ?? `${target.persona.name} isn't waiting on you.`}${extra}`, target)
 
-      const approve = (target: Agent, decision: "accept" | "decline", heardText: string, spoken?: string) =>
+      /**
+       * What the agent waits on and how to answer it by voice, in two sentences ("Bella is asking:
+       * Compact or weekly? Say Bella, then Compact or Weekly forecast."). `picked`: the agent is
+       * already the one the user talks to, so its name is not needed.
+       */
+      const pendingHowTo = (target: Agent, picked = false) => {
+        const name = target.persona.name
+        const p = target.pending
+        const addr = picked ? "Say" : `Say ${name},`
+        if (p?.kind === "approval") {
+          return sayPending(target, picked ? " Say approve or decline." : ` Say ${name}, approve, or ${name}, decline.`)
+        }
+        if (p?.kind === "user_input") {
+          const asked = p.summary === PLACEHOLDER_SUMMARY
+            ? `${name} has a question for you.`
+            : `${name} is asking: ${p.summary}${/[.?!]$/.test(p.summary) ? "" : "?"}`
+          const how = p.options.length > 0
+            ? `${addr}${picked ? "" : " then"} ${p.options.slice(0, -1).join(", ")}${p.options.length > 1 ? " or " : ""}${p.options.at(-1)}.`
+            : `${addr}${picked ? " your answer." : " then your answer."}`
+          return hostSays(`${asked} ${how}`, target)
+        }
+        return sayPending(target)
+      }
+
+      const approve = (target: Agent, decision: "accept" | "decline", heardText: string) =>
         Effect.gen(function*() {
           const pending = target.pending
           if (pending?.kind !== "approval") {
@@ -893,14 +898,14 @@ export const HostRouterLive = (
           const verb = decision === "accept" ? "Approved" : "Declined"
           return yield* actionResult(
             target,
-            spoken || `${verb} for ${target.persona.name}.`,
+            `${verb} for ${target.persona.name}.`,
             yield* receipt("approved", `${verb} · ${target.persona.name} (${target.title})`, heardText, target.id, target.persona.name),
             // The run continues after the decision: speak its reply when it settles.
             yield* replyRunOf(target.id)
           )
         })
 
-      const answer = (target: Agent, text: string, heardText: string, spoken?: string) =>
+      const answer = (target: Agent, text: string, heardText: string) =>
         Effect.gen(function*() {
           const pending = target.pending
           if (pending?.kind !== "user_input") {
@@ -921,20 +926,20 @@ export const HostRouterLive = (
           }
           return yield* actionResult(
             target,
-            spoken || `Sent your answer to ${target.persona.name}.`,
+            `Sent your answer to ${target.persona.name}.`,
             yield* receipt("answered", `Answered ${target.persona.name} · ${target.title}`, heardText, target.id, target.persona.name),
             yield* replyRunOf(target.id)
           )
         })
 
-      const interrupt = (target: Agent, heardText: string, spoken?: string) =>
+      const interrupt = (target: Agent, heardText: string) =>
         Effect.gen(function*() {
-          const busy = target.status === "working" || target.status === "waiting"
-          // Harmless when idle (T3 reports no_active_run), and the listing may be stale.
-          yield* t3.interruptThread(target.id, `Voice interrupt: ${heardText}`).pipe(Effect.mapError(hostError))
+          // Always asked of T3 (the listing may be stale); what is said is what T3 reports.
+          const outcome = yield* t3.interruptThread(target.id, `Voice interrupt: ${heardText}`).pipe(Effect.mapError(hostError))
+          if (outcome === "not_running") return yield* hostSays(`${target.persona.name} wasn't running anything.`, target)
           return yield* actionResult(
             target,
-            spoken || (busy ? `Stopped ${target.persona.name}.` : `${target.persona.name} wasn't running anything.`),
+            `Stopped ${target.persona.name}.`,
             yield* receipt("interrupted", `Interrupted ${target.persona.name} · ${target.title}`, heardText, target.id, target.persona.name)
           )
         })
@@ -963,23 +968,30 @@ export const HostRouterLive = (
         })
 
       /**
-       * Words for an agent that may be waiting on the user. A question gets the pending request
-       * read back; words for an agent waiting on an approval never abandon that run; words for an
-       * agent with a question answer it; otherwise they are sent (interrupting a busy run).
+       * Words for an agent. One waiting on the user: a question gets what it asks read back; an
+       * agent with a question gets the words as its answer; an agent waiting on an approval gets
+       * a real instruction sent ("use a local database instead", which interrupts the run), while
+       * decision talk ("I don't know yet", "yes but first...") reads the approval back. Otherwise
+       * the words are sent (interrupting a busy run).
        */
-      const wordsFor = (target: Agent, message: string, heardText: string) => {
-        if (target.pending && isQuestion(message)) return sayPending(target)
-        if (target.pending?.kind === "approval") return sayPending(target, " Say approve or decline.")
-        if (target.pending?.kind === "user_input") return answer(target, message, heardText)
+      const wordsFor = (target: Agent, message: string, heardText: string, picked = false) => {
+        if (target.pending && isQuestion(message)) return pendingHowTo(target, picked)
+        if (target.pending?.kind === "approval") {
+          return isInstruction(message) ? sendToAgent(target, message, heardText) : pendingHowTo(target, picked)
+        }
+        if (target.pending?.kind === "user_input") {
+          // Thinking aloud is not an answer: say the question again.
+          return isTentative(message) ? pendingHowTo(target, picked) : answer(target, message, heardText)
+        }
         return sendToAgent(target, message, heardText)
       }
 
       /**
-       * The project for a new thread: the one the Host or the user named (exact name first, then
-       * a whole-word match of at least three letters), else the named agent's, else the one with
-       * the most recent agent activity; never the Host's. Two equally good name matches: ask.
+       * The project for a new thread: the one the user named ("in alpha"; exact name first, then
+       * a whole-word match of at least three letters), else a project named in the task, else the
+       * most recent agent's; never the Host's. A named project that fits none, or two: ask.
        */
-      const chooseProject = (projectHint: string, heardText: string, agents: ReadonlyArray<Agent>) =>
+      const chooseProject = (named: string, task: string, agents: ReadonlyArray<Agent>) =>
         Effect.gen(function*() {
           const projects = yield* t3.listProjects().pipe(Effect.mapError(hostError))
           const hostProject = yield* Ref.get(hostProjectRef)
@@ -998,19 +1010,19 @@ export const HostRouterLive = (
               ? ({ _tag: "Ambiguous", names: outer.map((p) => p.name) } as const)
               : null
           }
-          // 1. A project the user named wins over anything the Host suggests.
-          const said = norm(taskFromUtterance(heardText))
-          const named = pick(usable.filter((p) => whole(norm(p.name), said)))
-          if (named) return named
-          // 2. Only then the Host's hint; a hint that fits no project, or two, is a question.
-          const hint = norm(projectHint)
-          if (hint && !/^(?:no|none|n a|any|default|unknown|unspecified)(?: project)?$/.test(hint)) {
-            const byHint = pick(usable.filter((p) => norm(p.name) === hint)) ??
-              pick(usable.filter((p) => whole(norm(p.name), hint) || whole(hint, norm(p.name))))
-            return byHint ?? (usable.length > 0 ? ({ _tag: "Ambiguous", names: usable.map((p) => p.name) } as const) : null)
+          const ask = () => (usable.length > 0 ? ({ _tag: "Ambiguous", names: usable.map((p) => p.name) } as const) : null)
+          // 1. "in alpha": the project the user put the thread in.
+          const said = norm(named).replace(/^the /, "").replace(/ project$/, "")
+          if (said) {
+            return pick(usable.filter((p) => norm(p.name) === said)) ??
+              pick(usable.filter((p) => whole(norm(p.name), said) || whole(said, norm(p.name)))) ??
+              ask()
           }
+          // 2. A project named inside the task ("start a new thread to fix the Work login").
+          const inTask = pick(usable.filter((p) => whole(norm(p.name), norm(task))))
+          if (inTask) return inTask
           // 3. Nothing named: the named agent's project, else the one with the latest activity.
-          const agent = findNamedAgent(heardText, agents)
+          const agent = findNamedAgent(task, agents)
           if (agent && usable.some((p) => p.projectId === agent.projectId)) return { _tag: "One", projectId: agent.projectId } as const
           const recent = [...agents]
             .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
@@ -1019,92 +1031,122 @@ export const HostRouterLive = (
           return fallback ? ({ _tag: "One", projectId: fallback } as const) : null
         })
 
+      /** Starts a thread for an explicit start command; title and first message are the user's. */
       const startThread = (
-        task: string,
+        command: Extract<VoiceCommand, { _tag: "Start" }>,
         heardText: string,
-        agents: ReadonlyArray<Agent>,
-        hints: { readonly title?: string; readonly project?: string; readonly spoken?: string | undefined } = {}
+        agents: ReadonlyArray<Agent>
       ) =>
         Effect.gen(function*() {
+          if (!command.task) {
+            return yield* hostSays("What should the new thread work on? Say start a new thread to, and the task.")
+          }
           const smokeTitle = heardText.match(SMOKE_TITLE_RE)?.[0]?.trim()
-          const proposed = smokeTitle ? titleFromTask(smokeTitle) : titleFromTask(hints.title || task)
+          const proposed = titleFromTask(smokeTitle ?? command.task)
           // A voice-started thread never takes the Host thread's title (in any mode).
-          const title = isHostTitle(proposed) ? titleFromTask(taskFromUtterance(heardText)) : proposed
-          const safeTitle = isHostTitle(title) ? "New thread" : title
-          const project = yield* chooseProject(hints.project ?? "", heardText, agents)
+          const safeTitle = isHostTitle(proposed) ? "New thread" : proposed
+          const project = yield* chooseProject(command.project, command.task, agents)
           if (project === null) {
             return yield* hostSays("I couldn't find a project to start that in. Open one in T3 first.")
           }
           if (project._tag === "Ambiguous") {
             return yield* hostSays(`Which project should that go in: ${project.names.slice(0, 4).join(" or ")}?`)
           }
-          const firstMessage = firstMessageFor(task === heardText ? "" : task, safeTitle, heardText)
           const newId = yield* t3
-            .launchThread({ projectId: project.projectId, title: safeTitle, message: firstMessage })
+            .launchThread({ projectId: project.projectId, title: safeTitle, message: command.task })
             .pipe(Effect.mapError(hostError))
           return yield* actionResult(
             null,
-            hints.spoken || `Started a new thread on ${safeTitle}.`,
+            `Started a new thread on ${safeTitle}.`,
             yield* receipt("started", `Started · ${safeTitle}`, heardText, newId, "New thread"),
             yield* replyRunOf(newId)
           )
         })
 
-      /** The single agent waiting on this kind of request, when there is exactly one. */
-      const onlyAwaiting = (agents: ReadonlyArray<Agent>, kind: "approval" | "user_input") => {
-        const waiting = agents.filter((a) => a.pending?.kind === kind)
-        return waiting.length === 1 ? waiting[0]! : null
+      /** A spoken status line for the whole roster (no action). */
+      const rosterStatus = (agents: ReadonlyArray<Agent>) => {
+        const waiting = agents.filter((a) => a.status === "waiting")
+        const working = agents.filter((a) => a.status === "working")
+        return waiting.length > 0
+          ? `${waiting.map((w) => w.persona.name).join(" and ")} ${waiting.length === 1 ? "is" : "are"} waiting on you. Want to hear ${waiting[0]!.persona.name} first?`
+          : working.length > 0
+          ? `${working.length} of your ${agents.length} agents are working. Name one to hear from it.`
+          : `You have ${agents.length} agents, all quiet. Name one or tell me what to start.`
       }
 
       /**
-       * Runs a Host directive, but only as far as the user's own words go: approve, decline,
-       * interrupt and start need the matching explicit command in `heardText`; words for an agent
-       * need that agent named; an `agentId` the roster does not have is never guessed at.
-       * Anything that does not check out is downgraded to a spoken reply.
-       */
-      /**
-       * A spoken reply about an agent, never an action: what it is waiting on, else what it last
-       * said. No agent: the roster's status.
+       * A spoken reply about an agent, in its own voice, never an action: what it is waiting on
+       * first, then what it last said. No agent: the roster's status.
        */
       const aboutAgent = (agent: Agent | null, agents: ReadonlyArray<Agent>) =>
         Effect.gen(function*() {
           if (!agent) return yield* hostSays(rosterStatus(agents))
-          if (agent.pending) return yield* sayPending(agent)
           const narration = yield* summarizeAgent(agent)
           return { speaker: "agent" as const, agent, narration, receipt: null } satisfies HostRouteResult
         })
 
       /**
-       * A question that sounds like a command ("approve that?", "should I stop Michael?"): say
-       * what is pending (the named agent's, or the only request waiting), act on nothing.
+       * Words that are not a command, spoken about and never acted on: the agent they mention, in
+       * its own voice; for words that sound like a command ("approve that?", "okay stop"), what the
+       * only waiting agent (or the Host's pick) needs and how to say it; else the roster's status.
        */
-      const answerCommandQuestion = (text: string, agents: ReadonlyArray<Agent>) => {
+      const speakAbout = (text: string, agents: ReadonlyArray<Agent>, hinted: Agent | null = null) => {
+        // "start a new thread if the build fails", "maybe start a new thread for the docs"
+        if (/\b(?:start|spin up|create|open|begin|launch|kick off)\b.*\b(?:thread|agent)\b/i.test(text)) {
+          return hostSays("I didn't start anything. To start a thread, say start a new thread to, and what it is for.")
+        }
         const named = findNamedAgent(text, agents)
-        const waiting = agents.filter((a) => a.pending)
-        return aboutAgent(named ?? (waiting.length === 1 ? waiting[0]! : null), agents)
+        if (named) return aboutAgent(named, agents)
+        if (soundsLikeCommand(text)) {
+          const waiting = agents.filter((a) => a.pending)
+          const about = waiting.length === 1 ? waiting[0]! : hinted
+          if (about) return pendingHowTo(about)
+          return hostSays("Say the agent's name with that, like stop Michael.")
+        }
+        return hostSays(rosterStatus(agents))
       }
 
-      /** Runs an explicit command from the user's words (Start is handled by the caller). */
-      const runCommand = (command: Exclude<VoiceCommand, { _tag: "Start" }>, text: string) => {
+      /** Runs an explicit command from the user's own words. */
+      const runCommand = (command: VoiceCommand, text: string, agents: ReadonlyArray<Agent>) => {
         switch (command._tag) {
+          case "Start":
+            return startThread(command, text, agents)
           case "Approve":
-          case "Decline":
-            return command.target
-              ? approve(command.target, command._tag === "Approve" ? "accept" : "decline", text)
-              : hostSays("I didn't catch who that was for.")
+          case "Decline": {
+            const target = command.target
+            // "Alice, yes" to an agent that asked a question is the answer to it.
+            if (command.casual && target.pending?.kind === "user_input") return answer(target, command.words, text)
+            return approve(target, command._tag === "Approve" ? "accept" : "decline", text)
+          }
           case "Stop":
-            return command.target ? interrupt(command.target, text) : hostSays("I didn't catch who that was for.")
+            return interrupt(command.target, text)
           case "Tell":
             return wordsFor(command.target, command.message, text)
         }
       }
 
       /**
-       * Runs a Host directive, but only as far as the user's own words go. The directive is at
-       * most a tiebreaker among things the words already ask for: approve, decline, interrupt and
-       * start need the matching explicit command; words go to an agent only when the user
-       * addresses it ("tell Michael to...", "Michael, ..."); talking about an agent gets a spoken
-       * reply; a question never acts; an `agentId` the roster does not have is never guessed at.
+       * A Host line that claims an action happened: first person ("I approved George", "I'm
+       * stopping Michael"), passive ("George was approved"), or a clause that opens with the
+       * action ("Approved George's migration.", "Done, approved.", "Got it, starting a thread").
+       * A status such as "Emma hit an error and stopped" is not a claim.
+       */
+      const ACTION_WORDS =
+        "approv(?:ed|ing)|declin(?:ed|ing)|denied|denying|reject(?:ed|ing)|stopp(?:ed|ing)|interrupt(?:ed|ing)|start(?:ed|ing)|launch(?:ed|ing)|sent|sending|told|telling|answer(?:ed|ing)|pass(?:ed|ing) (?:it |that |this )?on|cancel(?:l?ed|l?ing)"
+      const CLAIMS_ACTION = new RegExp(
+        [
+          String.raw`\b(?:i|i've|i have|i'm|i am|we|we've|we have)\s+(?:just\s+|now\s+|already\s+)?(?:${ACTION_WORDS}|done)\b`,
+          String.raw`\b(?:was|were|has been|have been|is now|got|been)\s+(?:${ACTION_WORDS})\b`,
+          String.raw`(?:^|[.!?,;:]\s*)(?:(?:okay|ok|got it|sure|alright|done)[,.!]?\s+)?(?:${ACTION_WORDS}|done)\b`
+        ].join("|"),
+        "i"
+      )
+
+      /**
+       * What the Host's directive becomes when the user's words held no command: speech, never
+       * an action. The one exception is `route` for words that already address an agent the
+       * grammar could not pin down ("tell the webhook one to add a retry"): the Host's pick is
+       * used only when the phrase shares a significant word with that agent's name or title.
        */
       const executeDirective = (
         directive: HostDirective,
@@ -1113,93 +1155,54 @@ export const HostRouterLive = (
       ): Effect.Effect<HostRouteResult, SpeechError> =>
         Effect.gen(function*() {
           const byId = directive.agentId ? agents.find((a) => a.id === directive.agentId) ?? null : null
-          const unknownId = directive.agentId !== null && byId === null
-          const namedInWords = findNamedAgent(heardText, agents)
-          const command = parseCommand(heardText, agents)
-          const question = isQuestion(heardText)
-          const spoken = directive.spoken || undefined
-          const notActed = (why: string) =>
-            Effect.logWarning(`[host] not acting on ${directive.action}: ${why}`).pipe(
-              Effect.andThen(hostSays(spoken && directive.action === "host_reply" ? spoken : why))
-            )
-          if (unknownId && directive.action !== "host_reply" && directive.action !== "more") {
-            return yield* notActed("I didn't catch who that was for.")
-          }
-          const acts = ["approve", "decline", "interrupt", "start", "answer"].includes(directive.action)
-          if (question && acts && command?._tag !== "Tell") {
-            yield* Effect.logWarning(`[host] not acting on ${directive.action}: the user asked a question`)
-            return yield* answerCommandQuestion(heardText, agents)
-          }
-
+          const named = findNamedAgent(heardText, agents)
+          const notActed = (why: string) => Effect.logInfo(`[host] ${directive.action} not acted on: ${why}`)
           switch (directive.action) {
             case "approve":
-            case "decline": {
-              const wanted = directive.action === "approve" ? "Approve" : "Decline"
-              if (command?._tag !== wanted) return yield* notActed(`Say ${directive.action} and the agent's name to do that.`)
-              // The agent must be named in the user's words (the Host's pick alone is not enough).
-              const target = command.target
-              if (!target) return yield* notActed("I didn't catch who that was for.")
-              if (byId && byId.id !== target.id) return yield* notActed("I didn't catch who that was for.")
-              return yield* approve(target, wanted === "Approve" ? "accept" : "decline", heardText, spoken)
-            }
-            case "interrupt": {
-              if (command?._tag !== "Stop") return yield* notActed("Say stop and the agent's name to do that.")
-              if (!command.target) return yield* notActed("I didn't catch who that was for.")
-              if (byId && byId.id !== command.target.id) return yield* notActed("I didn't catch who that was for.")
-              return yield* interrupt(command.target, heardText, spoken)
-            }
-            case "start":
-              if (!isStartCommand(heardText)) {
-                return yield* notActed("To start a thread, say start a new thread and what it is for.")
-              }
-              // The new thread's first message is the user's own task; the Host only suggests
-              // the title and the project.
-              return yield* startThread(heardText, heardText, agents, {
-                title: directive.title,
-                project: directive.project,
-                spoken
-              })
+            case "decline":
+            case "interrupt":
             case "answer": {
-              if (command?._tag === "Tell") {
-                // Words addressed to an agent go to that agent (an answer if it asked something),
-                // never to whichever agent the Host picked.
-                if (byId && byId.id !== command.target.id) {
-                  yield* Effect.logWarning(`[host] answer for ${byId.id}, but the user addressed ${command.target.id}`)
-                }
-                return yield* wordsFor(command.target, command.message, heardText)
+              yield* notActed("the user's words held no command")
+              const about = named ?? byId
+              if (about?.pending) return yield* pendingHowTo(about)
+              if (about && directive.action === "interrupt") {
+                return yield* hostSays(
+                  `${about.persona.name} is ${about.status}. Say stop ${about.persona.name} to stop it.`,
+                  about
+                )
               }
-              const awaiting = onlyAwaiting(agents, "user_input")
-              const target = byId ?? namedInWords ?? awaiting
-              if (!target) return yield* notActed("I didn't catch who that was for.")
-              // The words name this agent, or name nobody while it is the only one asking.
-              const referred = namedInWords?.id === target.id || (namedInWords === null && awaiting?.id === target.id)
-              if (!referred) return yield* notActed("I didn't catch who that was for.")
-              if (target.pending?.kind === "approval") {
-                // An explicit approve/decline for this agent counts; anything else re-asks.
-                if ((command?._tag === "Approve" || command?._tag === "Decline") && command.target?.id === target.id) {
-                  return yield* approve(target, command._tag === "Approve" ? "accept" : "decline", heardText, spoken)
-                }
-                return yield* sayPending(target, " Say approve or decline.")
-              }
-              return yield* answer(target, heardText, heardText, spoken)
+              return yield* speakAbout(heardText, agents, about)
             }
             case "route": {
-              // Only words addressed to an agent are sent. Talking about one gets a spoken reply.
-              if (command?._tag === "Tell") return yield* wordsFor(command.target, command.message, heardText)
-              if (command && command._tag !== "Start") return yield* runCommand(command, heardText)
-              yield* Effect.logWarning(`[host] not acting on route: the user did not address an agent`)
-              return yield* aboutAgent(namedInWords, agents)
+              const loose = looseTell(heardText)
+              // A persona name in the phrase means the grammar already had its chance (and said
+              // no, e.g. "tell Emma to approve George's request"): the Host cannot overrule it.
+              const phraseNames = loose
+                ? agents.some((a) => normalizeWords(loose.phrase).split(" ").some((w) => w === a.persona.name.toLowerCase() || w === `${a.persona.name.toLowerCase()}'s`))
+                : false
+              if (byId && loose && !phraseNames) {
+                const phrase = new Set(significantWords(loose.phrase))
+                const agentWords = [...significantWords(byId.persona.name), ...significantWords(byId.title)]
+                if (agentWords.some((w) => phrase.has(w))) return yield* wordsFor(byId, loose.message, heardText)
+              }
+              yield* notActed("the user did not address an agent")
+              if (named) return yield* aboutAgent(named, agents)
+              if (byId && !isQuestion(heardText)) {
+                return yield* hostSays(`I didn't send that. To send it, say ${byId.persona.name}, then your message.`, byId)
+              }
+              return yield* speakAbout(heardText, agents)
             }
+            case "start":
+              yield* notActed("the user's words were not a start command")
+              return yield* hostSays("I didn't start anything. To start a thread, say start a new thread to, and what it is for.")
             case "more":
-              return yield* expandLastMore(byId?.id ?? namedInWords?.id ?? null, agents)
-            case "host_reply":
-              return yield* hostSays(
-                spoken ??
-                  (namedInWords
-                    ? `${namedInWords.persona.name} is ${namedInWords.status} on ${namedInWords.title}.`
-                    : "Tell me which agent you want to talk to."),
-                byId ?? namedInWords
-              )
+              return yield* expandLastMore(byId?.id ?? named?.id ?? null, agents)
+            case "host_reply": {
+              const spoken = directive.spoken.trim()
+              if (spoken && !CLAIMS_ACTION.test(spoken)) return yield* hostSays(spoken, byId ?? named)
+              if (spoken) yield* Effect.logWarning(`[host] reply claims an action that did not happen: ${JSON.stringify(spoken)}`)
+              return yield* speakAbout(heardText, agents, byId)
+            }
           }
         })
 
@@ -1238,69 +1241,44 @@ export const HostRouterLive = (
         }).pipe(Effect.withSpan("host.expandLastMore"))
 
       /**
-       * A picked agent never involves the Host. The words are read against the whole roster:
-       * a start command starts a thread; a command or words addressed to another agent act on
-       * that agent (by the same explicit rules), never on the picked one. Otherwise: stop first;
-       * approve or decline only when the words are just that; a question gets the pending request
-       * read back; else the words answer its question or go to it (never abandoning a run that
-       * waits on an approval).
+       * A picked agent never involves the Host. The words are read against the whole roster with
+       * the same grammar: a start command starts a thread; a command naming another agent acts on
+       * that agent; a command with no name ("approve", "yes", "stop") is for the picked agent.
+       * Anything else is words for the picked agent.
        */
       const routeFocused = (focused: Agent, text: string, agents: ReadonlyArray<Agent>) =>
         Effect.gen(function*() {
           const roster = agents.some((a) => a.id === focused.id) ? agents : [...agents, focused]
           const command = parseCommand(text, roster, focused)
-          if (command?._tag === "Start") return yield* startThread(text, text, roster)
-          if (command && command.target && command.target.id !== focused.id) return yield* runCommand(command, text)
-          const namesOther = roster.some((a) =>
-            a.id !== focused.id && new RegExp(`\\b${a.persona.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)
-          )
-          if (!command && namesOther && /^\s*(?:(?:please|ok|okay|hey)[,\s]+)*(?:tell|ask|have|message|let)\s/i.test(text)) {
-            // "tell Michael and Emma to stop": addressed to other agents, but not to one we know.
-            // "Tell me in three sentences..." names nobody else and goes to the picked agent.
-            return yield* hostSays("I didn't catch who that was for.", focused)
+          if (command && (command._tag === "Start" || command.target.id !== focused.id)) {
+            return yield* runCommand(command, text, roster)
           }
-          if (command?._tag === "Stop") return yield* interrupt(focused, text)
-          if (command?._tag === "Approve" || command?._tag === "Decline") {
-            if (focused.pending?.kind === "approval") {
-              return yield* approve(focused, command._tag === "Approve" ? "accept" : "decline", text)
+          if (!command) {
+            const toks = normalizeWords(text).split(" ")
+            const namesOther = roster.some((a) => a.id !== focused.id && toks.includes(a.persona.name.toLowerCase()))
+            if (namesOther && ["tell", "ask", "have", "message", "let"].includes(toks.find((w) => !FILLER_WORDS.has(w)) ?? "")) {
+              // "tell Michael and Emma to stop": addressed to other agents, but not to one we know.
+              // "Tell me in three sentences..." names nobody else and goes to the picked agent.
+              return yield* hostSays("I didn't catch who that was for. Name one agent.", focused)
             }
-            // A bare yes or no with nothing to approve: an answer when it asked something.
-            if (focused.pending?.kind === "user_input") return yield* answer(focused, text, text)
-            if (!command.casual) return yield* hostSays(`${focused.persona.name} isn't waiting on an approval.`, focused)
+            return yield* wordsFor(focused, text, text, true)
           }
-          const message = command?._tag === "Tell" ? command.message : text
-          return yield* wordsFor(focused, message, text)
-        })
-
-      /** A spoken status line for the whole roster (no action). */
-      const rosterStatus = (agents: ReadonlyArray<Agent>) => {
-        const waiting = agents.filter((a) => a.status === "waiting")
-        const working = agents.filter((a) => a.status === "working")
-        return waiting.length > 0
-          ? `${waiting.map((w) => w.persona.name).join(" and ")} ${waiting.length === 1 ? "is" : "are"} waiting on you. Want to hear ${waiting[0]!.persona.name} first?`
-          : working.length > 0
-          ? `${working.length} of your ${agents.length} agents are working. Name one to hear from it.`
-          : `You have ${agents.length} agents, all quiet. Name one or tell me what to start.`
-      }
-
-      /**
-       * Routing without the Host (demo mode, or the Host slow, down or unclear): acts only on
-       * explicit commands; anything else is a spoken status, never an action.
-       */
-      const routeDeterministic = (text: string, agents: ReadonlyArray<Agent>) =>
-        Effect.gen(function*() {
-          const command = parseCommand(text, agents)
-          if (command?._tag === "Start") return yield* startThread(text, text, agents)
-          if (command) return yield* runCommand(command, text)
-          if (isQuestion(text) && soundsLikeCommand(text)) return yield* answerCommandQuestion(text, agents)
-          const named = findNamedAgent(text, agents)
-          if (named) {
-            // Naming an agent without an explicit command gets its update, never an action.
-            const narration = yield* summarizeAgent(named)
-            return { speaker: "agent" as const, agent: named, narration, receipt: null }
+          switch (command._tag) {
+            case "Stop":
+              return yield* interrupt(focused, text)
+            case "Approve":
+            case "Decline": {
+              if (focused.pending?.kind === "approval") {
+                return yield* approve(focused, command._tag === "Approve" ? "accept" : "decline", text)
+              }
+              // A bare yes or no with nothing to approve: an answer when it asked something.
+              if (focused.pending?.kind === "user_input") return yield* answer(focused, text, text)
+              if (!command.casual) return yield* hostSays(`${focused.persona.name} isn't waiting on an approval.`, focused)
+              return yield* wordsFor(focused, text, text, true)
+            }
+            case "Tell":
+              return yield* wordsFor(focused, command.message, text, true)
           }
-          if (soundsLikeCommand(text)) return yield* hostSays("I didn't catch who that was for.")
-          return yield* hostSays(rosterStatus(agents))
         })
 
       const routeUtterance = ({
@@ -1320,7 +1298,11 @@ export const HostRouterLive = (
           if (focused) return yield* routeFocused(focused, text, agents)
           if (focusAgentId) return yield* hostSays("I can't find that agent any more. Pick another one.")
 
-          if (options.demoMode) return yield* routeDeterministic(text, agents)
+          // An explicit command acts at once, whatever the Host would say.
+          const command = parseCommand(text, agents)
+          if (command) return yield* runCommand(command, text, agents)
+
+          if (options.demoMode) return yield* speakAbout(text, agents)
 
           const asked = yield* askHost(buildHostPrompt(text, agents)).pipe(
             Effect.map((directive) => ({ _tag: "Ok" as const, directive })),
@@ -1329,21 +1311,13 @@ export const HostRouterLive = (
                 Effect.as({ _tag: "Failed" as const, slow: /timed out/i.test(e.reason) })
               ))
           )
-          if (asked._tag === "Ok" && asked.directive) {
-            if (asked.directive.action !== "start" && isStartCommand(text)) {
-              // The Host answered an explicit start command with something else (seen live: a
-              // host_reply saying "starting" without starting). The user's words win.
-              yield* Effect.logWarning(`[host] answered a start command with ${asked.directive.action}; starting anyway`)
-              return yield* startThread(text, text, agents)
-            }
-            return yield* executeDirective(asked.directive, text, agents)
-          }
-          const fallback = yield* routeDeterministic(text, agents)
+          if (asked._tag === "Ok" && asked.directive) return yield* executeDirective(asked.directive, text, agents)
+          const fallback = yield* speakAbout(text, agents)
           const notice = asked._tag === "Failed"
             ? asked.slow
-              ? "The Host was slow, so I handled that directly."
-              : "The Host isn't reachable, so I handled that directly."
-            : "The Host gave me nothing I could use, so I handled that directly."
+              ? "The Host was slow, so I answered directly."
+              : "The Host isn't reachable, so I answered directly."
+            : "The Host gave me nothing I could use, so I answered directly."
           return { ...fallback, speaker: "host" as const, narration: withNotice(notice, fallback.narration) }
         }).pipe(Effect.withSpan("host.routeUtterance"))
 

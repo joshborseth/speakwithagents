@@ -1,11 +1,9 @@
 import { describe, expect, it } from "@effect/vitest"
 import {
   CODE_ONLY_FALLBACK,
-  firstMessageFor,
   parseDirective,
   sanitizeForSpeech,
   SHORT_MAX_WORDS,
-  taskFromUtterance,
   titleFromTask
 } from "../src/t3/HostRouter.ts"
 
@@ -233,25 +231,9 @@ describe("titleFromTask", () => {
     expect(titleFromTask("a".repeat(10) + " " + "word ".repeat(30)).length).toBeLessThanOrEqual(60)
     expect(titleFromTask("SWA smoke start 1, reply ok")).toBe("SWA smoke start 1, reply ok")
   })
-})
-
-describe("the first message of a voice-started thread", () => {
-  const said = "Start a new thread SWA smoke speak. Reply with one short friendly sentence and do nothing else."
-  it("uses the user's words when the Host's message is only the title (seen live)", () => {
-    expect(firstMessageFor("SWA smoke speak", "SWA smoke speak", said)).toBe(
-      "SWA smoke speak. Reply with one short friendly sentence and do nothing else."
-    )
-    expect(firstMessageFor("", "SWA smoke speak", said)).toBe(taskFromUtterance(said))
-    expect(firstMessageFor("Reply", "x", said)).toBe(taskFromUtterance(said))
-  })
-  it("keeps a real task the Host wrote", () => {
-    expect(firstMessageFor("Add a dark mode toggle to settings", "Dark mode toggle", "start a new thread for dark mode")).toBe(
-      "Add a dark mode toggle to settings"
-    )
-  })
-  it("takes the start command off the user's words", () => {
-    expect(taskFromUtterance("Please start a new thread to fix the login bug")).toBe("fix the login bug")
-    expect(taskFromUtterance("spin up a thread for release notes")).toBe("release notes")
-    expect(taskFromUtterance("Fix the build")).toBe("Fix the build")
+  it("cuts the start command only at a word boundary (\"tomorrow\" once became \"Morrow\")", () => {
+    expect(titleFromTask("start a new thread tomorrow review")).toBe("Tomorrow review")
+    expect(titleFromTask("start a new thread to fix tomorrow's build")).toBe("Fix tomorrow's build")
+    expect(titleFromTask("tomorrow's standup notes")).toBe("Tomorrow's standup notes")
   })
 })

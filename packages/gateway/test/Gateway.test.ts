@@ -77,6 +77,21 @@ describe("GatewayHub", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
   )
 
+  it.live("RequestMore says it did not play when another device has the mic open", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const events: Array<GatewayEvent> = []
+      yield* recordAll(hub, events)
+      const george = AgentId.make("thread-george")
+      yield* hub.hearWaiting(george)
+      yield* hub.openMic({ sessionId: SessionId.make("s-phone"), focusAgentId: null, handsFree: false, clientId: "phone" })
+      const before = events.length
+      const more = yield* hub.requestMore(george)
+      expect(more).toBe(false)
+      expect(events.slice(before).filter((e) => e._tag === "UtteranceStarted")).toEqual([])
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
+  )
+
   it.live("speaks a focused agent's reply in its own voice when its run settles", () => {
     const recorder = new Recorder()
     return Effect.gen(function*() {
