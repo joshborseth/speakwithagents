@@ -18,7 +18,34 @@
 		A10100072D00000100574101 /* SWALiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100082D00000100574101 /* SWALiveActivity.swift */; };
 		A10100092D00000100574101 /* SWANativeBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101000A2D00000100574101 /* SWANativeBootstrap.swift */; };
 		A101000B2D00000100574101 /* SWABridgeExports.m in Sources */ = {isa = PBXBuildFile; fileRef = A101000C2D00000100574101 /* SWABridgeExports.m */; };
+		B20200042D00000100574101 /* SWALiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101000E2D00000100574101 /* SWALiveActivityWidget.swift */; };
+		B20200052D00000100574101 /* SWAVoiceActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20200032D00000100574101 /* SWAVoiceActivityAttributes.swift */; };
+		B20200062D00000100574101 /* SWAWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B20200012D00000100574101 /* SWAWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B20200072D00000100574101 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 83CBB9F71A601CBA00E9B192 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = B202000A2D00000100574101;
+			remoteInfo = SWAWidgetExtension;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B20200092D00000100574101 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				B20200062D00000100574101 /* SWAWidgetExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		13B07F961A680F5B00A75B9A /* SpeakWithAgents.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpeakWithAgents.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -39,6 +66,9 @@
 		A101000C2D00000100574101 /* SWABridgeExports.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = SWABridgeExports.m; path = SpeakWithAgents/SWABridgeExports.m; sourceTree = "<group>"; };
 		A101000E2D00000100574101 /* SWALiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWALiveActivityWidget.swift; path = SpeakWithAgents/WidgetExtension/SWALiveActivityWidget.swift; sourceTree = "<group>"; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
+		B20200012D00000100574101 /* SWAWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SWAWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20200022D00000100574101 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B20200032D00000100574101 /* SWAVoiceActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWAVoiceActivityAttributes.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -47,6 +77,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				0C80B921A6F3F58F76C31292 /* libPods-SpeakWithAgents.a in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B202000C2D00000100574101 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -93,6 +130,7 @@
 			isa = PBXGroup;
 			children = (
 				13B07FAE1A68108700A75B9A /* SpeakWithAgents */,
+				B20200112D00000100574101 /* SWAWidgetExtension */,
 				832341AE1AAA6A7D00B99B32 /* Libraries */,
 				83CBBA001A601CBA00E9B192 /* Products */,
 				2D16E6871FA4F8E400B85C8A /* Frameworks */,
@@ -107,6 +145,7 @@
 			isa = PBXGroup;
 			children = (
 				13B07F961A680F5B00A75B9A /* SpeakWithAgents.app */,
+				B20200012D00000100574101 /* SWAWidgetExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -120,6 +159,15 @@
 			path = Pods;
 			sourceTree = "<group>";
 		};
+		B20200112D00000100574101 /* SWAWidgetExtension */ = {
+			isa = PBXGroup;
+			children = (
+				B20200032D00000100574101 /* SWAVoiceActivityAttributes.swift */,
+				B20200022D00000100574101 /* Info.plist */,
+			);
+			path = SWAWidgetExtension;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -131,6 +179,7 @@
 				13B07F871A680F5B00A75B9A /* Sources */,
 				13B07F8C1A680F5B00A75B9A /* Frameworks */,
 				13B07F8E1A680F5B00A75B9A /* Resources */,
+				B20200092D00000100574101 /* Embed Foundation Extensions */,
 				00DD1BFF1BD5951E006B06BC /* Bundle React Native code and images */,
 				00EEFC60759A1932668264C0 /* [CP] Embed Pods Frameworks */,
 				E235C05ADACE081382539298 /* [CP] Copy Pods Resources */,
@@ -138,11 +187,29 @@
 			buildRules = (
 			);
 			dependencies = (
+				B20200082D00000100574101 /* PBXTargetDependency */,
 			);
 			name = SpeakWithAgents;
 			productName = SpeakWithAgents;
 			productReference = 13B07F961A680F5B00A75B9A /* SpeakWithAgents.app */;
 			productType = "com.apple.product-type.application";
+		};
+		B202000A2D00000100574101 /* SWAWidgetExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B20200102D00000100574101 /* Build configuration list for PBXNativeTarget "SWAWidgetExtension" */;
+			buildPhases = (
+				B202000B2D00000100574101 /* Sources */,
+				B202000C2D00000100574101 /* Frameworks */,
+				B202000D2D00000100574101 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SWAWidgetExtension;
+			productName = SWAWidgetExtension;
+			productReference = B20200012D00000100574101 /* SWAWidgetExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -154,6 +221,9 @@
 				TargetAttributes = {
 					13B07F861A680F5B00A75B9A = {
 						LastSwiftMigration = 1120;
+					};
+					B202000A2D00000100574101 = {
+						CreatedOnToolsVersion = 16.0;
 					};
 				};
 			};
@@ -171,6 +241,7 @@
 			projectRoot = "";
 			targets = (
 				13B07F861A680F5B00A75B9A /* SpeakWithAgents */,
+				B202000A2D00000100574101 /* SWAWidgetExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -182,6 +253,13 @@
 			files = (
 				81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */,
 				13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B202000D2D00000100574101 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -278,7 +356,24 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		B202000B2D00000100574101 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20200052D00000100574101 /* SWAVoiceActivityAttributes.swift in Sources */,
+				B20200042D00000100574101 /* SWALiveActivityWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B20200082D00000100574101 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = B202000A2D00000100574101 /* SWAWidgetExtension */;
+			targetProxy = B20200072D00000100574101 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		13B07F941A680F5B00A75B9A /* Debug */ = {
@@ -474,6 +569,55 @@
 			};
 			name = Release;
 		};
+		B202000E2D00000100574101 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SWAWidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "org.reactjs.native.example.SpeakWithAgents.LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) DEBUG SWA_WIDGET_EXTENSION";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Debug;
+		};
+		B202000F2D00000100574101 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SWAWidgetExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "org.reactjs.native.example.SpeakWithAgents.LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) SWA_WIDGET_EXTENSION";
+				SWIFT_VERSION = 5.0;
+				VERSIONING_SYSTEM = "apple-generic";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -491,6 +635,15 @@
 			buildConfigurations = (
 				83CBBA201A601CBA00E9B192 /* Debug */,
 				83CBBA211A601CBA00E9B192 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B20200102D00000100574101 /* Build configuration list for PBXNativeTarget "SWAWidgetExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				B202000E2D00000100574101 /* Debug */,
+				B202000F2D00000100574101 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

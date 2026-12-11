@@ -1,0 +1,238 @@
+name: Build Apple Apps (reusable)
+
+# Shared by apple.yml (pull requests) and release.yml (nightly releases).
+# Produces two workflow artifacts:
+#   SpeakWithAgents-iOS   -> SpeakWithAgents-iOS.ipa   (unsigned; re-signed by SideStore/AltStore/Sideloadly)
+#   SpeakWithAgents-macOS -> SpeakWithAgents-macOS.zip (ad-hoc signed universal .app, zipped with ditto)
+
+on:
+  workflow_call:
+    inputs:
+      configuration:
+        description: Xcode build configuration
+        required: false
+        default: Release
+        type: string
+      retention-days:
+        description: Days to keep the workflow artifacts
+        required: false
+        default: 14
+        type: number
+
+permissions:
+  contents: read
+
+env:
+  BUILD_CONFIGURATION: ${{ inputs.configuration }}
+  APP_NAME: SpeakWithAgents
+
+jobs:
+  build-ios:
+    name: Build iOS .ipa (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Ruby & CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: apps/native
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: bun install
+
+      - name: Bundle iOS JavaScript (smoke check)
+        run: bun run bundle:ios
+
+      - name: Install iOS CocoaPods
+        working-directory: apps/native/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "1"
+        run: bundle exec pod install --repo-update || bundle exec pod install
+
+      - name: Archive unsigned iOS app
+        working-directory: apps/native/ios
+        run: |
+          xcodebuild \
+            -workspace SpeakWithAgents.xcworkspace \
+            -scheme SpeakWithAgents \
+            -configuration "$BUILD_CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/SpeakWithAgents-iOS.xcarchive" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package .ipa
+        working-directory: apps/native/ios
+        run: |
+          set -euo pipefail
+          APP="build/SpeakWithAgents-iOS.xcarchive/Products/Applications/$APP_NAME.app"
+          test -d "$APP"
+          test -s "$APP/main.jsbundle" || { echo "::error::main.jsbundle missing from iOS app"; exit 1; }
+          test -x "$APP/$APP_NAME" || { echo "::error::iOS executable missing or not executable"; exit 1; }
+          WIDGET="$APP/PlugIns/SWAWidgetExtension.appex"
+          test -x "$WIDGET/SWAWidgetExtension" || { echo "::error::Live Activity widget extension missing from iOS app"; exit 1; }
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$WIDGET/Info.plist")" = com.apple.widgetkit-extension
+
+          rm -rf build/ipa build/release
+          mkdir -p build/ipa/Payload build/release
+          ditto "$APP" "build/ipa/Payload/$APP_NAME.app"
+          (cd build/ipa && zip -qry "../release/$APP_NAME-iOS.ipa" Payload)
+
+          {
+            echo "### iOS"
+            echo '```'
+            echo "archs: $(lipo -archs "$APP/$APP_NAME")"
+            echo "bundle id: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+            echo "version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"))"
+            echo "plugins: $(find "$APP/PlugIns" -maxdepth 1 -name '*.appex' -exec basename {} \; 2>/dev/null | tr '\n' ' ' || true)"
+            ls -l build/release
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload iOS .ipa
+        uses: actions/upload-artifact@v7
+        with:
+          name: SpeakWithAgents-iOS
+          path: apps/native/ios/build/release/SpeakWithAgents-iOS.ipa
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  build-macos:
+    name: Build macOS .app (ad-hoc signed)
+    runs-on: macos-15
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Ruby & CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: apps/native
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: bun install
+
+      - name: Bundle macOS JavaScript (smoke check)
+        run: bun run bundle:macos
+
+      - name: Install macOS CocoaPods
+        working-directory: apps/native/macos
+        env:
+          RCT_NEW_ARCH_ENABLED: "1"
+        run: bundle exec pod install --repo-update || bundle exec pod install
+
+      - name: Build universal macOS app
+        working-directory: apps/native/macos
+        run: |
+          xcodebuild \
+            -workspace SpeakWithAgents.xcworkspace \
+            -scheme SpeakWithAgents-macOS \
+            -configuration "$BUILD_CONFIGURATION" \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$PWD/build/DerivedData" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Ad-hoc sign, verify and zip
+        working-directory: apps/native/macos
+        run: |
+          set -euo pipefail
+          rm -rf build/macos build/release
+          mkdir -p build/macos build/release
+          ditto "build/DerivedData/Build/Products/$BUILD_CONFIGURATION/$APP_NAME.app" "build/macos/$APP_NAME.app"
+          APP="$PWD/build/macos/$APP_NAME.app"
+          ENTITLEMENTS="$PWD/SpeakWithAgents-macOS/SpeakWithAgents.entitlements"
+
+          test -s "$APP/Contents/Resources/main.jsbundle" || { echo "::error::main.jsbundle missing from macOS app"; exit 1; }
+          test -x "$APP/Contents/MacOS/$APP_NAME" || { echo "::error::macOS executable missing or not executable"; exit 1; }
+
+          # Sign nested code inside-out (deepest first), then the app itself with its entitlements.
+          # No hardened runtime: it is only needed for notarization, and with ad-hoc signatures
+          # library validation would refuse to load the embedded frameworks.
+          find "$APP/Contents" -depth \
+            \( -name '*.framework' -o -name '*.dylib' -o -name '*.xpc' -o -name '*.appex' -o -name '*.app' \) \
+            -print0 | while IFS= read -r -d '' item; do
+              echo "signing nested: ${item#"$APP/"}"
+              codesign --force --sign - --timestamp=none "$item"
+            done
+          codesign --force --sign - --timestamp=none --entitlements "$ENTITLEMENTS" "$APP"
+
+          REPORT="$PWD/build/codesign-report.txt"
+          {
+            echo "== codesign --verify --deep --strict =="
+            codesign --verify --deep --strict --verbose=2 "$APP" 2>&1
+            echo
+            echo "== codesign -dvv =="
+            codesign -dvv "$APP" 2>&1
+            echo
+            echo "== entitlements =="
+            codesign -d --entitlements - --xml "$APP" 2>/dev/null | plutil -convert xml1 -o - - 2>/dev/null || codesign -d --entitlements - "$APP" 2>&1
+            echo
+            echo "== spctl -a -vv (expected: rejected, the app is ad-hoc signed and not notarized) =="
+            spctl -a -vv -t execute "$APP" 2>&1 || true
+            echo
+            echo "== architectures =="
+            lipo -archs "$APP/Contents/MacOS/$APP_NAME"
+          } > "$REPORT"
+          cat "$REPORT"
+
+          (cd build/macos && ditto -c -k --keepParent "$APP_NAME.app" "../release/$APP_NAME-macOS.zip")
+
+          # Round-trip check: the zip must unpack to a bundle whose signature still verifies.
+          mkdir -p build/unzip-check
+          ditto -x -k "build/release/$APP_NAME-macOS.zip" build/unzip-check
+          codesign --verify --deep --strict "build/unzip-check/$APP_NAME.app"
+          test -x "build/unzip-check/$APP_NAME.app/Contents/MacOS/$APP_NAME"
+
+          {
+            echo "### macOS"
+            echo '```'
+            cat "$REPORT"
+            ls -l build/release
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS .zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: SpeakWithAgents-macOS
+          path: apps/native/macos/build/release/SpeakWithAgents-macOS.zip
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
