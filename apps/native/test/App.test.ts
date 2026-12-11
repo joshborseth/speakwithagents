@@ -222,4 +222,49 @@ describe("Home App (iOS + macOS Play)", () => {
         yield* play.expect(Locator.testId("action-receipt")).toBeAbsent()
       }).pipe(Effect.provide(env.layer))
     }))
+
+  it.effect("answers from the waiting banner without speaking: Approve sends RespondPending", () =>
+    Effect.gen(function*() {
+      const env = yield* makeAppEnv("live")
+      const georgePersona = personaById("george")!
+      const waiting = (requestId: string) =>
+        new Agent({
+          id: AgentId.make("agent-george"),
+          projectId: "proj-auth",
+          projectName: "Core Auth",
+          title: "Auth refactor",
+          environment: "work",
+          persona: georgePersona,
+          status: "waiting",
+          pending: new PendingQuestion({ requestId, kind: "approval", summary: "Approve?", options: [] }),
+          hasMoreDetail: false,
+          updatedAtMs: 1
+        })
+
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+
+        // The gateway's placeholder (no request to answer yet) shows no chips.
+        yield* env.gateway.emitEvent({ _tag: "AgentWaiting", agent: waiting("pending"), chime: "work", spokenPrompt: "George." })
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("waiting-banner")).toExist()
+        yield* play.expect(Locator.testId("waiting-banner-choices")).toBeAbsent()
+
+        yield* env.gateway.emitEvent({ _tag: "AgentWaiting", agent: waiting("req-42"), chime: "work", spokenPrompt: "George." })
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("waiting-banner-decline")).toExist()
+        yield* play.fire(Locator.testId("waiting-banner-accept"), "press")
+        yield* TestClock.adjust("1 millis")
+        yield* TestHost.settle
+
+        const responded = (yield* env.gateway.calls).filter((c) => c._tag === "RespondPending")
+        expect(responded).toHaveLength(1)
+        expect(responded[0]).toMatchObject({ requestId: "req-42", decision: "accept", answer: null })
+        expect((yield* env.audio.state).captureStarted).toBe(0)
+        yield* play.expect(Locator.testId("waiting-banner")).toBeAbsent()
+      }).pipe(Effect.provide(env.layer))
+    }))
 })

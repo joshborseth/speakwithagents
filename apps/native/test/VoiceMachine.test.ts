@@ -14,7 +14,7 @@ import { DEMO_AGENTS, VoiceEvent, VoiceSession } from "../src/machine/VoiceMachi
 import { AudioBridge } from "../src/services/AudioBridge.ts"
 import { FeedbackService } from "../src/services/FeedbackService.ts"
 import { GatewayClient } from "../src/services/GatewayClient.ts"
-import { GlobalHotkeyService } from "../src/services/GlobalHotkeyService.ts"
+import { GlobalHotkeyService, HotkeyEvent } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 
 const flush = Effect.gen(function*() {
@@ -47,7 +47,7 @@ const makeTestHarness = (mode: "live" | "demo") =>
   })
 
 describe("VoiceMachine", () => {
-  it.effect("hold-to-talk -> Listening (pressToTalkTick) -> release -> Thinking (thinkingPulse) -> Speaking -> Idle", () =>
+  it.effect("hold-to-talk -> Listening (pressToTalkTick) -> release -> Thinking (thinkingPulse) -> Speaking -> back to the waiting banner", () =>
     Effect.gen(function*() {
       const h = yield* makeTestHarness("demo")
 
@@ -78,10 +78,12 @@ describe("VoiceMachine", () => {
         yield* flush
         expect((yield* session.snapshot).phase).toBe("AgentSpeaking")
 
-        // Demo playback completes after 1500ms -> Idle
+        // Demo playback completes after 1500ms. George is still waiting in
+        // the demo, so his banner comes back instead of Idle.
         yield* TestClock.adjust("1500 millis")
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* session.snapshot).phase).toBe("Waiting")
+        expect((yield* session.snapshot).waitingBannerAgentId).toBe(AgentId.make("agent-george"))
       }).pipe(Effect.provide(h.sessionLayer))
     }))
 
@@ -315,19 +317,19 @@ describe("VoiceMachine", () => {
       yield* Effect.gen(function*() {
         const session = yield* VoiceSession
 
-        yield* h.hotkey.emit("down")
+        yield* h.hotkey.emit(HotkeyEvent.TalkDown)
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Listening")
 
-        yield* h.hotkey.emit("up")
+        yield* h.hotkey.emit(HotkeyEvent.TalkUp)
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Thinking")
 
-        yield* h.hotkey.emit("toggleHandsFree")
+        yield* h.hotkey.emit(HotkeyEvent.SetHandsFree(null))
         yield* flush
         expect((yield* session.snapshot).phase).toBe("HandsFree")
 
-        yield* h.hotkey.emit("toggleHandsFree")
+        yield* h.hotkey.emit(HotkeyEvent.SetHandsFree(null))
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Idle")
       }).pipe(Effect.provide(h.sessionLayer))

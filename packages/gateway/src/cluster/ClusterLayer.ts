@@ -1,29 +1,27 @@
-import { mkdirSync } from "node:fs"
-import { dirname } from "node:path"
-import { SqliteClient } from "@effect/sql-sqlite-bun"
 import { Layer } from "effect"
 import { ClusterWorkflowEngine, SingleRunner } from "effect/cluster"
 import { Digest } from "effect/crypto"
 import { AgentThreadLive } from "./AgentThread.ts"
+import { TurnDeliveriesLive } from "./TurnDeliveries.ts"
 import { TurnDeliveryLive } from "./TurnWorkflow.ts"
 
-export const SqlLive = (filename: string) => {
-  if (filename !== ":memory:") {
-    mkdirSync(dirname(filename), { recursive: true })
-  }
-  return SqliteClient.layer({ filename })
-}
+/**
+ * One in-process cluster runner whose messages, workflow state and shard locks live in the
+ * gateway's SQLite database (the `SqlClient` in the environment), so suspended `TurnDelivery`
+ * workflows and persisted entity messages survive a restart. The shard locks are keyed by the
+ * runner address, so a restarted gateway reclaims them at once.
+ */
+export const WorkflowEngineLive = ClusterWorkflowEngine.layer.pipe(
+  Layer.provideMerge(SingleRunner.layer({ runnerStorage: "sql" })),
+  Layer.provide(Digest.layerWebCrypto)
+)
 
-export const ClusterLive = (filename: string) =>
-  SingleRunner.layer({ runnerStorage: "sql" }).pipe(
-    Layer.provide(Digest.layerWebCrypto),
-    Layer.provideMerge(SqlLive(filename))
-  )
-
-export const WorkflowEngineLive = (filename: string) =>
-  ClusterWorkflowEngine.layer.pipe(Layer.provideMerge(ClusterLive(filename)))
-
-export const AppClusterLive = (filename: string, hearTimeoutSeconds = 900) =>
-  Layer.mergeAll(AgentThreadLive, TurnDeliveryLive(hearTimeoutSeconds)).pipe(
-    Layer.provideMerge(WorkflowEngineLive(filename))
+/**
+ * Durable deliveries: the `AgentThread` entity, the `TurnDelivery` workflow and the
+ * `TurnDeliveries` service the hub calls. Requires the gateway's `SqlClient`.
+ */
+export const DeliveriesLive = (hearTimeoutSeconds: number) =>
+  TurnDeliveriesLive.pipe(
+    Layer.provideMerge(Layer.mergeAll(AgentThreadLive, TurnDeliveryLive(hearTimeoutSeconds))),
+    Layer.provide(WorkflowEngineLive)
   )

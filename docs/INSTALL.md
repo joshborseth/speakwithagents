@@ -37,6 +37,15 @@ Requires macOS 14 or later.
 4. When asked, allow microphone access. If you dismissed the prompt, turn it on in
    **System Settings → Privacy & Security → Microphone**.
 
+The app asks for the microphone the first time you talk, not at launch. Closing its window keeps
+it running in the menu bar, so **Option-Space** (hold to talk) keeps working; reopen the window
+from the menu-bar icon, the Dock icon or **⌘O**, and quit with **⌘Q**. If another app already
+uses Option-Space, the hotkey is unavailable and the rest of the app works normally.
+
+The downloaded Mac app is signed ad hoc, which gives it no Keychain entitlement, so it saves the
+gateway URLs (and the tokens in them) in its preferences file in your home folder instead of the
+Keychain, without the password prompts an ad-hoc signed app would trigger after every update.
+
 ### Updating the Mac app
 
 Quit the app, then replace `/Applications/SpeakWithAgents.app` with the new download and repeat

@@ -35,11 +35,30 @@ export const OpenMic = Rpc.make("OpenMic", {
   payload: {
     sessionId: SessionId,
     focusAgentId: Schema.NullOr(AgentId),
-    handsFree: Schema.Boolean
+    handsFree: Schema.Boolean,
+    /**
+     * The `clientId` this app passed to `SubscribeEvents`. When present, `handsFree` updates
+     * that client's hands-free state (as `SetHandsFree` does). Older apps omit it.
+     */
+    clientId: Schema.optionalKey(Schema.String)
   },
   success: SttResult,
   error: SpeechError,
   stream: true
+})
+
+/**
+ * Turns hands-free on or off for one client (the `clientId` it passed to `SubscribeEvents`)
+ * without opening a mic. While any subscribed client has hands-free on, agent updates are
+ * spoken as they arrive instead of waiting behind a banner. A client's setting is dropped when
+ * its last `SubscribeEvents` stream ends. Returns the gateway-wide effective state.
+ */
+export const SetHandsFree = Rpc.make("SetHandsFree", {
+  payload: {
+    clientId: Schema.String,
+    enabled: Schema.Boolean
+  },
+  success: Schema.Struct({ handsFree: Schema.Boolean })
 })
 
 export const PushAudio = Rpc.make("PushAudio", {
@@ -137,5 +156,6 @@ export class GatewayRpcs extends RpcGroup.make(
   HearWaiting,
   Interrupt,
   RespondPending,
-  Speak
+  Speak,
+  SetHandsFree
 ) {}

@@ -74,13 +74,23 @@ export class GatewaySettings extends Context.Service<GatewaySettings, {
       Effect.forkScoped
     )
 
+    const startDemo = Effect.gen(function*() {
+      yield* gateway.configure({})
+      yield* session.reset("demo")
+      yield* update((s) => ({ ...s, mode: "demo" }))
+    })
+
     const load = lock.withPermits(1)(
       store.load.pipe(
         Effect.matchEffect({
-          onSuccess: (saved) =>
-            update((s) => ({ ...s, storage: saved.storage })).pipe(
-              Effect.andThen(apply({ personalUrl: saved.personalUrl, workUrl: saved.workUrl }))
-            ),
+          onSuccess: (saved) => {
+            const urls = { personalUrl: saved.personalUrl, workUrl: saved.workUrl }
+            return update((s) => ({ ...s, storage: saved.storage, personalUrl: urls.personalUrl, workUrl: urls.workUrl }))
+              .pipe(
+                // Launched with `-swa.demo YES` and nothing saved: straight to the demo agents.
+                Effect.andThen(saved.demo && !hasAnyGateway(urls) ? startDemo : apply(urls))
+              )
+          },
           onFailure: (error) =>
             update((s) => ({ ...s, storageError: `Couldn't read saved gateways: ${error.message}` })).pipe(
               Effect.andThen(apply(EMPTY_GATEWAY_URLS))
@@ -111,13 +121,7 @@ export class GatewaySettings extends Context.Service<GatewaySettings, {
             yield* apply(urls)
           })
         ),
-      useDemo: lock.withPermits(1)(
-        Effect.gen(function*() {
-          yield* gateway.configure({})
-          yield* session.reset("demo")
-          yield* update((s) => ({ ...s, mode: "demo" }))
-        })
-      ),
+      useDemo: lock.withPermits(1)(startDemo),
       clear: lock.withPermits(1)(
         Effect.gen(function*() {
           const cleared = yield* Effect.result(store.clear)

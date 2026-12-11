@@ -1,7 +1,8 @@
 name: Apple Native Builds
 
-# Pull-request check: builds the iOS .ipa and the ad-hoc signed macOS .zip
-# (see build-apple.yml) and keeps them as workflow artifacts.
+# Pull-request check: builds the iOS .ipa and the ad-hoc signed macOS .zip, launches both
+# apps (iOS simulator and macOS) as smoke tests, and keeps the builds, screenshots and logs
+# as workflow artifacts (see build-apple.yml).
 # Pushes to main are built and published by release.yml instead.
 
 on:

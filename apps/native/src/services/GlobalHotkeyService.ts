@@ -1,12 +1,51 @@
 import * as Native from "@effect/ui-native/Native"
-import { Context, Effect, Layer, PubSub, Queue, Ref, Stream } from "effect"
+import { AgentId, type Environment } from "@swa/protocol"
+import { Context, Effect, Equal, Layer, PubSub, Ref, Result, Schema, Stream } from "effect"
+import { callVoid, events } from "./NativeModule.ts"
 
-export type HotkeyEvent = "down" | "up" | "toggleHandsFree" | "openWindow" | "openSettings"
+/**
+ * What the Mac menu bar and the global Option+Space hotkey ask for.
+ * `SetHandsFree.enabled` is the state the menu's switch now shows.
+ */
+export type HotkeyEvent =
+  | { readonly _tag: "TalkDown" }
+  | { readonly _tag: "TalkUp" }
+  | { readonly _tag: "SetHandsFree"; readonly enabled: boolean | null }
+  | { readonly _tag: "OpenWindow" }
+  | { readonly _tag: "OpenSettings" }
+  | { readonly _tag: "SelectAgent"; readonly agentId: AgentId }
 
+export const HotkeyEvent: {
+  readonly TalkDown: HotkeyEvent
+  readonly TalkUp: HotkeyEvent
+  readonly OpenWindow: HotkeyEvent
+  readonly OpenSettings: HotkeyEvent
+  readonly SetHandsFree: (enabled: boolean | null) => HotkeyEvent
+  readonly SelectAgent: (agentId: AgentId) => HotkeyEvent
+} = {
+  TalkDown: { _tag: "TalkDown" },
+  TalkUp: { _tag: "TalkUp" },
+  OpenWindow: { _tag: "OpenWindow" },
+  OpenSettings: { _tag: "OpenSettings" },
+  SetHandsFree: (enabled) => ({ _tag: "SetHandsFree", enabled }),
+  SelectAgent: (agentId) => ({ _tag: "SelectAgent", agentId })
+}
+
+export interface MenuBarWaitingAgent {
+  readonly id: string
+  readonly name: string
+  readonly thread: string
+  readonly environment: Environment
+  readonly colorHex: string
+}
+
+/** What `SWAMenuBarAndHotkey.updateMenuBar` reads. */
 export interface MenuBarPayload {
   readonly waitingCount: number
   readonly status: string
   readonly colorHex: string
+  readonly handsFree: boolean
+  readonly waitingAgents: ReadonlyArray<MenuBarWaitingAgent>
 }
 
 export interface GlobalHotkeyFakeHandle {
@@ -16,9 +55,36 @@ export interface GlobalHotkeyFakeHandle {
   readonly clear: Effect.Effect<void>
 }
 
-const isHotkeyEvent = (value: unknown): value is HotkeyEvent =>
-  value === "down" || value === "up" || value === "toggleHandsFree" || value === "openWindow" ||
-  value === "openSettings"
+const MODULE = "SWAMenuBarAndHotkey"
+
+/** `SWAHotkeyEvent`: `{ type: "down" | "up" | "toggleHandsFree" | "openWindow" | "openSettings", enabled? }`. */
+const NativeHotkeyEvent = Schema.Struct({
+  type: Schema.String,
+  enabled: Schema.optionalKey(Schema.Boolean)
+})
+
+/** `swaMenuAction`: `{ action: "selectAgent", agentId }` (its `toggleHandsFree` and `openWindow` repeat `SWAHotkeyEvent`). */
+const NativeMenuAction = Schema.Struct({
+  action: Schema.String,
+  agentId: Schema.optionalKey(AgentId)
+})
+
+export const decodeHotkey = (event: typeof NativeHotkeyEvent.Type): HotkeyEvent | null => {
+  switch (event.type) {
+    case "down":
+      return HotkeyEvent.TalkDown
+    case "up":
+      return HotkeyEvent.TalkUp
+    case "toggleHandsFree":
+      return HotkeyEvent.SetHandsFree(event.enabled ?? null)
+    case "openWindow":
+      return HotkeyEvent.OpenWindow
+    case "openSettings":
+      return HotkeyEvent.OpenSettings
+    default:
+      return null
+  }
+}
 
 /**
  * macOS global hotkey (Option+Space) + menu bar status item bridge
@@ -54,35 +120,33 @@ export class GlobalHotkeyService extends Context.Service<GlobalHotkeyService, {
     GlobalHotkeyService,
     Effect.gen(function*() {
       const device = yield* Native.Device
-      const getModule = () => device.module("SWAMenuBarAndHotkey")
+      const last = yield* Ref.make<MenuBarPayload | null>(null)
+      const hotkeys = events(device, MODULE, "SWAHotkeyEvent", NativeHotkeyEvent, {
+        bufferSize: 16,
+        strategy: "dropping"
+      }).pipe(Stream.filterMap((event) => {
+        const decoded = decodeHotkey(event)
+        return decoded === null ? Result.failVoid : Result.succeed(decoded)
+      }))
+      const menuActions = events(device, MODULE, "swaMenuAction", NativeMenuAction, {
+        bufferSize: 16,
+        strategy: "dropping"
+      }).pipe(Stream.filterMap((event) =>
+        event.action === "selectAgent" && event.agentId !== undefined
+          ? Result.succeed(HotkeyEvent.SelectAgent(event.agentId))
+          : Result.failVoid
+      ))
 
       return {
-        hotkeyEvents: Stream.callback<HotkeyEvent>(
-          (queue) =>
-            Effect.acquireRelease(
-              Effect.sync(() => {
-                const mod = getModule()
-                mod?.addListener?.("SWAHotkeyEvent")
-                const off = device.on("SWAHotkeyEvent", (payload: { readonly type?: unknown } | string) => {
-                  const candidate = typeof payload === "string" ? payload : payload?.type
-                  if (isHotkeyEvent(candidate)) {
-                    Queue.offerUnsafe(queue, candidate)
-                  }
-                })
-                return { mod, off }
-              }),
-              ({ mod, off }) =>
-                Effect.sync(() => {
-                  off()
-                  mod?.removeListeners?.(1)
-                })
-            ),
-          { bufferSize: 16, strategy: "dropping" }
-        ),
+        hotkeyEvents: Stream.merge(hotkeys, menuActions),
         updateMenuBar: (payload) =>
-          Effect.sync(() => {
-            getModule()?.updateMenuBar?.(payload)
-          })
+          Ref.getAndSet(last, payload).pipe(
+            Effect.flatMap((previous) =>
+              previous !== null && Equal.equals(previous, payload)
+                ? Effect.void
+                : callVoid(device, MODULE, "updateMenuBar", [payload])
+            )
+          )
       }
     })
   )

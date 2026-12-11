@@ -12,6 +12,7 @@ import { GatewaySettings } from "./services/GatewaySettings.ts"
 import { GatewaySettingsStore, Pasteboard } from "./services/GatewaySettingsStore.ts"
 import { GlobalHotkeyService } from "./services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "./services/LiveActivityService.ts"
+import { SpeechHistory, SpeechLogSource } from "./services/SpeechHistory.ts"
 
 // The gateway client starts unconnected. GatewaySettings reads the saved URLs
 // from the Keychain, then connects (live), or leaves the settings screen up
@@ -28,7 +29,14 @@ const platformServices = Layer.mergeAll(
 
 const sessionLayer = VoiceSession.layer.pipe(Layer.provideMerge(platformServices))
 
-const settingsLayer = GatewaySettings.layer.pipe(Layer.provideMerge(sessionLayer))
+// Transcript history from each connected gateway's /eventlog. It needs WebCrypto,
+// which Hermes lacks, so on device it logs why once and stays off.
+const historyLayer = VoiceSession.historyBridge.pipe(
+  Layer.provide(SpeechHistory.layer().pipe(Layer.provide(SpeechLogSource.layerRemote()))),
+  Layer.provideMerge(sessionLayer)
+)
+
+const settingsLayer = GatewaySettings.layer.pipe(Layer.provideMerge(historyLayer))
 
 const appServices = Layer.mergeAll(
   DispatchVoiceAction.layer,

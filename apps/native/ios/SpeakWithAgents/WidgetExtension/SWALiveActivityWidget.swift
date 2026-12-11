@@ -4,8 +4,8 @@ import SwiftUI
 import WidgetKit
 
 /// Nocturne Dynamic Island & Lock Screen Live Activity Widget.
-/// Add this file (alongside `SWALiveActivity.swift`) to a Widget Extension target in Xcode
-/// with `-DSWA_WIDGET_EXTENSION` (or a dedicated `@main WidgetBundle`) to enable Live Activities.
+/// Compiled only into the `SWAWidgetExtension` target, whose build settings define
+/// `SWA_WIDGET_EXTENSION` so the `@main` widget bundle below is included there.
 @available(iOS 16.2, *)
 public struct SWALiveActivityWidget: Widget {
   public init() {}

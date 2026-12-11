@@ -1,5 +1,5 @@
 import { ALL_AGENT_PERSONAS, type Persona } from "@swa/protocol"
-import { Context, Effect, Layer, Semaphore } from "effect"
+import { Clock, Context, Effect, Layer, Semaphore } from "effect"
 import { GatewayStore, type PersonaAssignmentRow } from "../store/GatewayStore.ts"
 
 /**
@@ -24,7 +24,7 @@ export const assignPersonas = (args: {
   const { threadIds, existing, pool, nowMs } = args
   const poolById = new Map(pool.map((p) => [p.id, p]))
   const byThread = new Map(existing.map((r) => [r.threadId, r]))
-  const ids = threadIds.slice(0, pool.length)
+  const ids = [...new Set(threadIds)].slice(0, pool.length)
 
   const claimed = new Map<string, string>() // personaId -> threadId
   const result = new Map<string, Persona>()
@@ -87,12 +87,14 @@ export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewaySto
       assign: (threadIds) =>
         lock.withPermits(1)(
           Effect.gen(function*() {
+            // Load, assign and save under one lock, so concurrent listings never hand out the
+            // same persona twice or overwrite each other's rows.
             const existing = yield* store.loadPersonaAssignments()
             const { personas, rows } = assignPersonas({
               threadIds,
               existing,
               pool: ALL_AGENT_PERSONAS,
-              nowMs: Date.now(),
+              nowMs: yield* Clock.currentTimeMillis,
               preferred: demoPreference
             })
             yield* store.savePersonaAssignments(rows)

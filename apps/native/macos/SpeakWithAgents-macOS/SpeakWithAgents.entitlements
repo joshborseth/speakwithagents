@@ -2,11 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>com.apple.security.app-sandbox</key>
-	<true/>
+	<!--
+	  Not sandboxed: the app is ad-hoc signed and distributed outside the App Store, and an
+	  ad-hoc signature changes with every build. macOS 14+ guards a sandboxed app's container by
+	  its signature, so every update would ask to access "data from other apps". The two keys
+	  below only take effect if the sandbox or the hardened runtime is turned on; they record
+	  what the app needs (microphone, outgoing connections to the gateways).
+	-->
 	<key>com.apple.security.device.audio-input</key>
-	<true/>
-	<key>com.apple.security.files.user-selected.read-only</key>
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>

@@ -8,6 +8,41 @@ export interface WaitingBannerProps<Msg> {
   readonly visible: boolean
   readonly isMac: boolean
   readonly onListen: (agentId: AgentId) => Msg
+  /** Approve / decline, or pick one of a question's answers, without speaking. */
+  readonly onRespond: (
+    agentId: AgentId,
+    decision: "accept" | "decline",
+    answer: string | null
+  ) => Msg
+}
+
+export interface BannerChoice {
+  readonly key: string
+  readonly label: string
+  readonly decision: "accept" | "decline"
+  readonly answer: string | null
+}
+
+/**
+ * The quick answers the banner offers for an agent's pending request. None
+ * for the gateway's placeholder (`requestId: "pending"`), which has no
+ * request to answer yet.
+ */
+export const bannerChoices = (agent: Agent): ReadonlyArray<BannerChoice> => {
+  const pending = agent.pending
+  if (pending === null || pending.requestId === "pending") return []
+  if (pending.kind === "approval") {
+    return [
+      { key: "accept", label: "Approve", decision: "accept", answer: null },
+      { key: "decline", label: "Decline", decision: "decline", answer: null }
+    ]
+  }
+  return pending.options.slice(0, 3).map((option, i) => ({
+    key: `option-${i}`,
+    label: option,
+    decision: "accept" as const,
+    answer: option
+  }))
 }
 
 /**
@@ -20,13 +55,43 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
   const { agent, isMac } = props
   const env = envTheme(agent.environment)
 
-  return Pressable(h, {
-    onPress: props.onListen(agent.id),
-    props: { pressedStyle: { opacity: 0.9 } }
-  })
-    .prop("testID", "waiting-banner")
-    .prop("role", "button")
-    .prop("accessibilityLabel", `${agent.persona.name} has a question. Tap to listen.`)
+  const choices = bannerChoices(agent)
+  const choiceRow = choices.length === 0 ? null : h.view
+    .prop("testID", "waiting-banner-choices")
+    .style({ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8, paddingHorizontal: 4 })
+    .children(
+      ...choices.map((choice) =>
+        Pressable(h, {
+          onPress: props.onRespond(agent.id, choice.decision, choice.answer),
+          props: { pressedStyle: { opacity: 0.8 } }
+        })
+          .key(choice.key)
+          .prop("testID", `waiting-banner-${choice.key}`)
+          .prop("role", "button")
+          .prop("accessibilityLabel", `${choice.label}, for ${agent.persona.name}`)
+          .style({
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: Nocturne.radii.pill,
+            borderWidth: 1,
+            borderColor: choice.decision === "decline"
+              ? Nocturne.colors.hairStrong
+              : hexWithAlpha(agent.persona.colorHex, 0.6),
+            backgroundColor: choice.decision === "decline"
+              ? Nocturne.colors.surfaceElevated
+              : hexWithAlpha(agent.persona.colorHex, 0.2)
+          })
+          .children(
+            h.text
+              .prop("numberOfLines", 1)
+              .style({ color: Nocturne.colors.ink, fontSize: 12, fontWeight: "600", maxWidth: 160 })
+              .children(choice.label)
+          )
+      )
+    )
+
+  return h.view
+    .prop("testID", "waiting-banner-container")
     .style({
       position: "absolute",
       top: isMac ? 14 : 10,
@@ -36,6 +101,14 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
       zIndex: 25
     })
     .children(
+      Pressable(h, {
+        onPress: props.onListen(agent.id),
+        props: { pressedStyle: { opacity: 0.9 } }
+      })
+        .prop("testID", "waiting-banner")
+        .prop("role", "button")
+        .prop("accessibilityLabel", `${agent.persona.name} has a question. Tap to listen.`)
+        .children(
       Glass(h, { props: { cornerRadius: Nocturne.radii.banner, material: "hudWindow" } })
         .style({
           flexDirection: "row",
@@ -131,5 +204,7 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
                 .children("Listen")
             )
         )
+        ),
+      choiceRow
     )
 }

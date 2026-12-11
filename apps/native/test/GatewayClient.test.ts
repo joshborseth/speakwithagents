@@ -118,7 +118,7 @@ describe("GatewayClient (live, fake WebSocket)", () => {
         s.personal._tag === "Failed" && s.personal.attempt >= 2)
       expect(failed.work._tag).toBe("NotSet")
       const reason = failed.personal._tag === "Failed" ? failed.personal.reason : ""
-      expect(reason).toContain("401 Unauthorized")
+      expect(reason).toBe("Token refused. Paste the pairing URL again")
       expect(reason).not.toContain("personal-secret")
       expect(server.sockets.length).toBeGreaterThanOrEqual(2)
 

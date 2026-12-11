@@ -65,7 +65,12 @@ const VoiceActionSchema = Schema.Union([
   Schema.TaggedStruct("ToggledHandsFree", {}),
   Schema.TaggedStruct("FocusedAgent", { agentId: Schema.NullOr(AgentId) }),
   Schema.TaggedStruct("RequestedMore", { agentId: Schema.NullOr(AgentId) }),
-  Schema.TaggedStruct("TappedWaitingBanner", { agentId: AgentId })
+  Schema.TaggedStruct("TappedWaitingBanner", { agentId: AgentId }),
+  Schema.TaggedStruct("RespondedPending", {
+    agentId: AgentId,
+    decision: Schema.Literals(["accept", "decline"]),
+    answer: Schema.NullOr(Schema.String)
+  })
 ])
 
 const Message = UiSchema.TaggedEnum({
@@ -75,6 +80,11 @@ const Message = UiSchema.TaggedEnum({
   SelectedAgent: { agentId: Schema.NullOr(AgentId) },
   RequestedMore: {},
   TappedWaitingBanner: { agentId: AgentId },
+  RespondedPending: {
+    agentId: AgentId,
+    decision: Schema.Literals(["accept", "decline"]),
+    answer: Schema.NullOr(Schema.String)
+  },
   ToggledAgentsMenu: {},
   ClosedAgentsMenu: {},
   ToggledTranscript: {},
@@ -173,6 +183,12 @@ export class DispatchVoiceAction extends Command.Service<DispatchVoiceAction>()(
             return session.send(VoiceEvent.RequestedMore({ agentId: action.agentId }))
           case "TappedWaitingBanner":
             return session.send(VoiceEvent.TappedWaitingBanner({ agentId: action.agentId }))
+          case "RespondedPending":
+            return session.send(VoiceEvent.RespondedPending({
+              agentId: action.agentId,
+              decision: action.decision,
+              answer: action.answer
+            }))
         }
       }
     })
@@ -452,6 +468,12 @@ export const Home = Native.component({
           action: { _tag: "TappedWaitingBanner", agentId }
         })
       ),
+    RespondedPending: ($, { agentId, decision, answer }) =>
+      $.run(
+        DispatchVoiceAction.make({
+          action: { _tag: "RespondedPending", agentId, decision, answer }
+        })
+      ),
     ToggledAgentsMenu: ($) => $.evolve({ agentsMenuOpen: (v) => !v }),
     ClosedAgentsMenu: ($) => $.evolve({ agentsMenuOpen: false }),
     ToggledTranscript: ($) => $.evolve({ transcriptOpen: (v) => !v }),
@@ -581,7 +603,7 @@ export const Home = Native.component({
     Subscription.make(
       "menu-open-settings",
       Stream.unwrap(Effect.map(Effect.service(GlobalHotkeyService), (hotkey) => hotkey.hotkeyEvents)).pipe(
-        Stream.filter((event) => event === "openSettings"),
+        Stream.filter((event) => event._tag === "OpenSettings"),
         Stream.map(() => Message.OpenedSettings())
       )
     ),
@@ -620,7 +642,8 @@ export const Home = Native.component({
             agent: waitingAgent,
             visible: true,
             isMac,
-            onListen: (agentId) => Message.TappedWaitingBanner({ agentId })
+            onListen: (agentId) => Message.TappedWaitingBanner({ agentId }),
+            onRespond: (agentId, decision, answer) => Message.RespondedPending({ agentId, decision, answer })
           }),
         model.phase === "Offline" &&
           renderOfflineBanner(h, isMac, offlineMessage(model.settings), Message.OpenedSettings()),

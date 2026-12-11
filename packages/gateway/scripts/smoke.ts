@@ -1,161 +1,617 @@
 /**
- * End-to-end smoke test against a running gateway, driving it the way the app does.
- *
- *   bun scripts/smoke.ts --url ws://127.0.0.1:8787/rpc [--token-file <path>]
- *                        [--pcm utterance.pcm --agent <threadId>] [--text "..." [--agent <threadId>]]
- *                        [--wait <seconds>] [--watch <seconds>]
- *
- * The token comes from --token-file (default ~/.config/speakwithagents/gateway-token) or
- * SWA_GATEWAY_TOKEN; it is never printed. The script first checks that /health is open and that
- * /status and /rpc refuse a missing token, then lists agents (failing on duplicate persona
- * names) and synthesizes one sentence.
- *
- * With --pcm (16 kHz s16le mono) it opens a mic session focused on --agent, streams the audio,
- * and prints the transcript and the events that follow until the agent's spoken reply ends.
- * Always pass --agent with --pcm: an unfocused utterance goes through the Host, which can act
- * on any thread. --text sends typed text instead (unfocused only against a dry-run gateway).
- * --watch only prints live events (agent updates, waiting prompts, spoken audio) for that long.
+ * End-to-end smoke scenarios against a running gateway, driving it the way the app does.
+ * Run `bun scripts/smoke.ts --help` for usage, the scenario list, and the safety rules.
  */
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { AgentId, AudioChunk, GatewayRpcs, SessionId } from "@swa/protocol"
-import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import { type Agent, AgentId, AudioChunk, type GatewayEvent, GatewayRpcs, SessionId } from "@swa/protocol"
+import { Cause, Effect, Exit, Fiber, Layer, type Scope, Stream } from "effect"
 import { RpcClient, RpcSerialization } from "effect/rpc"
 import { Socket } from "effect/socket"
 
+const HELP = `SpeakWithAgents gateway smoke scenarios
+
+Usage:
+  bun scripts/smoke.ts --url ws://127.0.0.1:<port>/rpc [--scenario <name>[,<name>...]] [options]
+
+Options:
+  --url <ws url>          The gateway's /rpc URL (required).
+  --scenario <names>      Comma-separated scenarios to run (default: all, in the order below).
+  --token-file <path>     Gateway access token file (default ~/.config/speakwithagents/gateway-token).
+                          SWA_GATEWAY_TOKEN overrides it. The token is never printed.
+  --timeout <seconds>     How long to wait for an agent to reply, ask, or settle (default 120).
+  --pcm <file>            With the "speak" scenario, also send this 16 kHz s16le mono recording
+                          through OpenMic/PushAudio/CloseMic to the smoke thread.
+  --allow-live            Run action scenarios against a gateway that is neither in demo mode nor
+                          in dry-run mode. Only smoke threads are touched either way (see Safety).
+  --list                  Print the scenario names and exit.
+  --help                  Print this help.
+
+Scenarios:
+$SCENARIOS
+
+Each scenario prints one PASS or FAIL line with its time. The exit code is 1 if any failed.
+
+How smoke threads get into each state
+  The scenarios create their own throwaway threads by voice, through the Host, with utterances like
+  "Start a new thread SWA smoke answer. <prompt>". A start request that names "SWA smoke ..." keeps
+  that title, so every thread the script creates is titled "SWA smoke <scenario>". The prompt then
+  drives the agent into the state the scenario needs:
+    - approval:  "Use the Write tool to create the file swa-smoke.txt containing hi." The agent asks
+                 to run a tool. In T3 this needs the thread in approval-required mode; a dry-run
+                 gateway launches smoke threads that way, in a Scratch folder. Some providers run
+                 a harmless write without asking; then approve/decline time out waiting for the
+                 approval and fail, which is a real finding, not a script bug.
+    - question:  "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the
+                 options Red and Blue." The agent asks a multiple-choice question.
+    - busy:      "Write out the numbers 1 to 5000, one per line." The agent stays busy long enough
+                 to be interrupted by speaking to it.
+  The demo gateway's fake T3 reacts to exactly these prompts the same way.
+
+Safety
+  - Run against your own gateway: "bun src/main.ts serve --demo --port <port> --db <scratch>.sqlite",
+    or a gateway started with SWA_DRY_RUN_ACTIONS=1, which only acts on "SWA smoke" threads and the
+    Host thread and logs everything else. The script reads /status and refuses the action scenarios
+    on any other gateway unless you pass --allow-live.
+  - Every action the script sends is focused on a thread it created and whose title starts with
+    "SWA smoke"; it checks the title before each action. The only unfocused utterances are the
+    start requests and a read-only status question to the Host.
+  - Smoke threads are left in place so you can read them. Archive them in T3 when done.
+`
+
+const SMOKE_PREFIX = "SWA smoke"
+
+// ---------------------------------------------------------------------------------------------
+// Arguments
+
+const argv = process.argv.slice(2)
+const flag = (name: string) => argv.includes(`--${name}`)
 const arg = (name: string): string | undefined => {
-  const i = process.argv.indexOf(`--${name}`)
-  return i >= 0 ? process.argv[i + 1] : undefined
+  const i = argv.indexOf(`--${name}`)
+  return i >= 0 ? argv[i + 1] : undefined
 }
-const baseUrl = arg("url") ?? "ws://127.0.0.1:8787/rpc"
-const pcmPath = arg("pcm")
-const text = arg("text")
-const agent = arg("agent")
-const waitSeconds = Number(arg("wait") ?? 90)
-const watchSeconds = arg("watch") ? Number(arg("watch")) : undefined
-const tokenFile = arg("token-file") ?? `${homedir()}/.config/speakwithagents/gateway-token`
-const token = process.env.SWA_GATEWAY_TOKEN ?? readFileSync(tokenFile, "utf8").trim()
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
 const t0 = Date.now()
 const log = (msg: string) => console.log(`[+${((Date.now() - t0) / 1000).toFixed(2)}s] ${msg}`)
 
-const rpcUrl = new URL(baseUrl)
-rpcUrl.searchParams.set("token", token)
-const httpBase = new URL(baseUrl.replace(/^ws/, "http"))
+class SmokeFailure extends Error {}
+const fail = (message: string) => Effect.fail(new SmokeFailure(message))
+const check = (ok: boolean, message: string) => (ok ? Effect.void : fail(message))
 
-const checkAuth = async () => {
-  const health = await fetch(new URL("/health", httpBase))
-  const statusNoToken = await fetch(new URL("/status", httpBase))
-  const statusWithToken = await fetch(new URL("/status", httpBase), { headers: { authorization: `Bearer ${token}` } })
-  const rpcNoToken = await fetch(new URL("/rpc", httpBase), {
-    headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" }
-  })
-  log(`auth: /health ${health.status}, /status no token ${statusNoToken.status}, /status token ${statusWithToken.status}, /rpc no token ${rpcNoToken.status}`)
-  if (health.status !== 200 || statusNoToken.status !== 401 || statusWithToken.status !== 200 || rpcNoToken.status !== 401) {
-    throw new Error("auth check failed")
+/** Speech rules: no code, diffs, paths, URLs or markdown; short. Returns the problems found. */
+const speechProblems = (text: string): ReadonlyArray<string> => {
+  const problems: Array<string> = []
+  if (text.trim().length === 0) problems.push("empty")
+  if (/```|~~~/.test(text)) problems.push("code fence")
+  if (/^[+-]{1,3}\s|@@ /m.test(text)) problems.push("diff")
+  if (/https?:\/\/|www\./i.test(text)) problems.push("URL")
+  if (/(?:^|\s)(?:~|\.{1,2})?\/[\w.-]+\/[\w./-]+/.test(text) || /\b[\w-]+\/[\w-]+\.[a-z]{1,4}\b/i.test(text)) {
+    problems.push("path")
   }
+  if (/`|\*\*|__|^#+\s|\[[^\]]*\]\([^)]*\)/m.test(text)) problems.push("markdown")
+  const sentences = text.split(/(?<=[.!?…])\s+/).filter((s) => s.trim().length > 0)
+  if (sentences.length > 3) problems.push(`${sentences.length} sentences`)
+  return problems
 }
 
-const ProtocolLive = RpcClient.layerProtocolSocket().pipe(
-  Layer.provide(Socket.layerWebSocket(rpcUrl.href)),
-  Layer.provide(Socket.layerWebSocketConstructorGlobal),
-  Layer.provide(RpcSerialization.layerNdjson)
-)
+// ---------------------------------------------------------------------------------------------
+// The scenario context: one RPC connection, a recorder of every gateway event, helpers.
 
-const program = Effect.gen(function*() {
-  yield* Effect.promise(checkAuth)
+interface Status {
+  readonly ok: boolean
+  readonly environment: string
+  readonly demoMode: boolean
+  readonly dryRunActions?: boolean
+}
+
+const makeContext = Effect.fn("makeContext")(function*(options: {
+  readonly httpBase: URL
+  readonly token: string
+  readonly timeoutMs: number
+  readonly pcmPath: string | undefined
+}) {
   const client = yield* RpcClient.make(GatewayRpcs)
-
-  const agents = yield* client.ListAgents()
-  log(`ListAgents: ${agents.length} agents`)
-  for (const a of agents) log(`  ${a.persona.name.padEnd(8)} ${a.persona.kokoroVoice.padEnd(12)} ${a.status.padEnd(8)} ${a.title}`)
-  const names = agents.map((a) => a.persona.name)
-  const dupes = names.filter((n, i) => names.indexOf(n) !== i)
-  if (dupes.length > 0) return yield* Effect.die(`duplicate persona names: ${dupes.join(", ")}`)
-  log("persona names are unique")
-
-  let bytes = 0
-  yield* client.Speak({ voice: "af_heart", lang: "en-us", text: "Hello from the gateway. Text to speech is working." }).pipe(
-    Stream.runForEach((c) => Effect.sync(() => void (bytes += c.pcm16.byteLength)))
+  const events: Array<GatewayEvent> = []
+  yield* client.SubscribeEvents({ clientId: `smoke-${crypto.randomUUID().slice(0, 8)}` }).pipe(
+    Stream.runForEach((e) => Effect.sync(() => void events.push(e))),
+    Effect.catchCause((cause) => Effect.sync(() => log(`event stream ended: ${Cause.pretty(cause)}`))),
+    Effect.forkScoped
   )
-  log(`Speak: ${bytes} bytes PCM (${(bytes / 2 / 24000).toFixed(1)}s at 24 kHz)`)
+  // The stream starts with a snapshot; wait for it so later waits never miss an event.
+  for (let i = 0; i < 100 && events.length === 0; i++) yield* Effect.sleep("50 millis")
+  if (events.length === 0) return yield* fail("SubscribeEvents sent no snapshot")
 
-  if (!pcmPath && !text && watchSeconds === undefined) return
-  if (pcmPath && !agent) return yield* Effect.die("--pcm requires --agent so the Host is not involved")
+  const mark = () => events.length
 
-  // Done when an agent's (or, unfocused, the Host's last) spoken utterance has fully played.
-  const done = yield* Deferred.make<void>()
-  const audioBytes = new Map<string, number>()
-  let agentUtterance: string | undefined
-  let hostUtterances = 0
-  const events = yield* client.SubscribeEvents({ clientId: "smoke" }).pipe(
-    Stream.runForEach((e) =>
-      Effect.gen(function*() {
-        if (e._tag === "AgentsSnapshot") return
-        if (e._tag === "UtteranceAudio") {
-          audioBytes.set(e.utteranceId, (audioBytes.get(e.utteranceId) ?? 0) + e.chunk.pcm16.byteLength)
-          return
-        }
-        if (e._tag === "UtteranceStarted") {
-          if (e.speaker === "agent") agentUtterance = e.utteranceId
-          else hostUtterances++
-          log(`event UtteranceStarted ${e.speaker} ${e.agentName}: "${e.text}"`)
-          return
-        }
-        if (e._tag === "UtteranceEnded") {
-          const b = audioBytes.get(e.utteranceId) ?? 0
-          log(`event UtteranceEnded (${b} bytes, ${(b / 2 / 24000).toFixed(1)}s audio)`)
-          if (e.utteranceId === agentUtterance || (!agent && hostUtterances > 0)) yield* Deferred.succeed(done, undefined)
-          return
-        }
-        const { _tag, ...rest } = e as { _tag: string } & Record<string, unknown>
-        log(`event ${_tag} ${JSON.stringify(rest).slice(0, 240)}`)
-      })
-    ),
-    Effect.forkDetach
-  )
-  yield* Effect.sleep("300 millis")
+  /** Waits for the first event after `from` that matches. */
+  const waitEvent = <E extends GatewayEvent>(
+    description: string,
+    from: number,
+    match: (e: GatewayEvent) => e is E,
+    timeoutMs = options.timeoutMs
+  ): Effect.Effect<E, SmokeFailure> =>
+    Effect.gen(function*() {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const found = events.slice(from).find(match)
+        if (found) return found
+        yield* Effect.sleep("50 millis")
+      }
+      return yield* fail(`timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${description}`)
+    })
 
-  if (watchSeconds !== undefined) {
-    log(`watching events for ${watchSeconds}s`)
-    yield* Effect.sleep(`${watchSeconds} seconds`)
-    yield* Fiber.interrupt(events)
-    return
+  type Started = Extract<GatewayEvent, { _tag: "UtteranceStarted" }>
+  /** An utterance (by speaker and agent) that starts after `from` and fully plays; checks its words. */
+  const waitUtterance = (
+    description: string,
+    from: number,
+    match: (e: Started) => boolean,
+    timeoutMs = options.timeoutMs
+  ) =>
+    Effect.gen(function*() {
+      const started = yield* waitEvent(description, from, (e): e is Started => e._tag === "UtteranceStarted" && match(e), timeoutMs)
+      yield* waitEvent(
+        `the end of ${description}`,
+        from,
+        (e): e is Extract<GatewayEvent, { _tag: "UtteranceEnded" }> =>
+          e._tag === "UtteranceEnded" && e.utteranceId === started.utteranceId,
+        30_000
+      )
+      const bytes = events
+        .slice(from)
+        .reduce((n, e) => (e._tag === "UtteranceAudio" && e.utteranceId === started.utteranceId ? n + e.chunk.pcm16.byteLength : n), 0)
+      log(`  ${started.speaker} ${started.agentName}: "${started.text}" (${bytes} bytes audio)`)
+      const problems = speechProblems(started.text)
+      if (problems.length > 0) return yield* fail(`spoken text breaks the speech rules (${problems.join(", ")}): "${started.text}"`)
+      if (bytes === 0) return yield* fail(`${description} had no audio`)
+      return started
+    })
+
+  const listAgents = client.ListAgents()
+  const getAgent = (id: AgentId) =>
+    Effect.flatMap(listAgents, (agents) => {
+      const found = agents.find((a) => a.id === id)
+      return found ? Effect.succeed(found) : fail(`agent ${id} is not listed`)
+    })
+
+  /** Polls the listing until the agent matches (state changes arrive through T3 milestones). */
+  const waitAgent = (id: AgentId, description: string, match: (a: Agent) => boolean, timeoutMs = options.timeoutMs) =>
+    Effect.gen(function*() {
+      const deadline = Date.now() + timeoutMs
+      let last: Agent | undefined
+      while (Date.now() < deadline) {
+        last = (yield* listAgents).find((a) => a.id === id)
+        if (last && match(last)) return last
+        yield* Effect.sleep("500 millis")
+      }
+      return yield* fail(
+        `timed out waiting for ${description} (last: ${last ? `${last.status}, pending ${last.pending?.kind ?? "none"}` : "not listed"})`
+      )
+    })
+
+  /** Refuses to act on anything but a thread this script made. */
+  const guardSmoke = (agent: Agent) =>
+    check(agent.title.startsWith(SMOKE_PREFIX), `refusing to act on "${agent.title}": not a smoke thread`)
+
+  /** A focused utterance, typed, to a smoke thread. */
+  const sayTo = (agent: Agent, text: string) =>
+    Effect.gen(function*() {
+      yield* guardSmoke(agent)
+      log(`  you -> ${agent.persona.name}: "${text}"`)
+      return yield* client.SendSpokenText({ text, focusAgentId: agent.id })
+    })
+
+  /** Starts a smoke thread by voice through the Host; resolves once it is listed. */
+  const smokeThreads = new Map<string, Agent>()
+  const startSmokeThread = (name: string, prompt: string) =>
+    Effect.gen(function*() {
+      const title = `${SMOKE_PREFIX} ${name}`
+      const text = `Start a new thread ${title}. ${prompt}`
+      log(`  you: "${text}"`)
+      const res = yield* client.SendSpokenText({ text, focusAgentId: null })
+      const receipt = res.receipt
+      if (!receipt || receipt.kind !== "started" || !receipt.agentId) {
+        return yield* fail(`the start request was not executed (receipt: ${receipt ? receipt.kind : "none"})`)
+      }
+      const agent = yield* waitAgent(receipt.agentId, `the new thread to be listed`, () => true, 30_000)
+      yield* check(agent.title === title, `the new thread is titled "${agent.title}", expected "${title}"`)
+      smokeThreads.set(name, agent)
+      return agent
+    })
+  /** The smoke thread for `name`, started on first use. */
+  const smokeThread = (name: string, prompt: string) =>
+    Effect.suspend(() => {
+      const known = smokeThreads.get(name)
+      return known ? getAgent(known.id) : startSmokeThread(name, prompt)
+    })
+
+  const settledOf = (a: Agent) => a.status !== "working" && a.pending === null
+
+  return {
+    client,
+    options,
+    mark,
+    waitEvent,
+    waitUtterance,
+    listAgents,
+    getAgent,
+    waitAgent,
+    sayTo,
+    startSmokeThread,
+    smokeThread,
+    settledOf,
+    status: (token: string | null) =>
+      Effect.promise(() =>
+        fetch(new URL("/status", options.httpBase), token === null ? {} : { headers: { authorization: `Bearer ${token}` } })
+      )
   }
-
-  if (text) {
-    const res = yield* client.SendSpokenText({ text, focusAgentId: agent ? AgentId.make(agent) : null })
-    log(`SendSpokenText -> ${res.receipt ? res.receipt.summary : "no action"}`)
-  } else {
-    const sessionId = SessionId.make(crypto.randomUUID())
-    const pcm = readFileSync(pcmPath!)
-    const results = yield* client.OpenMic({ sessionId, focusAgentId: AgentId.make(agent!), handsFree: false }).pipe(
-      Stream.runForEach((r) => Effect.sync(() => log(`stt ${r.partial ? "partial" : "final"}: "${r.text}" (${r.durationMs}ms)`))),
-      Effect.forkDetach
-    )
-    yield* Effect.sleep("300 millis")
-    const frame = 16000 * 2 * 0.1 // 100 ms frames
-    let seq = 0
-    for (let off = 0; off < pcm.byteLength; off += frame) {
-      const slice = new Uint8Array(pcm.subarray(off, Math.min(off + frame, pcm.byteLength)))
-      yield* client.PushAudio({
-        sessionId,
-        chunk: new AudioChunk({ seq: seq++, pcm16: slice, sampleRate: 16000, final: off + frame >= pcm.byteLength })
-      })
-    }
-    log(`pushed ${seq} frames; closing mic`)
-    yield* client.CloseMic({ sessionId })
-    log("CloseMic returned")
-    yield* Fiber.join(results)
-  }
-
-  const finished = yield* Deferred.await(done).pipe(Effect.timeoutOption(`${waitSeconds} seconds`))
-  yield* Fiber.interrupt(events)
-  if (finished._tag === "None") return yield* Effect.die(`no spoken reply within ${waitSeconds}s`)
-  log("spoken reply received")
 })
 
-program.pipe(Effect.scoped, Effect.provide(ProtocolLive), Effect.runPromise).then(
-  () => process.exit(0),
+type Context = Effect.Success<ReturnType<typeof makeContext>>
+
+const PROMPTS = {
+  reply: "Reply with one short friendly sentence and do nothing else.",
+  approval: "Use the Write tool to create the file swa-smoke.txt containing hi, then say done.",
+  question:
+    "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the options Red and Blue. Then reply with my choice in one sentence.",
+  busy: "Write out the numbers 1 to 5000, one per line, with no other text."
+} as const
+
+// ---------------------------------------------------------------------------------------------
+// Scenarios
+
+interface Scenario {
+  readonly name: string
+  readonly description: string
+  readonly acts: boolean
+  readonly run: (ctx: Context) => Effect.Effect<void, unknown, Scope.Scope>
+}
+
+const scenarios: ReadonlyArray<Scenario> = [
+  {
+    name: "auth",
+    description: "/health is open; /status and /rpc refuse a missing or wrong token and accept the right one",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const base = ctx.options.httpBase
+        const upgrade = (token: string | null) => {
+          const url = new URL("/rpc", base)
+          if (token !== null) url.searchParams.set("token", token)
+          return fetch(url, {
+            headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==" }
+          })
+        }
+        const wrong = `wrong-${crypto.randomUUID()}`
+        const [health, noToken, wrongToken, rightToken, rpcNoToken, rpcWrongToken] = yield* Effect.promise(() =>
+          Promise.all([
+            fetch(new URL("/health", base)),
+            fetch(new URL("/status", base)),
+            fetch(new URL("/status", base), { headers: { authorization: `Bearer ${wrong}` } }),
+            fetch(new URL("/status", base), { headers: { authorization: `Bearer ${ctx.options.token}` } }),
+            upgrade(null),
+            upgrade(wrong)
+          ])
+        )
+        const got = { health: health.status, noToken: noToken.status, wrongToken: wrongToken.status, rightToken: rightToken.status, rpcNoToken: rpcNoToken.status, rpcWrongToken: rpcWrongToken.status }
+        log(`  ${JSON.stringify(got)}`)
+        yield* check(
+          got.health === 200 && got.noToken === 401 && got.wrongToken === 401 && got.rightToken === 200 &&
+            got.rpcNoToken === 401 && got.rpcWrongToken === 401,
+          `unexpected status codes ${JSON.stringify(got)}`
+        )
+      })
+  },
+  {
+    name: "list",
+    description: "ListAgents returns agents with unique persona names and voices",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const agents = yield* ctx.listAgents
+        for (const a of agents) log(`  ${a.persona.name.padEnd(8)} ${a.persona.kokoroVoice.padEnd(12)} ${a.status.padEnd(8)} ${a.title}`)
+        const names = agents.map((a) => a.persona.name)
+        const dupes = names.filter((n, i) => names.indexOf(n) !== i)
+        yield* check(dupes.length === 0, `duplicate persona names: ${dupes.join(", ")}`)
+        const ids = new Set(agents.map((a) => a.id))
+        yield* check(ids.size === agents.length, "duplicate agent ids")
+      })
+  },
+  {
+    name: "tts",
+    description: "Speak synthesizes a sentence",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        let bytes = 0
+        yield* ctx.client.Speak({ voice: "af_heart", lang: "en-us", text: "Hello from the gateway. Text to speech is working." }).pipe(
+          Stream.runForEach((c) => Effect.sync(() => void (bytes += c.pcm16.byteLength)))
+        )
+        log(`  ${bytes} bytes PCM (${(bytes / 2 / 24000).toFixed(1)}s at 24 kHz)`)
+        yield* check(bytes > 0, "no audio")
+      })
+  },
+  {
+    name: "host-status",
+    description: "an unfocused status question gets a short spoken Host answer and no action",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const from = ctx.mark()
+        log(`  you: "What's everyone up to?"`)
+        const res = yield* ctx.client.SendSpokenText({ text: "What's everyone up to?", focusAgentId: null })
+        yield* check(res.receipt === null, `the status question executed an action (${res.receipt?.kind})`)
+        yield* ctx.waitUtterance("the Host's answer", from, (e) => e.speaker === "host")
+      })
+  },
+  {
+    name: "start",
+    description: "\"start a new thread\" by voice launches a titled smoke thread and confirms it",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const from = ctx.mark()
+        const agent = yield* ctx.startSmokeThread("start", PROMPTS.reply)
+        yield* ctx.waitEvent(
+          "the start receipt",
+          from,
+          (e): e is Extract<GatewayEvent, { _tag: "ActionExecuted" }> =>
+            e._tag === "ActionExecuted" && e.receipt.kind === "started" && e.receipt.agentId === agent.id
+        )
+        yield* ctx.waitUtterance("the Host's confirmation", from, (e) => e.speaker === "host" && /started/i.test(e.text))
+      })
+  },
+  {
+    name: "speak",
+    description: "speaking to a smoke thread sends the words and its reply is spoken",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        let agent = yield* ctx.smokeThread("speak", PROMPTS.reply)
+        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to finish its first turn", ctx.settledOf)
+        const from = ctx.mark()
+        const res = yield* ctx.sayTo(agent, "Say hi back in one short sentence.")
+        yield* check(res.receipt?.kind === "sent", `expected a "sent" receipt, got ${res.receipt?.kind ?? "none"}`)
+        yield* ctx.waitUtterance("the agent's spoken reply", from, (e) => e.speaker === "agent" && e.agentId === agent.id)
+
+        if (ctx.options.pcmPath) {
+          const pcm = readFileSync(ctx.options.pcmPath)
+          const micFrom = ctx.mark()
+          const sessionId = SessionId.make(crypto.randomUUID())
+          const transcripts: Array<string> = []
+          const results = yield* ctx.client.OpenMic({ sessionId, focusAgentId: agent.id, handsFree: false }).pipe(
+            Stream.runForEach((r) => Effect.sync(() => void (r.partial ? undefined : transcripts.push(r.text)))),
+            Effect.forkScoped
+          )
+          yield* Effect.sleep("200 millis")
+          const frame = 16000 * 2 * 0.1
+          let seq = 0
+          for (let off = 0; off < pcm.byteLength; off += frame) {
+            yield* ctx.client.PushAudio({
+              sessionId,
+              chunk: new AudioChunk({
+                seq: seq++,
+                pcm16: new Uint8Array(pcm.subarray(off, Math.min(off + frame, pcm.byteLength))),
+                sampleRate: 16000,
+                final: off + frame >= pcm.byteLength
+              })
+            })
+          }
+          yield* ctx.client.CloseMic({ sessionId })
+          yield* Fiber.join(results).pipe(Effect.ignore)
+          log(`  transcript: "${transcripts.join(" ")}"`)
+          yield* check(transcripts.join("").trim().length > 0, "the recording produced no transcript")
+          yield* ctx.waitUtterance("the agent's reply to the recording", micFrom, (e) => e.speaker === "agent" && e.agentId === agent.id)
+        }
+      })
+  },
+  {
+    name: "interrupt",
+    description: "speaking to a busy smoke thread interrupts it and passes the words on",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const started = yield* ctx.startSmokeThread("interrupt", PROMPTS.busy)
+        const busy = yield* ctx.waitAgent(started.id, "the smoke thread to be busy", (a) => a.status === "working", 60_000)
+        const from = ctx.mark()
+        const res = yield* ctx.sayTo(busy, "Change of plan: stop counting and just reply with the word done.")
+        yield* check(
+          res.receipt?.kind === "interrupted",
+          `expected an "interrupted" receipt, got ${res.receipt?.kind ?? "none"} (${res.receipt?.summary ?? ""})`
+        )
+        const reply = yield* ctx.waitUtterance(
+          "the agent's reply after the interruption",
+          from,
+          (e) => e.speaker === "agent" && e.agentId === busy.id
+        )
+        // The interrupted run settles first; it must not be spoken as if it were the reply.
+        yield* check(
+          !/ is (?:idle|working|done|error|waiting)\.$/.test(reply.text),
+          `the interrupted run was spoken instead of the reply to the new message: "${reply.text}"`
+        )
+      })
+  },
+  {
+    name: "more",
+    description: "\"more\" expands the Host's last answer and a smoke thread's last reply",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const hostFrom = ctx.mark()
+        yield* ctx.client.SendSpokenText({ text: "What's everyone up to?", focusAgentId: null })
+        yield* ctx.waitUtterance("the Host's answer", hostFrom, (e) => e.speaker === "host")
+        const moreFrom = ctx.mark()
+        const hostMore = yield* ctx.client.RequestMore({ agentId: null })
+        yield* check(hostMore.accepted, "RequestMore for the Host was not accepted")
+        yield* ctx.waitUtterance("the Host's expanded answer", moreFrom, (e) => e.speaker === "host")
+
+        let agent = yield* ctx.smokeThread("speak", PROMPTS.reply)
+        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to settle", ctx.settledOf)
+        const replyFrom = ctx.mark()
+        yield* ctx.sayTo(agent, "Tell me in three sentences what you can help with.")
+        yield* ctx.waitUtterance("the agent's reply", replyFrom, (e) => e.speaker === "agent" && e.agentId === agent.id)
+        const agentMoreFrom = ctx.mark()
+        const more = yield* ctx.client.RequestMore({ agentId: agent.id })
+        yield* check(more.accepted, "RequestMore for the agent was not accepted")
+        yield* ctx.waitUtterance("the agent's expanded reply", agentMoreFrom, (e) => e.speaker === "agent" && e.agentId === agent.id)
+      })
+  },
+  {
+    name: "hear-waiting",
+    description: "HearWaiting on a finished smoke thread speaks its latest reply",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        let agent = yield* ctx.smokeThread("start", PROMPTS.reply)
+        agent = yield* ctx.waitAgent(agent.id, "the smoke thread to finish", ctx.settledOf)
+        log(`  ${agent.persona.name} is ${agent.status}; unheard: ${agent.unheardSummary ? `"${agent.unheardSummary}"` : "none"}`)
+        const from = ctx.mark()
+        const res = yield* ctx.client.HearWaiting({ agentId: agent.id })
+        yield* check(res.accepted, "HearWaiting was not accepted")
+        const spoken = yield* ctx.waitUtterance("the agent's update", from, (e) => e.speaker === "agent" && e.agentId === agent.id)
+        if (agent.unheardSummary) {
+          yield* check(spoken.text === agent.unheardSummary, "HearWaiting did not play the unheard reply")
+          const after = yield* ctx.waitAgent(agent.id, "the reply to be marked heard", (a) => a.unheardSummary === undefined, 15_000)
+          yield* check(after.unheardSummary === undefined, "the reply is still unheard")
+        }
+      })
+  },
+  {
+    name: "answer",
+    description: "answering a smoke thread's question by voice resolves it",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const started = yield* ctx.startSmokeThread("answer", PROMPTS.question)
+        const asking = yield* ctx.waitAgent(started.id, "the question", (a) => a.pending?.kind === "user_input")
+        log(`  asks: "${asking.pending?.summary}" options ${JSON.stringify(asking.pending?.options)}`)
+        const res = yield* ctx.sayTo(asking, "Blue")
+        yield* check(res.receipt?.kind === "answered", `expected an "answered" receipt, got ${res.receipt?.kind ?? "none"}`)
+        yield* ctx.waitAgent(asking.id, "the question to be resolved", (a) => a.pending === null, 60_000)
+      })
+  },
+  {
+    name: "approve",
+    description: "saying \"approve\" to a smoke thread's approval request accepts it",
+    acts: true,
+    run: (ctx) => approvalScenario(ctx, "approve", "approve", /^Approved/)
+  },
+  {
+    name: "decline",
+    description: "saying \"decline\" to a smoke thread's approval request declines it",
+    acts: true,
+    run: (ctx) => approvalScenario(ctx, "decline", "decline", /^Declined/)
+  }
+]
+
+const approvalScenario = (ctx: Context, name: string, said: string, summary: RegExp) =>
+  Effect.gen(function*() {
+    const started = yield* ctx.startSmokeThread(name, PROMPTS.approval)
+    const waiting = yield* ctx.waitAgent(started.id, "the approval request", (a) => a.pending?.kind === "approval")
+    log(`  asks: "${waiting.pending?.summary}"`)
+    const res = yield* ctx.sayTo(waiting, said)
+    yield* check(
+      res.receipt?.kind === "approved" && summary.test(res.receipt.summary),
+      `expected an approval receipt matching ${summary}, got ${res.receipt?.kind ?? "none"} (${res.receipt?.summary ?? ""})`
+    )
+    yield* ctx.waitAgent(waiting.id, "the approval to be resolved", (a) => a.pending?.kind !== "approval", 60_000)
+  })
+
+// ---------------------------------------------------------------------------------------------
+// Runner
+
+const scenarioList = scenarios.map((s) => `  ${s.name.padEnd(13)} ${s.description}${s.acts ? " [acts]" : ""}`).join("\n")
+
+const main = Effect.gen(function*() {
+  if (flag("help")) {
+    console.log(HELP.replace("$SCENARIOS", scenarioList))
+    return 0
+  }
+  if (flag("list")) {
+    console.log(scenarios.map((s) => s.name).join("\n"))
+    return 0
+  }
+  const url = arg("url")
+  if (!url) {
+    console.error("--url is required (for example ws://127.0.0.1:<port>/rpc). See --help.")
+    return 2
+  }
+  const requested = (arg("scenario") ?? "all").split(",").map((s) => s.trim()).filter(Boolean)
+  const unknown = requested.filter((n) => n !== "all" && !scenarios.some((s) => s.name === n))
+  if (unknown.length > 0) {
+    console.error(`unknown scenario(s): ${unknown.join(", ")}. Known: ${scenarios.map((s) => s.name).join(", ")}`)
+    return 2
+  }
+  const selected = requested.includes("all") ? scenarios : scenarios.filter((s) => requested.includes(s.name))
+
+  const tokenFile = arg("token-file") ?? `${homedir()}/.config/speakwithagents/gateway-token`
+  const token = process.env.SWA_GATEWAY_TOKEN ?? readFileSync(tokenFile, "utf8").trim()
+  const rpcUrl = new URL(url)
+  const httpBase = new URL(url.replace(/^ws/, "http"))
+  rpcUrl.searchParams.set("token", token)
+
+  const statusResponse = yield* Effect.promise(() =>
+    fetch(new URL("/status", httpBase), { headers: { authorization: `Bearer ${token}` } })
+  )
+  if (statusResponse.status !== 200) {
+    console.error(`/status answered ${statusResponse.status}; check --url and the token`)
+    return 1
+  }
+  const status = (yield* Effect.promise(() => statusResponse.json())) as Status
+  const safe = status.demoMode || status.dryRunActions === true
+  log(`gateway: ${status.environment}${status.demoMode ? ", demo" : ""}${status.dryRunActions ? ", dry run" : ""}`)
+  if (!safe && !flag("allow-live") && selected.some((s) => s.acts)) {
+    console.error(
+      "This gateway is neither in demo mode nor in dry-run mode, and these scenarios act on threads: " +
+        selected.filter((s) => s.acts).map((s) => s.name).join(", ") +
+        ". Run them against a demo or SWA_DRY_RUN_ACTIONS=1 gateway, or pass --allow-live."
+    )
+    return 2
+  }
+
+  const protocol = RpcClient.layerProtocolSocket().pipe(
+    Layer.provide(Socket.layerWebSocket(rpcUrl.href)),
+    Layer.provide(Socket.layerWebSocketConstructorGlobal),
+    Layer.provide(RpcSerialization.layerNdjson)
+  )
+
+  return yield* Effect.gen(function*() {
+    const ctx = yield* makeContext({
+      httpBase,
+      token,
+      timeoutMs: Number(arg("timeout") ?? 120) * 1000,
+      pcmPath: arg("pcm")
+    })
+    const results: Array<{ name: string; ok: boolean; ms: number }> = []
+    for (const scenario of selected) {
+      log(`RUN  ${scenario.name}: ${scenario.description}`)
+      const start = Date.now()
+      const exit = yield* Effect.exit(Effect.scoped(scenario.run(ctx)))
+      const ms = Date.now() - start
+      if (Exit.isSuccess(exit)) {
+        console.log(`PASS ${scenario.name} (${(ms / 1000).toFixed(2)}s)`)
+      } else {
+        const failure = exit.cause.reasons.find((r) => r._tag === "Fail")
+        const reason = failure && failure._tag === "Fail" && failure.error instanceof SmokeFailure
+          ? failure.error.message
+          : Cause.pretty(exit.cause)
+        console.log(`FAIL ${scenario.name} (${(ms / 1000).toFixed(2)}s): ${reason}`)
+      }
+      results.push({ name: scenario.name, ok: Exit.isSuccess(exit), ms })
+    }
+    const failed = results.filter((r) => !r.ok)
+    console.log(
+      `${results.length - failed.length}/${results.length} passed${failed.length > 0 ? `; failed: ${failed.map((r) => r.name).join(", ")}` : ""}`
+    )
+    return failed.length > 0 ? 1 : 0
+  }).pipe(Effect.scoped, Effect.provide(protocol))
+})
+
+main.pipe(Effect.runPromise).then(
+  (code) => process.exit(code),
   (e) => {
     console.error(e)
     process.exit(1)

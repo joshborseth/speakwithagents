@@ -2,14 +2,11 @@
 import ActivityKit
 import Foundation
 
-// Widget-extension copy of the Live Activity attributes.
-//
-// The app target defines the same type in `SpeakWithAgents/SWALiveActivity.swift`, which also
-// imports React and so cannot be compiled into the extension. ActivityKit matches a running
-// activity to the widget's `ActivityConfiguration` by the attributes type's name and its
-// Codable shape, so this copy MUST stay identical to the app's definition (same type name,
-// same `ContentState` fields and types). To share a single file instead, move the struct out
-// of `SWALiveActivity.swift` into this file and add this file to the app target's Sources too.
+// Live Activity attributes, shared by the app (which starts and updates the activity in
+// `SWALiveActivity.swift`) and the widget extension (which draws it in
+// `SWALiveActivityWidget.swift`). This one file is compiled into both targets, so the two
+// sides cannot drift: ActivityKit matches a running activity to the widget's
+// `ActivityConfiguration` by this type and its Codable shape.
 @available(iOS 16.2, *)
 public struct SWAVoiceActivityAttributes: ActivityAttributes {
   public struct ContentState: Codable, Hashable {

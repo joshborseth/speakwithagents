@@ -4,47 +4,8 @@ import React
 import ActivityKit
 #endif
 
-#if canImport(ActivityKit)
-/// Shared ActivityKit attributes for local Dynamic Island & Lock Screen Live Activities.
-/// Uses local updates (`pushType: nil`) so it works on free Apple ID 7-day sideloads
-/// with zero remote APNs push certificates required.
-@available(iOS 16.2, *)
-public struct SWAVoiceActivityAttributes: ActivityAttributes {
-  public struct ContentState: Codable, Hashable {
-    public var phase: String
-    public var agentName: String
-    public var environment: String
-    public var colorHex: String
-    public var waitingCount: Int
-    public var caption: String
-    public var level: Double
-
-    public init(
-      phase: String,
-      agentName: String,
-      environment: String,
-      colorHex: String,
-      waitingCount: Int,
-      caption: String,
-      level: Double
-    ) {
-      self.phase = phase
-      self.agentName = agentName
-      self.environment = environment
-      self.colorHex = colorHex
-      self.waitingCount = waitingCount
-      self.caption = caption
-      self.level = level
-    }
-  }
-
-  public var sessionId: String
-
-  public init(sessionId: String) {
-    self.sessionId = sessionId
-  }
-}
-#endif
+// `SWAVoiceActivityAttributes` lives in `SWAWidgetExtension/SWAVoiceActivityAttributes.swift`,
+// which is compiled into both this app and the widget extension.
 
 /// React Native bridge managing local ActivityKit Live Activities on iPhone.
 @objc(SWALiveActivityBridge)

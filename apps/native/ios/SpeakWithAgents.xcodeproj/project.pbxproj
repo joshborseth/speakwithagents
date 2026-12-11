@@ -20,6 +20,8 @@
 		A101000B2D00000100574101 /* SWABridgeExports.m in Sources */ = {isa = PBXBuildFile; fileRef = A101000C2D00000100574101 /* SWABridgeExports.m */; };
 		B20200042D00000100574101 /* SWALiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101000E2D00000100574101 /* SWALiveActivityWidget.swift */; };
 		B20200052D00000100574101 /* SWAVoiceActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20200032D00000100574101 /* SWAVoiceActivityAttributes.swift */; };
+		B20200132D00000100574101 /* SWAVoiceActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20200032D00000100574101 /* SWAVoiceActivityAttributes.swift */; };
+		13B07FC01A68108700A75B9A /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */; };
 		B20200062D00000100574101 /* SWAWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B20200012D00000100574101 /* SWAWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -253,6 +255,7 @@
 			files = (
 				81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */,
 				13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */,
+				13B07FC01A68108700A75B9A /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -352,6 +355,7 @@
 				A10100F12D00000100574101 /* SWAGatewaySettings.swift in Sources */,
 				A10100052D00000100574101 /* SWAHapticsAndSound.swift in Sources */,
 				A10100072D00000100574101 /* SWALiveActivity.swift in Sources */,
+				B20200132D00000100574101 /* SWAVoiceActivityAttributes.swift in Sources */,
 				A101000B2D00000100574101 /* SWABridgeExports.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

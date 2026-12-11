@@ -1,9 +1,15 @@
 name: Build Apple Apps (reusable)
 
 # Shared by apple.yml (pull requests) and release.yml (nightly releases).
-# Produces two workflow artifacts:
+# Produces two release artifacts:
 #   SpeakWithAgents-iOS   -> SpeakWithAgents-iOS.ipa   (unsigned; re-signed by SideStore/AltStore/Sideloadly)
 #   SpeakWithAgents-macOS -> SpeakWithAgents-macOS.zip (ad-hoc signed universal .app, zipped with ditto)
+# and proves the apps start, with launch smoke tests (apps/native/scripts/*-smoke.sh) that
+# fail the run when an app crashes, exits, logs a fatal JS error or renders a blank screen:
+#   launch-smoke-ios-simulator -> screenshots, video, logs, crash reports, xcodebuild log
+#   launch-smoke-macos         -> window and screen captures, logs, crash reports
+# Each smoke test launches the app twice: plain (first run: gateway settings) and with
+# `-swa.demo YES` (the demo agents). See summary.md in each artifact, or the job summary.
 
 on:
   workflow_call:
@@ -235,4 +241,98 @@ jobs:
           name: SpeakWithAgents-macOS
           path: apps/native/macos/build/release/SpeakWithAgents-macOS.zip
           if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+      # Runs the app that was just signed and zipped. Debug builds load JS from Metro, so
+      # only Release builds can be launched here.
+      - name: Launch smoke test (macOS)
+        if: inputs.configuration == 'Release'
+        timeout-minutes: 10
+        run: |
+          apps/native/scripts/macos-launch-smoke.sh \
+            "apps/native/macos/build/macos/$APP_NAME.app" \
+            apps/native/macos/build/launch-smoke
+
+      - name: Upload macOS launch smoke results
+        if: always() && inputs.configuration == 'Release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: launch-smoke-macos
+          path: apps/native/macos/build/launch-smoke
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention-days }}
+
+  smoke-ios-simulator:
+    name: iOS simulator launch smoke test
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      SMOKE_DIR: ${{ github.workspace }}/apps/native/ios/build/launch-smoke
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Ruby & CocoaPods
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          working-directory: apps/native
+          bundler-cache: true
+
+      - name: Install JS dependencies
+        run: bun install
+
+      # Picks the newest iPhone simulator on iOS 17+ and starts booting it, so the boot
+      # overlaps the build. The smoke test waits for the boot to finish.
+      - name: Pick and boot an iPhone simulator
+        id: simulator
+        run: |
+          set -euo pipefail
+          udid="$(apps/native/scripts/pick-ios-simulator.sh)"
+          xcrun simctl boot "$udid" || true
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      - name: Install iOS CocoaPods
+        working-directory: apps/native/ios
+        env:
+          RCT_NEW_ARCH_ENABLED: "1"
+        run: bundle exec pod install --repo-update || bundle exec pod install
+
+      # Always Release: it bundles main.jsbundle into the app, so no Metro server is needed.
+      - name: Build for the iOS simulator
+        id: build
+        env:
+          SWA_CONFIGURATION: Release
+          SWA_BUILD_LOG: ${{ github.workspace }}/apps/native/ios/build/launch-smoke/xcodebuild-simulator.log
+          SWA_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          app="$(apps/native/scripts/build-ios-simulator.sh | tail -n 1)"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+
+      - name: Launch smoke test (iOS simulator)
+        timeout-minutes: 15
+        env:
+          APP_PATH: ${{ steps.build.outputs.app }}
+          SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}
+        run: apps/native/scripts/ios-simulator-smoke.sh "$APP_PATH" "$SMOKE_DIR" "$SIMULATOR_UDID"
+
+      - name: Upload iOS launch smoke results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: launch-smoke-ios-simulator
+          path: apps/native/ios/build/launch-smoke
+          if-no-files-found: warn
           retention-days: ${{ inputs.retention-days }}

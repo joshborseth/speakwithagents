@@ -1,6 +1,7 @@
 import * as Native from "@effect/ui-native/Native"
-import { Context, Data, Effect, Layer, Ref } from "effect"
+import { Context, Effect, Layer, Ref, Schema } from "effect"
 import { EMPTY_GATEWAY_URLS, type GatewayUrls } from "../settings/gatewayUrl.ts"
+import { callPromise, NativeCallError } from "./NativeModule.ts"
 
 /**
  * Where the URLs ended up: the Keychain, or app preferences when the Keychain
@@ -10,40 +11,44 @@ export type StorageKind = "keychain" | "preferences" | "memory"
 
 export interface StoredGatewaySettings extends GatewayUrls {
   readonly storage: StorageKind
+  /**
+   * The app was launched with `-swa.demo YES` (CI screenshots): with no saved
+   * gateway it starts straight on the demo agents.
+   */
+  readonly demo: boolean
 }
 
-export class GatewaySettingsStoreError extends Data.TaggedError("GatewaySettingsStoreError")<{
-  readonly method: string
-  readonly cause: unknown
-}> {
-  override get message() {
-    const cause = this.cause as { readonly message?: unknown } | undefined
-    return typeof cause?.message === "string" ? cause.message : `${this.method} failed`
-  }
-}
+/** The settings store failed; `message` says why. */
+export type GatewaySettingsStoreError = NativeCallError
+export const GatewaySettingsStoreError = NativeCallError
 
 const MODULE = "SWAGatewaySettings"
 
-const callNative = <A>(
-  method: string,
-  call: (module: any) => Promise<A> | undefined
-): Effect.Effect<A, GatewaySettingsStoreError> =>
-  Native.Device.use((device) =>
-    Effect.tryPromise({
-      try: () => {
-        const native = device.module(MODULE)
-        return (native && call(native)) ??
-          Promise.reject(new Error(`${MODULE}.${method} isn't available in this build`))
-      },
-      catch: (cause) => new GatewaySettingsStoreError({ method, cause })
-    })
-  )
+const OptionalUrl = Schema.optionalKey(Schema.NullOr(Schema.String))
 
-const asUrl = (value: unknown): string | null =>
-  typeof value === "string" && value.length > 0 ? value : null
+/** `SWAGatewaySettings.load()`: missing keys mean not set. */
+export const NativeLoadResult = Schema.Struct({
+  personalUrl: OptionalUrl,
+  workUrl: OptionalUrl,
+  storage: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  demo: Schema.optionalKey(Schema.NullOr(Schema.Boolean))
+})
 
-const asStorage = (value: unknown): StorageKind =>
-  value === "keychain" || value === "preferences" ? value : "keychain"
+/** `SWAGatewaySettings.save()`. */
+const NativeSaveResult = Schema.NullOr(Schema.Struct({ storage: Schema.optionalKey(Schema.NullOr(Schema.String)) }))
+
+const asUrl = (value: string | null | undefined): string | null =>
+  value !== null && value !== undefined && value.length > 0 ? value : null
+
+const asStorage = (value: string | null | undefined): StorageKind =>
+  value === "preferences" ? "preferences" : "keychain"
+
+export const fromNativeLoad = (raw: typeof NativeLoadResult.Type): StoredGatewaySettings => ({
+  personalUrl: asUrl(raw.personalUrl),
+  workUrl: asUrl(raw.workUrl),
+  storage: asStorage(raw.storage),
+  demo: raw.demo === true
+})
 
 export interface GatewaySettingsStoreFakeHandle {
   readonly layer: Layer.Layer<GatewaySettingsStore>
@@ -62,18 +67,26 @@ export class GatewaySettingsStore extends Context.Service<GatewaySettingsStore, 
   readonly save: (urls: GatewayUrls) => Effect.Effect<StorageKind, GatewaySettingsStoreError>
   readonly clear: Effect.Effect<void, GatewaySettingsStoreError>
 }>()("swa/GatewaySettingsStore") {
-  static readonly makeFake = (initial: GatewayUrls = EMPTY_GATEWAY_URLS): Effect.Effect<GatewaySettingsStoreFakeHandle> =>
+  static readonly makeFake = (
+    initial: GatewayUrls = EMPTY_GATEWAY_URLS,
+    options: { readonly demo?: boolean | undefined } = {}
+  ): Effect.Effect<GatewaySettingsStoreFakeHandle> =>
     Effect.gen(function*() {
       const storedRef = yield* Ref.make<GatewayUrls>(initial)
       const savesRef = yield* Ref.make(0)
       const failRef = yield* Ref.make(false)
 
       const service: Context.Service.Shape<typeof GatewaySettingsStore> = {
-        load: Effect.map(Ref.get(storedRef), (urls) => ({ ...urls, storage: "memory" as const })),
+        load: Effect.map(Ref.get(storedRef), (urls) => ({ ...urls, storage: "memory", demo: options.demo === true })),
         save: (urls) =>
           Effect.gen(function*() {
             if (yield* Ref.get(failRef)) {
-              return yield* new GatewaySettingsStoreError({ method: "save", cause: new Error("Keychain write failed") })
+              return yield* new NativeCallError({
+                module: MODULE,
+                method: "save",
+                code: null,
+                cause: new Error("Keychain write failed")
+              })
             }
             yield* Ref.set(storedRef, urls)
             yield* Ref.update(savesRef, (n) => n + 1)
@@ -94,22 +107,21 @@ export class GatewaySettingsStore extends Context.Service<GatewaySettingsStore, 
     Effect.map(GatewaySettingsStore.makeFake(), (handle) => handle.layer)
   )
 
-  static readonly layerNative: Layer.Layer<GatewaySettingsStore> = Layer.succeed(GatewaySettingsStore, {
-    load: callNative("load", (m) => m.load?.()).pipe(
-      Effect.map((raw: any): StoredGatewaySettings => ({
-        personalUrl: asUrl(raw?.personalUrl),
-        workUrl: asUrl(raw?.workUrl),
-        storage: asStorage(raw?.storage)
-      }))
-    ),
-    save: (urls) =>
-      callNative("save", (m) =>
-        m.save?.({
-          personalUrl: urls.personalUrl ?? "",
-          workUrl: urls.workUrl ?? ""
-        })).pipe(Effect.map((raw: any) => asStorage(raw?.storage))),
-    clear: callNative("clear", (m) => m.clear?.()).pipe(Effect.asVoid)
-  })
+  static readonly layerNative: Layer.Layer<GatewaySettingsStore> = Layer.effect(
+    GatewaySettingsStore,
+    Effect.gen(function*() {
+      const device = yield* Native.Device
+      return {
+        load: callPromise(device, MODULE, "load", [], NativeLoadResult).pipe(Effect.map(fromNativeLoad)),
+        save: (urls) =>
+          callPromise(device, MODULE, "save", [{
+            personalUrl: urls.personalUrl ?? "",
+            workUrl: urls.workUrl ?? ""
+          }], NativeSaveResult).pipe(Effect.map((raw) => asStorage(raw?.storage))),
+        clear: callPromise(device, MODULE, "clear", [], Schema.Unknown).pipe(Effect.asVoid)
+      }
+    })
+  )
 }
 
 export interface PasteboardFakeHandle {
@@ -133,9 +145,15 @@ export class Pasteboard extends Context.Service<Pasteboard, {
       }
     })
 
-  static readonly layerNative: Layer.Layer<Pasteboard> = Layer.succeed(Pasteboard, {
-    readText: callNative("readClipboard", (m) => m.readClipboard?.()).pipe(
-      Effect.map((text: unknown) => (typeof text === "string" && text.length > 0 ? text : null))
-    )
-  })
+  static readonly layerNative: Layer.Layer<Pasteboard> = Layer.effect(
+    Pasteboard,
+    Effect.gen(function*() {
+      const device = yield* Native.Device
+      return {
+        readText: callPromise(device, MODULE, "readClipboard", [], Schema.NullishOr(Schema.String)).pipe(
+          Effect.map((text) => (text !== null && text !== undefined && text.length > 0 ? text : null))
+        )
+      }
+    })
+  )
 }

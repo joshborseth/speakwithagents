@@ -26,6 +26,29 @@ private final class SWAMenuBarStore: ObservableObject {
   var onSelectAgent: ((String) -> Void)?
   var onToggleHandsFree: ((Bool) -> Void)?
   var onOpenWindow: (() -> Void)?
+  var onOpenSettings: (() -> Void)?
+}
+
+// MARK: - App entry points
+
+/// What `AppDelegate` and the main menu call. The window itself belongs to `AppDelegate`,
+/// which sets `showMainWindow` at launch.
+@MainActor
+enum SWAMacApp {
+  static var showMainWindow: (@MainActor () -> Void)?
+
+  /// Creates the status item and registers the Option-Space hotkey. Safe to call again.
+  static func installMenuBar() {
+    SWAMacControlsCoordinator.shared.installIfNeeded()
+  }
+
+  static func openMainWindow() {
+    SWAMacControlsCoordinator.shared.openMainWindow()
+  }
+
+  static func openSettings() {
+    SWAMacControlsCoordinator.shared.openSettings()
+  }
 }
 
 // MARK: - Shared Singleton Controller (ensures 1 NSStatusItem + 1 Carbon Hotkey)
@@ -40,7 +63,6 @@ private final class SWAMacControlsCoordinator: NSObject {
 
   private var hotKeyRef: EventHotKeyRef?
   private var eventHandlerRef: EventHandlerRef?
-  private var localMonitor: Any?
   private var isHotkeyEnabled = true
   private var isHotkeyPressed = false
 
@@ -52,6 +74,10 @@ private final class SWAMacControlsCoordinator: NSObject {
   func attach(_ bridge: SWAMacControlsBridge) {
     listeners.removeAll { $0.bridge == nil || $0.bridge === bridge }
     listeners.append(WeakListener(bridge: bridge))
+    setupIfNeeded()
+  }
+
+  func installIfNeeded() {
     setupIfNeeded()
   }
 
@@ -96,13 +122,24 @@ private final class SWAMacControlsCoordinator: NSObject {
   }
 
   func openMainWindow() {
-    popover?.performClose(nil)
-    NSApp.activate(ignoringOtherApps: true)
-    if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
-      window.makeKeyAndOrderFront(nil)
-    }
+    bringMainWindowForward()
     broadcast(name: "SWAHotkeyEvent", body: ["type": "openWindow"])
-    broadcast(name: "swaMenuAction", body: ["action": "openWindow"])
+  }
+
+  /// Brings the window forward and asks JS to show the gateway settings screen.
+  func openSettings() {
+    bringMainWindowForward()
+    broadcast(name: "SWAHotkeyEvent", body: ["type": "openSettings"])
+  }
+
+  private func bringMainWindowForward() {
+    popover?.performClose(nil)
+    if let show = SWAMacApp.showMainWindow {
+      show()
+    } else {
+      NSApp.activate(ignoringOtherApps: true)
+      NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+    }
   }
 
   private func setupIfNeeded() {
@@ -111,18 +148,18 @@ private final class SWAMacControlsCoordinator: NSObject {
     let menuStore = SWAMenuBarStore()
     menuStore.onSelectAgent = { [weak self] agentId in
       guard let self else { return }
-      self.popover?.performClose(nil)
-      NSApp.activate(ignoringOtherApps: true)
-      NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+      self.bringMainWindowForward()
       self.broadcast(name: "swaMenuAction", body: ["action": "selectAgent", "agentId": agentId])
     }
     menuStore.onToggleHandsFree = { [weak self] enabled in
       guard let self else { return }
       self.broadcast(name: "SWAHotkeyEvent", body: ["type": "toggleHandsFree", "enabled": enabled])
-      self.broadcast(name: "swaMenuAction", body: ["action": "toggleHandsFree", "enabled": enabled])
     }
     menuStore.onOpenWindow = { [weak self] in
       self?.openMainWindow()
+    }
+    menuStore.onOpenSettings = { [weak self] in
+      self?.openSettings()
     }
     store = menuStore
 
@@ -137,7 +174,7 @@ private final class SWAMacControlsCoordinator: NSObject {
     statusItem = item
 
     let pop = NSPopover()
-    pop.contentSize = NSSize(width: 320, height: 300)
+    pop.contentSize = NSSize(width: 320, height: 330)
     pop.behavior = .transient
     pop.animates = true
     pop.contentViewController = NSHostingController(rootView: SWAMenuBarPopoverView(store: menuStore))
@@ -146,7 +183,6 @@ private final class SWAMacControlsCoordinator: NSObject {
     if isHotkeyEnabled {
       registerGlobalOptionSpaceHotkey()
     }
-    installLocalShortcuts()
   }
 
   private func updateStatusItemBadge(waitingCount: Int) {
@@ -165,6 +201,11 @@ private final class SWAMacControlsCoordinator: NSObject {
   }
 
   // MARK: - Global ⌥ Space Hold-to-Talk Hotkey (Carbon RegisterEventHotKey)
+  //
+  // Carbon hot keys need no Accessibility permission, report both press and release (so
+  // hold-to-talk works), and swallow the key combination system-wide while registered.
+  // Registration fails when another app already owns Option-Space; the app then runs
+  // without the hotkey instead of failing.
 
   private func registerGlobalOptionSpaceHotkey() {
     guard hotKeyRef == nil else { return }
@@ -183,17 +224,24 @@ private final class SWAMacControlsCoordinator: NSObject {
       return noErr
     }
 
-    InstallEventHandler(
-      GetApplicationEventTarget(),
-      callback,
-      eventSpecs.count,
-      &eventSpecs,
-      nil,
-      &eventHandlerRef
-    )
+    if eventHandlerRef == nil {
+      let handlerStatus = InstallEventHandler(
+        GetApplicationEventTarget(),
+        callback,
+        eventSpecs.count,
+        &eventSpecs,
+        nil,
+        &eventHandlerRef
+      )
+      if handlerStatus != noErr {
+        NSLog("[SpeakWithAgents] Option-Space hotkey unavailable: InstallEventHandler failed (%ld)", Int(handlerStatus))
+        eventHandlerRef = nil
+        return
+      }
+    }
 
     let hotKeyID = EventHotKeyID(signature: OSType(0x5357_4131), id: 1) // 'SWA1'
-    RegisterEventHotKey(
+    let hotKeyStatus = RegisterEventHotKey(
       UInt32(kVK_Space),
       UInt32(optionKey),
       hotKeyID,
@@ -201,6 +249,10 @@ private final class SWAMacControlsCoordinator: NSObject {
       0,
       &hotKeyRef
     )
+    if hotKeyStatus != noErr {
+      NSLog("[SpeakWithAgents] Option-Space hotkey unavailable: another app may own it (%ld)", Int(hotKeyStatus))
+      hotKeyRef = nil
+    }
   }
 
   private func unregisterGlobalHotkey() {
@@ -222,27 +274,11 @@ private final class SWAMacControlsCoordinator: NSObject {
       isHotkeyPressed = true
       store?.isHoldingHotkey = true
       broadcast(name: "SWAHotkeyEvent", body: ["type": "down", "hotkey": "option+space", "state": "down"])
-      broadcast(name: "swaHotkeyEvent", body: ["type": "down", "hotkey": "option+space", "state": "down"])
     } else if kind == UInt32(kEventHotKeyReleased) {
       guard isHotkeyPressed else { return }
       isHotkeyPressed = false
       store?.isHoldingHotkey = false
       broadcast(name: "SWAHotkeyEvent", body: ["type": "up", "hotkey": "option+space", "state": "up"])
-      broadcast(name: "swaHotkeyEvent", body: ["type": "up", "hotkey": "option+space", "state": "up"])
-    }
-  }
-
-  private func installLocalShortcuts() {
-    guard localMonitor == nil else { return }
-    localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
-      let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-      if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "o" {
-        Task { @MainActor in
-          SWAMacControlsCoordinator.shared.openMainWindow()
-        }
-        return nil
-      }
-      return event
     }
   }
 
@@ -322,7 +358,6 @@ open class SWAMacControlsBridge: RCTEventEmitter {
   public override func supportedEvents() -> [String]! {
     [
       "SWAHotkeyEvent",
-      "swaHotkeyEvent",
       "swaMenuAction",
     ]
   }
@@ -474,6 +509,27 @@ private struct SWAMenuBarPopoverView: View {
         .controlSize(.small)
       }
       .padding(.horizontal, 4)
+
+      Button {
+        store.onOpenSettings?()
+      } label: {
+        HStack {
+          Text("Gateway settings")
+            .font(.system(size: 12.5))
+            .foregroundColor(.white)
+          Spacer()
+          Text("⌘ ,")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.08))
+            .foregroundColor(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+      }
+      .buttonStyle(.plain)
 
       Button {
         store.onOpenWindow?()

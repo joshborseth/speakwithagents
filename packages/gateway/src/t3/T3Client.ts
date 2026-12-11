@@ -1,11 +1,29 @@
-import { existsSync, readFileSync } from "node:fs"
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem"
 import {
   AgentId,
   type AgentStatus,
   GatewayUnavailable,
   PendingQuestion
 } from "@swa/protocol"
-import { Context, Effect, Layer, PubSub, Ref, Stream } from "effect"
+import {
+  Clock,
+  Context,
+  Data,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  PubSub,
+  Random,
+  Ref,
+  Schedule,
+  Schema,
+  Semaphore,
+  Stream
+} from "effect"
+import { Sse } from "effect/encoding"
+import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
+import { Socket } from "effect/socket"
 
 export interface T3ProjectSummary {
   readonly projectId: string
@@ -24,6 +42,12 @@ export interface T3ThreadSummary {
   readonly settled: boolean
   readonly archived: boolean
   readonly parentThreadId: string | null
+  /**
+   * The thread's newest run (T3 `latestRunId`), when known. The router awaits exactly this run
+   * after starting a thread or answering it, so an older run settling (say, one interrupted by
+   * the user's next words) is never mistaken for the reply.
+   */
+  readonly latestRunId?: string | null | undefined
 }
 
 export interface T3MessageItem {
@@ -80,7 +104,7 @@ export class T3Client extends Context.Service<T3Client, {
     readonly limit?: number
   }) => Effect.Effect<ReadonlyArray<T3ThreadSummary>, GatewayUnavailable>
   readonly getThread: (threadId: AgentId) => Effect.Effect<T3ThreadSummary, GatewayUnavailable>
-  /** Oldest first (the newest `limit` messages). */
+  /** Oldest first (the newest `limit` messages), each with its full text. */
   readonly readThreadMessages: (
     threadId: AgentId,
     limit?: number
@@ -91,7 +115,14 @@ export class T3Client extends Context.Service<T3Client, {
     readonly message: string
     readonly modelSelection?: T3ModelSelection
     readonly runtimeMode?: T3RuntimeMode
+    /** Launch in a new T3 Scratch folder instead of `projectId` (no project, no codebase). */
+    readonly scratch?: boolean
   }) => Effect.Effect<AgentId, GatewayUnavailable>
+  /**
+   * `restart` means "interrupt it if busy, then send": T3's own restart when a turn is running,
+   * an interrupt followed by a queued turn when the thread is busy in a way T3 cannot restart
+   * (waiting on an approval or a sub-task), and a plain new turn when it is idle.
+   */
   readonly sendMessage: (args: {
     readonly threadId: AgentId
     readonly message: string
@@ -121,36 +152,212 @@ export class T3Client extends Context.Service<T3Client, {
   readonly milestones: Stream.Stream<T3MilestoneEvent, GatewayUnavailable>
 }>()("swa/T3Client") {}
 
-const STATELESS_MCP_VERSION = "2026-07-28"
-const LEGACY_MCP_VERSION = "2025-06-18"
-const RUNNING_STATUSES = new Set(["preparing", "queued", "starting", "running"])
+// ---------------------------------------------------------------------------------------------
+// Errors. Internal failures are typed; the service surface reports them as GatewayUnavailable
+// with a reason that keeps the operation, the T3 error code and the message.
+// ---------------------------------------------------------------------------------------------
 
-async function* readSseOrJson(res: Response): AsyncGenerator<any> {
-  const ct = res.headers.get("content-type") ?? ""
-  if (!ct.includes("text/event-stream")) {
-    const body = await res.text()
-    if (body.trim()) yield JSON.parse(body)
-    return
-  }
-  const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader()
-  let buf = ""
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buf += value
-    let idx: number
-    while ((idx = buf.search(/\r?\n\r?\n/)) >= 0) {
-      const block = buf.slice(0, idx)
-      buf = buf.slice(idx).replace(/^\r?\n\r?\n/, "")
-      const data = block
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trimStart())
-        .join("\n")
-      if (data) yield JSON.parse(data)
-    }
+/** HTTP / WebSocket transport failure talking to T3. */
+export class T3TransportError extends Data.TaggedError("T3TransportError")<{
+  readonly operation: string
+  readonly reason: string
+  readonly status?: number
+}> {}
+
+/** T3 answered with a tool or RPC failure (`OrchestratorMcpFailure` and friends). */
+export class T3ToolError extends Data.TaggedError("T3ToolError")<{
+  readonly tool: string
+  readonly code: string
+  readonly message: string
+}> {}
+
+/** A T3 payload did not match the shape this client expects. */
+export class T3DecodeError extends Data.TaggedError("T3DecodeError")<{
+  readonly operation: string
+  readonly issue: string
+}> {}
+
+export type T3Error = T3TransportError | T3ToolError | T3DecodeError
+
+export const t3ErrorReason = (e: T3Error): string => {
+  switch (e._tag) {
+    case "T3TransportError":
+      return `T3 ${e.operation}: ${e.reason}${e.status === undefined ? "" : ` (HTTP ${e.status})`}`
+    case "T3ToolError":
+      return `T3 ${e.tool} failed (${e.code}): ${e.message}`
+    case "T3DecodeError":
+      return `T3 ${e.operation} returned an unexpected payload: ${e.issue}`
   }
 }
+
+const toUnavailable = (e: T3Error) => new GatewayUnavailable({ reason: t3ErrorReason(e) })
+
+// ---------------------------------------------------------------------------------------------
+// T3 wire shapes (only the fields this client reads; extra fields are ignored). Taken from the
+// running server's tools/list output schemas and the recorded payloads.
+// ---------------------------------------------------------------------------------------------
+
+const NullableString = Schema.optional(Schema.NullOr(Schema.String))
+
+const ProjectListOut = Schema.Struct({
+  projects: Schema.Array(Schema.Struct({
+    id: Schema.String,
+    title: Schema.String,
+    workspaceRoot: Schema.String
+  }))
+})
+
+const ProjectCreateOut = Schema.Struct({ id: Schema.String })
+
+const ThreadListItem = Schema.Struct({
+  threadId: Schema.String,
+  projectId: Schema.String,
+  title: Schema.String,
+  status: Schema.String,
+  settled: Schema.Boolean,
+  waitingForInput: Schema.optional(Schema.NullOr(Schema.Boolean)),
+  parentThreadId: NullableString,
+  latestRunId: NullableString,
+  updatedAt: Schema.String
+})
+
+const ThreadListOut = Schema.Struct({ threads: Schema.Array(ThreadListItem) })
+
+const ThreadReadThread = Schema.Struct({
+  threadId: Schema.String,
+  projectId: Schema.String,
+  title: Schema.String,
+  status: Schema.String,
+  settled: Schema.Boolean,
+  archived: Schema.Boolean,
+  parentThreadId: NullableString,
+  pendingRequestCount: Schema.Number,
+  pendingQuestionRequestIds: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  latestRunId: NullableString,
+  activeRunId: NullableString,
+  updatedAt: Schema.String
+})
+
+const TimelineItem = Schema.Struct({
+  itemId: Schema.String,
+  type: Schema.String,
+  runId: NullableString,
+  text: NullableString,
+  updatedAt: Schema.String
+})
+
+const ThreadReadOut = Schema.Struct({
+  thread: ThreadReadThread,
+  items: Schema.Array(TimelineItem)
+})
+
+const ThreadLaunchOut = Schema.Struct({ threadId: Schema.String, runId: NullableString })
+
+const ThreadSendOut = Schema.Struct({ runId: Schema.String, status: Schema.String, delivery: Schema.String })
+
+const ThreadWaitOut = Schema.Struct({ status: Schema.String, timedOut: Schema.Boolean, runId: NullableString })
+
+const ThreadInterruptOut = Schema.Struct({ status: Schema.String, runId: NullableString })
+
+const PendingListOut = Schema.Struct({ requestIds: Schema.Array(Schema.String) })
+
+const QuestionOption = Schema.Struct({
+  label: Schema.String,
+  value: Schema.optional(Schema.String)
+})
+
+const UserInputQuestion = Schema.Struct({
+  id: Schema.String,
+  header: Schema.optional(Schema.String),
+  question: Schema.String,
+  options: Schema.Array(QuestionOption),
+  multiSelect: Schema.optional(Schema.Boolean),
+  allowCustomAnswer: Schema.optional(Schema.Boolean)
+})
+
+const PendingReadOut = Schema.Struct({
+  requestId: Schema.String,
+  questions: Schema.Array(UserInputQuestion)
+})
+
+const Ignored = Schema.Unknown
+
+const JsonRpcMessage = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+  method: Schema.optional(Schema.String),
+  params: Schema.optional(Schema.Unknown),
+  result: Schema.optional(Schema.Unknown),
+  error: Schema.optional(Schema.Struct({ code: Schema.Number, message: Schema.String }))
+})
+type JsonRpcMessage = typeof JsonRpcMessage.Type
+
+const ToolCallResult = Schema.Struct({
+  isError: Schema.optional(Schema.Boolean),
+  structuredContent: Schema.optional(Schema.Unknown),
+  content: Schema.optional(Schema.Array(Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) })))
+})
+
+const ToolFailureText = Schema.fromJsonString(Schema.Struct({
+  code: Schema.String,
+  message: Schema.String
+}))
+
+const EventNotificationParams = Schema.Struct({
+  eventId: Schema.optional(Schema.String),
+  cursor: Schema.optional(Schema.String),
+  data: Schema.optional(Schema.Unknown)
+})
+
+const MilestoneData = Schema.Struct({
+  type: Schema.String,
+  threadId: Schema.NullOr(Schema.String),
+  occurredAt: Schema.optional(Schema.String),
+  runId: Schema.optional(Schema.String),
+  outcome: Schema.optional(Schema.String),
+  requestId: Schema.optional(Schema.String),
+  kind: Schema.optional(Schema.String)
+})
+
+const WsTicket = Schema.Struct({ ticket: Schema.String })
+
+const WsMessage = Schema.Struct({
+  _tag: Schema.String,
+  requestId: Schema.optional(Schema.Union([Schema.String, Schema.Number])),
+  exit: Schema.optional(Schema.Struct({ _tag: Schema.String }))
+})
+
+const decodeWith = <S extends Schema.Top & { readonly DecodingServices: never }>(schema: S, operation: string) => {
+  const decode = Schema.decodeUnknownEffect(schema)
+  return (input: unknown): Effect.Effect<S["Type"], T3DecodeError> =>
+    decode(input).pipe(Effect.mapError((e) => new T3DecodeError({ operation, issue: e.message })))
+}
+
+const parseJson = (operation: string) => decodeWith(Schema.fromJsonString(Schema.Unknown), operation)
+
+// ---------------------------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------------------------
+
+const STATELESS_MCP_VERSION = "2026-07-28"
+const LEGACY_MCP_VERSION = "2025-06-18"
+const CLIENT_INFO = { name: "speakwithagents-gateway", version: "0.1.0" } as const
+const RUNNING_STATUSES = new Set(["preparing", "queued", "starting", "running"])
+/** T3's `t3_thread_wait` cap per call. */
+const MAX_WAIT_SLICE_MS = 45_000
+/** T3's `t3_thread_read` cap; the default is 500 characters, which cuts replies off. */
+const MAX_CHARS_PER_ITEM = 20_000
+const MAX_INTERRUPT_REASON = 2_000
+/** Heartbeats arrive every 15 s; a stream silent for this long is treated as dead. */
+const STREAM_IDLE_TIMEOUT = "45 seconds"
+/** A cursor from no T3 boot: T3 then replays the milestones it still keeps (bounded by maxAgeMs). */
+const BOOTSTRAP_CURSOR = "swa-bootstrap.0"
+const BOOTSTRAP_MAX_AGE_MS = 12 * 60 * 60 * 1000
+const PROJECT_CACHE_MS = 60_000
+const SEEN_EVENT_IDS = 1_000
+
+export const PLACEHOLDER_SUMMARY = "Waiting for your input"
+/** The request id of an approval whose real id this gateway never saw. */
+export const UNKNOWN_REQUEST_ID = "pending"
 
 /** Maps a T3 thread status onto the app's five states. */
 export const mapT3Status = (raw: string | undefined, hasPending: boolean): AgentStatus => {
@@ -171,8 +378,66 @@ export const mapT3Status = (raw: string | undefined, hasPending: boolean): Agent
   }
 }
 
-const parseTime = (raw: unknown): number =>
-  typeof raw === "string" ? Date.parse(raw) || Date.now() : Number(raw ?? Date.now())
+const parseTime = (raw: string, fallbackMs: number): number => {
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : fallbackMs
+}
+
+/** A random v4 UUID from Effect's `Random`, so tests can seed it. */
+export const randomUuid: Effect.Effect<string> = Effect.map(
+  Effect.all(Array.from({ length: 16 }, () => Random.nextIntBetween(0, 255))),
+  (bytes) => {
+    const b = [...bytes]
+    b[6] = (b[6]! & 0x0f) | 0x40
+    b[8] = (b[8]! & 0x3f) | 0x80
+    const h = b.map((x) => x.toString(16).padStart(2, "0")).join("")
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+  }
+)
+
+const normalizeAnswer = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim()
+
+type Question = typeof UserInputQuestion.Type
+
+/**
+ * T3 answers are keyed by question id; a choice answer is the option's `value` (or its label when
+ * it has none), a multi-select answer is a list. A spoken answer that names an option picks it;
+ * anything else is sent as the user's own words.
+ */
+export const answerForQuestion = (question: Question, spoken: string): string | ReadonlyArray<string> => {
+  const said = normalizeAnswer(spoken)
+  const matches = question.options.filter((o) => {
+    const label = normalizeAnswer(o.label)
+    return label.length > 0 && (said === label || new RegExp(`\\b${label.replace(/ /g, "\\s+")}\\b`).test(said))
+  })
+  const pick = (o: (typeof matches)[number]) => o.value ?? o.label.trim()
+  if (question.multiSelect) return matches.length > 0 ? matches.map(pick) : [spoken.trim()]
+  if (matches.length === 1) return pick(matches[0]!)
+  // The longest matching label wins ("weekly forecast" over "weekly").
+  if (matches.length > 1) {
+    return pick([...matches].sort((a, b) => b.label.length - a.label.length)[0]!)
+  }
+  return spoken.trim()
+}
+
+const questionToPending = (requestId: string, questions: ReadonlyArray<Question>): PendingQuestion | null => {
+  const first = questions[0]
+  if (!first) return null
+  return new PendingQuestion({
+    requestId,
+    kind: "user_input",
+    summary: first.question || first.header || PLACEHOLDER_SUMMARY,
+    options: first.options.map((o) => o.label)
+  })
+}
+
+/** T3 refuses `restart` on a thread with no running turn with this message. */
+const isNoSteerableRun = (e: T3Error) =>
+  e._tag === "T3ToolError" && e.code === "thread_not_sendable" && /no running turn|Send with mode/i.test(e.message)
+
+// ---------------------------------------------------------------------------------------------
+// Live client
+// ---------------------------------------------------------------------------------------------
 
 export interface LiveT3Options {
   readonly origin: string
@@ -180,504 +445,764 @@ export interface LiveT3Options {
   readonly wsBearerFile: string
 }
 
+interface Tokens {
+  readonly mcp: string
+  readonly ws: string
+}
+
+interface PendingState {
+  /** threadId -> the pending request this gateway knows about. */
+  readonly byThread: ReadonlyMap<string, PendingQuestion>
+  /** Recently resolved request ids, newest last (guards against out-of-order replays). */
+  readonly resolved: ReadonlyArray<string>
+}
+
+/**
+ * Builds the live T3 Code client:
+ * - tools over MCP Streamable HTTP (session protocol 2025-06-18; re-initialized when T3 restarts);
+ * - live milestones over SEP-3415 `events/stream` (stateless protocol 2026-07-28), one stream per
+ *   milestone type, resumed from the last cursor with capped exponential backoff;
+ * - permission approvals over T3's WebSocket RPC (`orchestration.dispatchCommand`), which MCP
+ *   cannot answer.
+ * Token files are re-read on every reconnect and after a 401, so rotated tokens are picked up.
+ */
+export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options: LiveT3Options) {
+  const fs = yield* FileSystem.FileSystem
+  const http = yield* HttpClient.HttpClient
+  const wsConstructor = yield* Socket.WebSocketConstructor
+  const endpoint = new URL("/mcp", options.origin).href
+
+  const readToken = (file: string) =>
+    fs.readFileString(file).pipe(
+      Effect.map((s) => s.trim()),
+      Effect.mapError((e) => new T3TransportError({ operation: "read token", reason: `${file}: ${e.message}` }))
+    )
+  const loadTokens = Effect.gen(function*() {
+    const mcp = yield* readToken(options.mcpTokenFile)
+    const ws = yield* readToken(options.wsBearerFile).pipe(Effect.orElseSucceed(() => mcp))
+    return { mcp, ws } satisfies Tokens
+  })
+
+  if (!(yield* fs.exists(options.mcpTokenFile).pipe(Effect.orElseSucceed(() => false)))) {
+    return yield* new GatewayUnavailable({
+      reason:
+        `T3 MCP token file not found at ${options.mcpTokenFile}. Run with --demo or configure T3_MCP_TOKEN_FILE.`
+    })
+  }
+  const tokensRef = yield* Ref.make<Tokens>(yield* loadTokens.pipe(Effect.mapError(toUnavailable)))
+  const reloadTokens = loadTokens.pipe(
+    Effect.flatMap((t) => Ref.set(tokensRef, t)),
+    Effect.tapError((e) => Effect.logWarning(`[t3] ${t3ErrorReason(e)}`)),
+    Effect.ignore
+  )
+
+  const sessionRef = yield* Ref.make<Option.Option<string>>(Option.none())
+  const connectLock = yield* Semaphore.make(1)
+  const nextIdRef = yield* Ref.make(1)
+  const nextId = Ref.getAndUpdate(nextIdRef, (n) => n + 1)
+
+  const post = (operation: string, body: unknown, headers: Record<string, string>) =>
+    Effect.gen(function*() {
+      const { mcp } = yield* Ref.get(tokensRef)
+      return yield* http.execute(
+        HttpClientRequest.post(endpoint).pipe(
+          HttpClientRequest.setHeaders({
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${mcp}`,
+            ...headers
+          }),
+          HttpClientRequest.bodyJsonUnsafe(body)
+        )
+      ).pipe(Effect.mapError((e) => new T3TransportError({ operation, reason: e.message })))
+    })
+
+  /** The JSON-RPC messages in a response body, whether it is plain JSON or an SSE stream. */
+  const responseMessages = (
+    operation: string,
+    res: HttpClientResponse.HttpClientResponse
+  ): Stream.Stream<JsonRpcMessage, T3Error> => {
+    const decodeMessage = (raw: string) =>
+      parseJson(operation)(raw).pipe(Effect.flatMap(decodeWith(JsonRpcMessage, operation)))
+    const contentType = res.headers["content-type"] ?? ""
+    if (!contentType.includes("text/event-stream")) {
+      return Stream.fromEffect(
+        res.text.pipe(Effect.mapError((e) => new T3TransportError({ operation, reason: e.message })))
+      ).pipe(
+        Stream.filter((body) => body.trim().length > 0),
+        Stream.mapEffect(decodeMessage)
+      )
+    }
+    return res.stream.pipe(
+      Stream.decodeText,
+      Stream.pipeThroughChannel(Sse.decode()),
+      Stream.mapError((e) =>
+        new T3TransportError({ operation, reason: "message" in e ? String(e.message) : `SSE ${e._tag}` })
+      ),
+      Stream.filter((event) => event.data.trim().length > 0),
+      Stream.mapEffect((event) => decodeMessage(event.data))
+    )
+  }
+
+  const statusError = (operation: string, res: HttpClientResponse.HttpClientResponse) =>
+    res.text.pipe(
+      Effect.orElseSucceed(() => ""),
+      Effect.flatMap((body) =>
+        Effect.fail(
+          new T3TransportError({ operation, reason: body.slice(0, 300) || "request refused", status: res.status })
+        )
+      )
+    )
+
+  const initialize = Effect.scoped(
+    Effect.gen(function*() {
+      const id = yield* nextId
+      const res = yield* post("initialize", {
+        jsonrpc: "2.0",
+        id,
+        method: "initialize",
+        params: { protocolVersion: LEGACY_MCP_VERSION, capabilities: {}, clientInfo: CLIENT_INFO }
+      }, {})
+      if (res.status === 401 || res.status === 403) {
+        yield* reloadTokens
+        return yield* statusError("initialize", res)
+      }
+      if (res.status < 200 || res.status >= 300) return yield* statusError("initialize", res)
+      const sid = res.headers["mcp-session-id"]
+      yield* Stream.runDrain(responseMessages("initialize", res))
+      const sessionHeaders: Record<string, string> = sid
+        ? { "mcp-session-id": sid, "mcp-protocol-version": LEGACY_MCP_VERSION }
+        : {}
+      const ack = yield* post("initialized", { jsonrpc: "2.0", method: "notifications/initialized" }, sessionHeaders)
+      yield* ack.text.pipe(Effect.ignore)
+      return Option.fromNullishOr(sid)
+    })
+  )
+
+  /** Session headers, initializing the MCP session once (concurrent callers share it). */
+  const sessionHeaders = connectLock.withPermits(1)(
+    Effect.gen(function*() {
+      let sid = yield* Ref.get(sessionRef)
+      if (Option.isNone(sid)) {
+        sid = yield* initialize
+        yield* Ref.set(sessionRef, sid.pipe(Option.orElse(() => Option.some(""))))
+      }
+      return Option.match(sid, {
+        onNone: (): Record<string, string> => ({}),
+        onSome: (s): Record<string, string> =>
+          s ? { "mcp-session-id": s, "mcp-protocol-version": LEGACY_MCP_VERSION } : {}
+      })
+    })
+  )
+
+  class SessionLost extends Data.TaggedError("SessionLost")<{ readonly status: number }> {}
+
+  const callToolOnce = (name: string, args: Record<string, unknown>) =>
+    Effect.scoped(
+      Effect.gen(function*() {
+        const headers = yield* sessionHeaders
+        const id = yield* nextId
+        const res = yield* post(name, {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args }
+        }, headers)
+        // 404/400: T3 restarted and forgot the session. 401/403: the token was rotated.
+        if (res.status === 404 || res.status === 400 || res.status === 401 || res.status === 403) {
+          yield* res.text.pipe(Effect.ignore)
+          yield* Ref.set(sessionRef, Option.none())
+          if (res.status === 401 || res.status === 403) yield* reloadTokens
+          return yield* new SessionLost({ status: res.status })
+        }
+        if (res.status < 200 || res.status >= 300) return yield* statusError(name, res)
+        const reply = yield* responseMessages(name, res).pipe(
+          Stream.filter((m) => m.id === id),
+          Stream.runHead
+        )
+        if (Option.isNone(reply)) {
+          return yield* new T3TransportError({ operation: name, reason: "empty MCP response" })
+        }
+        const msg = reply.value
+        if (msg.error) {
+          return yield* new T3ToolError({ tool: name, code: String(msg.error.code), message: msg.error.message })
+        }
+        const result = yield* decodeWith(ToolCallResult, name)(msg.result ?? {})
+        const text = result.content?.find((c) => c.type === "text")?.text
+        if (result.isError) {
+          const failure = text === undefined
+            ? Option.none()
+            : yield* Schema.decodeUnknownEffect(ToolFailureText)(text).pipe(Effect.option)
+          return yield* Option.match(failure, {
+            onNone: () => new T3ToolError({ tool: name, code: "tool_error", message: text ?? "unknown error" }),
+            onSome: (f) => new T3ToolError({ tool: name, code: f.code, message: f.message })
+          })
+        }
+        if (result.structuredContent !== undefined) return result.structuredContent
+        // Tools without an output schema (t3_pending_request) may answer only with JSON text.
+        return text === undefined ? {} : yield* parseJson(name)(text)
+      })
+    )
+
+  /** Calls a T3 tool and decodes its structured result. Re-initializes the session once if lost. */
+  const callTool = <S extends Schema.Top & { readonly DecodingServices: never }>(
+    name: string,
+    args: Record<string, unknown>,
+    schema: S
+  ): Effect.Effect<S["Type"], T3Error> =>
+    callToolOnce(name, args).pipe(
+      Effect.catchTag("SessionLost", () => callToolOnce(name, args)),
+      Effect.catchTag("SessionLost", (e) =>
+        Effect.fail(new T3TransportError({ operation: name, reason: "MCP session refused twice", status: e.status }))),
+      Effect.flatMap(decodeWith(schema, name)),
+      Effect.withSpan("t3.callTool", { attributes: { tool: name } })
+    )
+
+  // ----- projects (names cached briefly; listing threads needs them every time) -----
+
+  const projectCacheRef = yield* Ref.make<{ readonly atMs: number; readonly projects: ReadonlyArray<T3ProjectSummary> }>(
+    { atMs: 0, projects: [] }
+  )
+  const fetchProjects = callTool("t3_project_list", { limit: 100 }, ProjectListOut).pipe(
+    Effect.map((out) => out.projects.map((p) => ({ projectId: p.id, name: p.title, path: p.workspaceRoot }))),
+    Effect.tap((projects) =>
+      Clock.currentTimeMillis.pipe(Effect.flatMap((atMs) => Ref.set(projectCacheRef, { atMs, projects })))
+    )
+  )
+  const projectNames = (needed: ReadonlyArray<string>) =>
+    Effect.gen(function*() {
+      const now = yield* Clock.currentTimeMillis
+      const cached = yield* Ref.get(projectCacheRef)
+      const fresh = now - cached.atMs < PROJECT_CACHE_MS &&
+        needed.every((id) => cached.projects.some((p) => p.projectId === id))
+      const projects = fresh ? cached.projects : yield* fetchProjects
+      return new Map(projects.map((p) => [p.projectId, p.name]))
+    })
+
+  // ----- pending requests (approvals are only ever named by needs_input milestones) -----
+
+  const pendingRef = yield* Ref.make<PendingState>({ byThread: new Map(), resolved: [] })
+
+  const rememberPending = (threadId: string, pending: PendingQuestion) =>
+    Ref.update(pendingRef, (s) =>
+      s.resolved.includes(pending.requestId) ? s : { ...s, byThread: new Map(s.byThread).set(threadId, pending) })
+
+  const forgetPending = (threadId: string, requestId: string | null) =>
+    Ref.update(pendingRef, (s) => {
+      const current = s.byThread.get(threadId)
+      const byThread = new Map(s.byThread)
+      if (current && (requestId === null || current.requestId === requestId)) byThread.delete(threadId)
+      const resolved = requestId === null ? s.resolved : [...s.resolved, requestId].slice(-SEEN_EVENT_IDS)
+      return { byThread, resolved }
+    })
+
+  const readQuestion = (threadId: string, requestId: string) =>
+    callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut).pipe(
+      Effect.map((q) => questionToPending(q.requestId, q.questions))
+    )
+
+  /** The pending request of a thread T3 reports as waiting for input. */
+  const resolvePending = (
+    threadId: AgentId,
+    waiting: boolean,
+    questionIds: ReadonlyArray<string> | undefined
+  ): Effect.Effect<PendingQuestion | null> =>
+    Effect.gen(function*() {
+      if (!waiting) {
+        yield* forgetPending(threadId, null)
+        return null
+      }
+      const cached = (yield* Ref.get(pendingRef)).byThread.get(threadId)
+      if (cached && cached.summary !== PLACEHOLDER_SUMMARY) return cached
+      const lookup = Effect.gen(function*() {
+        if (cached?.kind === "approval") return cached
+        const ids = questionIds ??
+          (yield* callTool("t3_pending_request", { action: "list", threadId }, PendingListOut)).requestIds
+        const questionId = cached?.kind === "user_input" ? cached.requestId : ids[0]
+        // No user-input request although T3 says it waits: an approval this gateway never saw.
+        if (questionId === undefined) return cached ?? null
+        return (yield* readQuestion(threadId, questionId)) ?? cached ?? null
+      })
+      const found = yield* lookup.pipe(
+        Effect.tapError((e) => Effect.logDebug(`[t3] pending request of ${threadId}: ${t3ErrorReason(e)}`)),
+        Effect.orElseSucceed(() => cached ?? null)
+      )
+      const pending = found ?? new PendingQuestion({
+        requestId: UNKNOWN_REQUEST_ID,
+        kind: "approval",
+        summary: PLACEHOLDER_SUMMARY,
+        options: []
+      })
+      yield* rememberPending(threadId, pending)
+      return pending
+    })
+
+  const summaryOf = (
+    t: {
+      readonly threadId: string
+      readonly projectId: string
+      readonly title: string
+      readonly status: string
+      readonly settled: boolean
+      readonly parentThreadId?: string | null | undefined
+      readonly latestRunId?: string | null | undefined
+      readonly activeRunId?: string | null | undefined
+      readonly updatedAt: string
+    },
+    extra: {
+      readonly projectName: string
+      readonly pending: PendingQuestion | null
+      readonly archived: boolean
+      readonly nowMs: number
+    }
+  ): T3ThreadSummary => ({
+    threadId: AgentId.make(t.threadId),
+    projectId: t.projectId,
+    projectName: extra.projectName,
+    title: t.title,
+    status: mapT3Status(t.status, extra.pending !== null),
+    pending: extra.pending,
+    updatedAtMs: parseTime(t.updatedAt, extra.nowMs),
+    settled: t.settled,
+    archived: extra.archived,
+    parentThreadId: t.parentThreadId ?? null,
+    latestRunId: t.activeRunId ?? t.latestRunId ?? null
+  })
+
+  // ----- live milestones -----
+
+  const milestonePubSub = yield* PubSub.unbounded<T3MilestoneEvent>()
+  const seenEventIdsRef = yield* Ref.make<ReadonlyArray<string>>([])
+  const startedAtMs = yield* Clock.currentTimeMillis
+
+  /** Applies one milestone: updates the pending cache, then publishes unless it is old news. */
+  const handleMilestone = (eventName: string, data: typeof MilestoneData.Type) =>
+    Effect.gen(function*() {
+      if (data.threadId === null) return
+      const threadId = AgentId.make(data.threadId)
+      // Replayed on the first connection (bootstrap): it happened before this gateway started,
+      // so it only refreshes the pending cache and is not announced again.
+      const catchUp = data.occurredAt !== undefined && parseTime(data.occurredAt, startedAtMs) < startedAtMs
+      if (eventName === "thread.needs_input") {
+        const requestId = data.requestId ?? ""
+        const kind = data.kind === "approval" ? "approval" : "user_input"
+        if ((yield* Ref.get(pendingRef)).resolved.includes(requestId)) return
+        yield* rememberPending(threadId, new PendingQuestion({ requestId, kind, summary: PLACEHOLDER_SUMMARY, options: [] }))
+        if (!catchUp) yield* PubSub.publish(milestonePubSub, { _tag: "NeedsInput", threadId, requestId, kind })
+      } else if (eventName === "thread.input_resolved") {
+        const requestId = data.requestId ?? ""
+        yield* forgetPending(threadId, requestId)
+        if (!catchUp) yield* PubSub.publish(milestonePubSub, { _tag: "InputResolved", threadId, requestId })
+      } else if (eventName === "thread.run_settled" && !catchUp) {
+        yield* PubSub.publish(milestonePubSub, {
+          _tag: "RunSettled",
+          threadId,
+          runId: data.runId ?? "",
+          outcome: data.outcome ?? "completed"
+        })
+      }
+    })
+
+  class StreamEnded extends Data.TaggedError("StreamEnded")<{ readonly reason: string }> {}
+
+  /**
+   * One `events/stream` connection. Succeeds when an established stream ends (T3 closed it,
+   * restarted, or went silent); fails only when it could not be established, so the caller's
+   * backoff grows only across consecutive failed connects.
+   */
+  const streamOnce = (
+    eventName: string,
+    cursorRef: Ref.Ref<string | null>,
+    maxAgeMs: number | undefined
+  ) =>
+    Effect.scoped(
+      Effect.gen(function*() {
+        yield* reloadTokens
+        const cursor = yield* Ref.get(cursorRef)
+        const id = yield* nextId
+        const res = yield* post(`events/stream ${eventName}`, {
+          jsonrpc: "2.0",
+          id,
+          method: "events/stream",
+          params: {
+            name: eventName,
+            arguments: {},
+            cursor,
+            heartbeatMs: 15_000,
+            ...(maxAgeMs === undefined ? {} : { maxAgeMs }),
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": STATELESS_MCP_VERSION,
+              "io.modelcontextprotocol/clientInfo": CLIENT_INFO,
+              "io.modelcontextprotocol/clientCapabilities": {}
+            }
+          }
+        }, {
+          "mcp-protocol-version": STATELESS_MCP_VERSION,
+          "mcp-method": "events/stream",
+          "mcp-name": eventName
+        })
+        if (res.status < 200 || res.status >= 300) return yield* statusError(`events/stream ${eventName}`, res)
+        const established = yield* Ref.make(false)
+        const ended = yield* responseMessages(`events/stream ${eventName}`, res).pipe(
+          Stream.timeout(STREAM_IDLE_TIMEOUT),
+          Stream.runForEach((msg) =>
+            Effect.gen(function*() {
+              if (msg.error) {
+                return yield* new T3ToolError({
+                  tool: `events/stream ${eventName}`,
+                  code: String(msg.error.code),
+                  message: msg.error.message
+                })
+              }
+              if (!msg.method) return
+              yield* Ref.set(established, true)
+              const params = yield* decodeWith(EventNotificationParams, `events/stream ${eventName}`)(msg.params ?? {})
+              if (params.cursor !== undefined) yield* Ref.set(cursorRef, params.cursor)
+              if (msg.method === "notifications/events/terminated" || msg.method === "notifications/events/error") {
+                return yield* new StreamEnded({ reason: msg.method })
+              }
+              if (msg.method !== "notifications/events/event") return
+              if (params.eventId !== undefined) {
+                const seen = yield* Ref.get(seenEventIdsRef)
+                if (seen.includes(params.eventId)) return
+                yield* Ref.set(seenEventIdsRef, [...seen, params.eventId].slice(-SEEN_EVENT_IDS))
+              }
+              const data = yield* Schema.decodeUnknownEffect(MilestoneData)(params.data).pipe(Effect.option)
+              if (Option.isNone(data)) {
+                // Not silent: the payload is logged so a T3 change is visible, and the cursor moved on.
+                return yield* Effect.logWarning(
+                  `[t3] ${eventName}: undecodable milestone ${JSON.stringify(params.data).slice(0, 400)}`
+                )
+              }
+              yield* handleMilestone(eventName, data.value)
+            })
+          ),
+          Effect.as("closed by T3"),
+          Effect.catchTag("StreamEnded", (e) => Effect.succeed(e.reason)),
+          Effect.catch((e) =>
+            Ref.get(established).pipe(
+              Effect.flatMap((ok) => (ok ? Effect.succeed(t3ErrorReason(e)) : Effect.fail(e)))
+            )
+          )
+        )
+        yield* Effect.logDebug(`[t3] ${eventName} stream ended (${ended}); reconnecting`)
+      })
+    )
+
+  const reconnectBackoff = Schedule.min([Schedule.exponential("500 millis", 2), Schedule.spaced("20 seconds")])
+
+  const runEventStream = (eventName: string, bootstrap: boolean) =>
+    Effect.gen(function*() {
+      const cursorRef = yield* Ref.make<string | null>(bootstrap ? BOOTSTRAP_CURSOR : null)
+      const firstRef = yield* Ref.make(true)
+      const connect = Effect.gen(function*() {
+        // Only the first bootstrap connection asks for history; reconnects resume from the cursor.
+        const first = yield* Ref.getAndSet(firstRef, false)
+        yield* streamOnce(eventName, cursorRef, bootstrap && first ? BOOTSTRAP_MAX_AGE_MS : undefined)
+      })
+      yield* connect.pipe(
+        Effect.tapError((e) => Effect.logDebug(`[t3] ${eventName} connect failed: ${t3ErrorReason(e)}`)),
+        Effect.retry(reconnectBackoff),
+        Effect.andThen(Effect.sleep("250 millis")),
+        Effect.forever
+      )
+    }).pipe(Effect.forkScoped)
+
+  yield* runEventStream("thread.run_settled", false)
+  yield* runEventStream("thread.needs_input", true)
+  yield* runEventStream("thread.input_resolved", true)
+
+  // ----- approvals over WebSocket RPC -----
+
+  const dispatchApproval = (threadId: string, requestId: string, decision: "accept" | "decline") =>
+    Effect.scoped(
+      Effect.gen(function*() {
+        const { ws: bearer } = yield* Ref.get(tokensRef)
+        const ticketRes = yield* http.execute(
+          HttpClientRequest.post(new URL("/api/auth/websocket-ticket/rpc", options.origin).href).pipe(
+            HttpClientRequest.bearerToken(bearer)
+          )
+        ).pipe(Effect.mapError((e) => new T3TransportError({ operation: "websocket ticket", reason: e.message })))
+        if (ticketRes.status === 401 || ticketRes.status === 403) yield* reloadTokens
+        if (ticketRes.status < 200 || ticketRes.status >= 300) return yield* statusError("websocket ticket", ticketRes)
+        const ticketJson = yield* ticketRes.json.pipe(
+          Effect.mapError((e) => new T3TransportError({ operation: "websocket ticket", reason: e.message }))
+        )
+        const { ticket } = yield* decodeWith(WsTicket, "websocket ticket")(ticketJson)
+        const wsUrl = new URL("/ws", options.origin.replace(/^http/, "ws"))
+        wsUrl.searchParams.set("orchestrationProtocol", "2")
+        wsUrl.searchParams.set("wsTicket", ticket)
+
+        const socket = yield* Socket.makeWebSocket(wsUrl.href, { openTimeout: "10 seconds" }).pipe(
+          Effect.provideService(Socket.WebSocketConstructor, wsConstructor)
+        )
+        const toTransport = (e: { readonly message: string }) =>
+          new T3TransportError({ operation: "approval websocket", reason: e.message })
+        const reader = yield* socket.reader.pipe(Effect.mapError(toTransport))
+        const writer = yield* socket.writer
+        const rpcId = "1"
+        yield* writer.write(JSON.stringify({
+          _tag: "Request",
+          id: rpcId,
+          tag: "orchestration.dispatchCommand",
+          payload: { type: "runtime-request.respond", commandId: yield* randomUuid, threadId, requestId, decision },
+          headers: []
+        })).pipe(Effect.mapError(toTransport))
+
+        const decoder = new TextDecoder()
+        const awaitExit: Effect.Effect<void, T3Error> = reader.pull.pipe(
+          Effect.mapError(toTransport),
+          Effect.flatMap((frames) =>
+            Effect.gen(function*() {
+              for (const frame of frames) {
+                const raw = typeof frame === "string" ? frame : decoder.decode(frame)
+                const json = yield* parseJson("approval websocket")(raw)
+                const list = Array.isArray(json) ? json : [json]
+                for (const item of list) {
+                  const m = yield* decodeWith(WsMessage, "approval websocket")(item)
+                  if (m._tag !== "Exit" || String(m.requestId) !== rpcId) continue
+                  if (m.exit?._tag === "Success") return true
+                  return yield* new T3ToolError({
+                    tool: "runtime-request.respond",
+                    code: "rpc_failure",
+                    message: JSON.stringify(item).slice(0, 500)
+                  })
+                }
+              }
+              return false
+            })
+          ),
+          Effect.flatMap((done) => (done ? Effect.void : awaitExit))
+        )
+        yield* awaitExit.pipe(
+          Effect.timeoutOrElse({
+            duration: "15 seconds",
+            orElse: () =>
+              Effect.fail(new T3TransportError({ operation: "approval websocket", reason: "no reply in 15 s" }))
+          })
+        )
+      })
+    )
+
+  // ----- sends -----
+
+  const send = (args: {
+    readonly threadId: AgentId
+    readonly message: string
+    readonly mode: "auto" | "queue" | "restart"
+    readonly freshContext?: boolean | undefined
+  }) =>
+    Effect.gen(function*() {
+      const out = yield* callTool("t3_thread_send", {
+        threadId: args.threadId,
+        message: args.message,
+        mode: args.mode,
+        ...(args.freshContext ? { freshContext: true } : {}),
+        clientRequestId: `swa-${yield* randomUuid}`
+      }, ThreadSendOut)
+      return { runId: out.runId }
+    })
+
+  const interrupt = (threadId: AgentId, reason: string) =>
+    callTool("t3_thread_interrupt", { threadId, reason: reason.slice(0, MAX_INTERRUPT_REASON) }, ThreadInterruptOut)
+
+  const service: T3Client["Service"] = {
+    listProjects: () => fetchProjects.pipe(Effect.mapError(toUnavailable)),
+
+    createProject: ({ title, workspaceRoot, defaultModelSelection }) =>
+      Effect.gen(function*() {
+        const out = yield* callTool("t3_project_create", {
+          title,
+          workspaceRoot,
+          createWorkspaceRootIfMissing: true,
+          defaultModelSelection
+        }, ProjectCreateOut)
+        // Older T3 builds ignored a default model on create; setting it again is harmless.
+        yield* callTool("t3_project_update", { projectId: out.id, defaultModelSelection }, Ignored)
+        yield* Ref.set(projectCacheRef, { atMs: 0, projects: [] })
+        return out.id
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    listThreads: (opts = {}) =>
+      Effect.gen(function*() {
+        const out = yield* callTool("t3_thread_list", {
+          ...(opts.projectId ? { projectId: opts.projectId } : { allProjects: true }),
+          ...(opts.titleContains ? { titleContains: opts.titleContains } : {}),
+          limit: opts.limit ?? 100
+        }, ThreadListOut)
+        const names = yield* projectNames(out.threads.map((t) => t.projectId))
+        const nowMs = yield* Clock.currentTimeMillis
+        return yield* Effect.forEach(out.threads, (t) =>
+          resolvePending(AgentId.make(t.threadId), t.waitingForInput === true, undefined).pipe(
+            Effect.map((pending) =>
+              summaryOf(t, { projectName: names.get(t.projectId) ?? "T3", pending, archived: false, nowMs })
+            )
+          ), { concurrency: 4 })
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    getThread: (threadId) =>
+      Effect.gen(function*() {
+        const out = yield* callTool("t3_thread_read", { threadId, limit: 1 }, ThreadReadOut)
+        const t = out.thread
+        const names = yield* projectNames([t.projectId])
+        const pending = yield* resolvePending(
+          AgentId.make(t.threadId),
+          t.pendingRequestCount > 0,
+          t.pendingQuestionRequestIds ?? undefined
+        )
+        return summaryOf(t, {
+          projectName: names.get(t.projectId) ?? "T3",
+          pending,
+          archived: t.archived,
+          nowMs: yield* Clock.currentTimeMillis
+        })
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    readThreadMessages: (threadId, limit = 12) =>
+      Effect.gen(function*() {
+        const out = yield* callTool("t3_thread_read", {
+          threadId,
+          view: "messages",
+          limit,
+          maxCharsPerItem: MAX_CHARS_PER_ITEM
+        }, ThreadReadOut)
+        const nowMs = yield* Clock.currentTimeMillis
+        return out.items
+          .filter((item) => item.type === "user_message" || item.type === "assistant_message")
+          .map((item): T3MessageItem => ({
+            id: item.itemId,
+            role: item.type === "user_message" ? "user" : "assistant",
+            text: item.text ?? "",
+            createdAtMs: parseTime(item.updatedAt, nowMs),
+            runId: item.runId ?? null
+          }))
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    launchThread: ({ projectId, title, message, modelSelection, runtimeMode, scratch }) =>
+      Effect.gen(function*() {
+        const out = yield* callTool("t3_thread_launch", {
+          ...(scratch ? { scratch: true } : { projectId }),
+          title,
+          ...(modelSelection ? { modelSelection } : {}),
+          ...(runtimeMode ? { runtimeMode } : {}),
+          interactionMode: "default",
+          message,
+          clientRequestId: `swa-${yield* randomUuid}`
+        }, ThreadLaunchOut)
+        return AgentId.make(out.threadId)
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    sendMessage: ({ threadId, message, mode, freshContext }) =>
+      Effect.gen(function*() {
+        if (mode === "queue" || freshContext) {
+          // T3 turns a fresh-context restart into a queued turn by itself.
+          return yield* send({ threadId, message, mode, freshContext })
+        }
+        return yield* send({ threadId, message, mode: "restart" }).pipe(
+          Effect.catchIf(isNoSteerableRun, () =>
+            // Nothing T3 can restart. If a turn is still active (waiting on an approval or a
+            // sub-task) stop it and queue behind it; otherwise just start a new turn.
+            interrupt(threadId, "Interrupted by a voice message").pipe(
+              Effect.map((r) => r.status === "interrupt_requested"),
+              Effect.catchTag("T3ToolError", (e) =>
+                e.code === "thread_not_interruptible" ? Effect.succeed(false) : Effect.fail(e)),
+              Effect.flatMap((wasBusy) => send({ threadId, message, mode: wasBusy ? "queue" : "auto" }))
+            ))
+        )
+      }).pipe(Effect.mapError(toUnavailable), Effect.withSpan("t3.sendMessage", { attributes: { mode } })),
+
+    waitForRun: ({ threadId, runId, timeoutMs }) =>
+      Effect.gen(function*() {
+        const deadline = (yield* Clock.currentTimeMillis) + timeoutMs
+        while (true) {
+          const remaining = deadline - (yield* Clock.currentTimeMillis)
+          if (remaining <= 0) return { status: "running", timedOut: true }
+          const out = yield* callTool("t3_thread_wait", {
+            threadId,
+            ...(runId ? { runId } : {}),
+            timeoutMs: Math.max(1_000, Math.min(remaining, MAX_WAIT_SLICE_MS))
+          }, ThreadWaitOut)
+          if (!out.timedOut && !RUNNING_STATUSES.has(out.status)) return { status: out.status, timedOut: false }
+        }
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    interruptThread: (threadId, reason) => interrupt(threadId, reason).pipe(Effect.asVoid, Effect.mapError(toUnavailable)),
+
+    answerQuestion: ({ threadId, requestId, answer }) =>
+      Effect.gen(function*() {
+        const read = yield* callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut)
+        const answers = Object.fromEntries(read.questions.map((q) => [q.id, answerForQuestion(q, answer)]))
+        yield* callTool("t3_pending_request", { action: "respond", threadId, requestId, answers }, Ignored)
+        yield* forgetPending(threadId, requestId)
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    respondApproval: ({ threadId, requestId, decision }) =>
+      Effect.gen(function*() {
+        // The app may only have the placeholder; the needs_input milestone may have named it since.
+        const known = (yield* Ref.get(pendingRef)).byThread.get(threadId)
+        const id = requestId === UNKNOWN_REQUEST_ID && known?.kind === "approval" ? known.requestId : requestId
+        if (id === UNKNOWN_REQUEST_ID) {
+          return yield* new T3ToolError({
+            tool: "runtime-request.respond",
+            code: "unknown_request",
+            message:
+              "This approval started before the gateway was watching, so its request id is unknown. Approve it in T3."
+          })
+        }
+        yield* dispatchApproval(threadId, id, decision)
+        yield* forgetPending(threadId, id)
+      }).pipe(Effect.mapError(toUnavailable)),
+
+    milestones: Stream.fromPubSub(milestonePubSub)
+  }
+  return service
+})
+
+/** The live client with its platform services supplied by the caller (tests pass fakes). */
+export const LiveT3ClientLayerWith = (
+  options: LiveT3Options
+): Layer.Layer<T3Client, GatewayUnavailable, HttpClient.HttpClient | FileSystem.FileSystem | Socket.WebSocketConstructor> =>
+  Layer.effect(T3Client, makeLiveT3Client(options))
+
 /**
  * Live T3 Code client using verified MCP Streamable HTTP (tools + SEP-3415 events/stream)
  * plus T3 WebSocket RPC (`/ws`) for permission approvals (`runtime-request.respond`).
  */
 export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client, GatewayUnavailable> =>
-  Layer.effect(
-    T3Client,
-    Effect.gen(function*() {
-      if (!existsSync(options.mcpTokenFile)) {
-        return yield* Effect.fail(
-          new GatewayUnavailable({
-            reason: `T3 MCP token file not found at ${options.mcpTokenFile}. Run with --demo or configure T3_MCP_TOKEN_FILE.`
-          })
-        )
-      }
-      const mcpToken = readFileSync(options.mcpTokenFile, "utf8").trim()
-      const wsBearer = existsSync(options.wsBearerFile)
-        ? readFileSync(options.wsBearerFile, "utf8").trim()
-        : mcpToken
-
-      const endpoint = new URL("/mcp", options.origin).href
-      let sessionId: string | null = null
-      let connecting: Promise<void> | null = null
-      let nextId = 1
-
-      const headers = (extra: Record<string, string> = {}) => ({
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        authorization: `Bearer ${mcpToken}`,
-        ...extra
-      })
-
-      const connect = async () => {
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: headers(),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: nextId++,
-            method: "initialize",
-            params: {
-              protocolVersion: LEGACY_MCP_VERSION,
-              capabilities: {},
-              clientInfo: { name: "speakwithagents-gateway", version: "0.1.0" }
-            }
-          })
-        })
-        if (!res.ok) throw new Error(`T3 MCP initialize HTTP ${res.status}`)
-        const sid = res.headers.get("mcp-session-id")
-        for await (const _ of readSseOrJson(res)) {
-          // drain initialize body
-        }
-        await fetch(endpoint, {
-          method: "POST",
-          headers: headers(sid ? { "mcp-session-id": sid, "mcp-protocol-version": LEGACY_MCP_VERSION } : {}),
-          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
-        }).then((r) => r.body?.cancel())
-        sessionId = sid
-      }
-
-      const ensureConnected = async () => {
-        if (sessionId) return
-        connecting ??= connect().finally(() => {
-          connecting = null
-        })
-        await connecting
-      }
-
-      const callToolOnce = async <T>(name: string, args: Record<string, unknown>): Promise<T> => {
-        await ensureConnected()
-        const id = nextId++
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: headers(
-            sessionId ? { "mcp-session-id": sessionId, "mcp-protocol-version": LEGACY_MCP_VERSION } : {}
-          ),
-          body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
-        })
-        if (res.status === 404 || res.status === 400) {
-          // Session expired (T3 restarted): reconnect once.
-          await res.body?.cancel()
-          sessionId = null
-          throw new SessionLost()
-        }
-        if (!res.ok) throw new Error(`T3 tool ${name} HTTP ${res.status}`)
-        for await (const msg of readSseOrJson(res)) {
-          if (msg.id === id) {
-            if (msg.error) throw new Error(`${name}: ${JSON.stringify(msg.error)}`)
-            if (msg.result?.isError) {
-              throw new Error(`${name} error: ${JSON.stringify(msg.result.structuredContent ?? msg.result.content)}`)
-            }
-            return (msg.result?.structuredContent ?? msg.result?.content) as T
-          }
-        }
-        throw new Error(`${name}: empty MCP response`)
-      }
-
-      const callTool = async <T = any>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
-        try {
-          return await callToolOnce<T>(name, args)
-        } catch (e) {
-          if (e instanceof SessionLost) return await callToolOnce<T>(name, args)
-          throw e
-        }
-      }
-
-      const dispatchWsApproval = async (threadId: string, requestId: string, decision: "accept" | "decline") => {
-        const ticketRes = await fetch(new URL("/api/auth/websocket-ticket/rpc", options.origin), {
-          method: "POST",
-          headers: { authorization: `Bearer ${wsBearer}` }
-        })
-        if (!ticketRes.ok) throw new Error(`T3 WS ticket HTTP ${ticketRes.status}`)
-        const { ticket } = (await ticketRes.json()) as { ticket: string }
-        const wsUrl = new URL("/ws", options.origin.replace(/^http/, "ws"))
-        wsUrl.searchParams.set("orchestrationProtocol", "2")
-        wsUrl.searchParams.set("wsTicket", ticket)
-
-        await new Promise<void>((resolve, reject) => {
-          const ws = new WebSocket(wsUrl.href)
-          const reqId = "1"
-          ws.onopen = () => {
-            ws.send(
-              JSON.stringify({
-                _tag: "Request",
-                id: reqId,
-                tag: "orchestration.dispatchCommand",
-                payload: {
-                  type: "runtime-request.respond",
-                  commandId: crypto.randomUUID(),
-                  threadId,
-                  requestId,
-                  decision
-                },
-                headers: []
-              })
-            )
-          }
-          ws.onmessage = (ev) => {
-            const parsed = JSON.parse(String(ev.data))
-            const list = Array.isArray(parsed) ? parsed : [parsed]
-            for (const m of list) {
-              if (m._tag === "Exit" && String(m.requestId) === reqId) {
-                ws.close()
-                if (m.exit?._tag === "Success") resolve()
-                else reject(new Error(`Approval failed: ${JSON.stringify(m.exit)}`))
-              }
-            }
-          }
-          ws.onerror = (err) => reject(new Error(String(err)))
-        })
-      }
-
-      const wrap = <A>(fn: () => Promise<A>) =>
-        Effect.tryPromise({
-          try: fn,
-          catch: (e) => new GatewayUnavailable({ reason: String(e) })
-        })
-
-      const milestonePubSub = yield* PubSub.unbounded<T3MilestoneEvent>()
-      const pendingByThread = new Map<string, PendingQuestion>()
-
-      const readQuestion = async (tid: string, reqId: string): Promise<PendingQuestion | null> => {
-        const q = await callTool<{
-          requestId?: string
-          questions?: Array<{
-            question?: string
-            header?: string
-            options?: Array<{ label?: string } | string>
-          }>
-        }>("t3_pending_request", { action: "read", threadId: tid, requestId: reqId })
-        const firstQ = q.questions?.[0]
-        if (!firstQ) return null
-        return new PendingQuestion({
-          requestId: String(q.requestId ?? reqId),
-          kind: "user_input",
-          summary: String(firstQ.question ?? firstQ.header ?? "Waiting for your input"),
-          options: Array.isArray(firstQ.options)
-            ? firstQ.options.map((o) => (typeof o === "string" ? o : String(o?.label ?? "")))
-            : []
-        })
-      }
-
-      /** Pending question for a thread T3 reports as waiting for input. */
-      const resolvePending = async (tid: AgentId, waiting: boolean): Promise<PendingQuestion | null> => {
-        if (!waiting) {
-          pendingByThread.delete(tid)
-          return null
-        }
-        const cached = pendingByThread.get(tid)
-        if (cached && cached.summary !== PLACEHOLDER_SUMMARY) return cached
-        let pending: PendingQuestion | null = null
-        try {
-          if (cached?.kind === "user_input") {
-            pending = await readQuestion(tid, cached.requestId)
-          } else if (!cached) {
-            const list = await callTool<{ requestIds?: Array<string> }>("t3_pending_request", {
-              action: "list",
-              threadId: tid
-            })
-            const reqId = list.requestIds?.[0]
-            if (reqId) pending = await readQuestion(tid, reqId)
-          }
-        } catch {
-          // fall through to the placeholder
-        }
-        pending ??= cached ?? new PendingQuestion({
-          requestId: "pending",
-          kind: "approval",
-          summary: PLACEHOLDER_SUMMARY,
-          options: []
-        })
-        pendingByThread.set(tid, pending)
-        return pending
-      }
-
-      const projectNames = async (): Promise<Map<string, string>> => {
-        const projects = await callTool<{ projects?: Array<any> }>("t3_project_list", { limit: 100 })
-        const map = new Map<string, string>()
-        for (const p of projects.projects ?? []) {
-          map.set(String(p.id ?? p.projectId), String(p.title ?? p.name ?? "Project"))
-        }
-        return map
-      }
-
-      const toSummary = async (
-        t: any,
-        projMap: Map<string, string>,
-        waiting: boolean
-      ): Promise<T3ThreadSummary> => {
-        const tid = AgentId.make(String(t.threadId ?? t.id))
-        const pending = await resolvePending(tid, waiting)
-        const pid = String(t.projectId ?? "")
-        return {
-          threadId: tid,
-          projectId: pid,
-          projectName: projMap.get(pid) ?? "T3",
-          title: String(t.title ?? "Untitled thread"),
-          status: mapT3Status(t.status, pending !== null),
-          pending,
-          updatedAtMs: parseTime(t.updatedAt ?? t.updatedAtMs),
-          settled: Boolean(t.settled),
-          archived: Boolean(t.archived),
-          parentThreadId: t.parentThreadId ? String(t.parentThreadId) : null
-        }
-      }
-
-      // Background SEP-3415 event streams for live thread notifications. Each one reconnects
-      // (resuming from its last cursor) when T3 closes it or restarts.
-      const abort = new AbortController()
-      yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()))
-
-      const runEventStream = (eventName: string, cursorRef: { current: string | null }) =>
-        Effect.tryPromise({
-          try: async () => {
-            const res = await fetch(endpoint, {
-              method: "POST",
-              signal: abort.signal,
-              headers: headers({
-                "mcp-protocol-version": STATELESS_MCP_VERSION,
-                "mcp-method": "events/stream",
-                "mcp-name": eventName
-              }),
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: nextId++,
-                method: "events/stream",
-                params: {
-                  name: eventName,
-                  arguments: {},
-                  cursor: cursorRef.current,
-                  heartbeatMs: 15_000,
-                  _meta: {
-                    "io.modelcontextprotocol/protocolVersion": STATELESS_MCP_VERSION,
-                    "io.modelcontextprotocol/clientInfo": {
-                      name: "speakwithagents-gateway",
-                      version: "0.1.0"
-                    },
-                    "io.modelcontextprotocol/clientCapabilities": {}
-                  }
-                }
-              })
-            })
-            if (!res.ok) {
-              await res.body?.cancel()
-              cursorRef.current = null
-              throw new Error(`events/stream ${eventName} HTTP ${res.status}`)
-            }
-            for await (const msg of readSseOrJson(res)) {
-              const cursor = msg.params?.cursor ?? msg.cursor
-              if (typeof cursor === "string") cursorRef.current = cursor
-              if (msg.error) {
-                cursorRef.current = null
-                throw new Error(`events/stream ${eventName}: ${JSON.stringify(msg.error)}`)
-              }
-              if (msg.method !== "notifications/events/event") continue
-              const d = msg.params?.data
-              if (!d?.threadId) continue
-              const tid = AgentId.make(String(d.threadId))
-              if (eventName === "thread.needs_input") {
-                const kind = d.kind === "approval" ? "approval" : "user_input"
-                const requestId = String(d.requestId ?? "")
-                pendingByThread.set(
-                  tid,
-                  new PendingQuestion({ requestId, kind, summary: PLACEHOLDER_SUMMARY, options: [] })
-                )
-                PubSub.publishUnsafe(milestonePubSub, { _tag: "NeedsInput", threadId: tid, requestId, kind })
-              } else if (eventName === "thread.input_resolved") {
-                pendingByThread.delete(tid)
-                PubSub.publishUnsafe(milestonePubSub, {
-                  _tag: "InputResolved",
-                  threadId: tid,
-                  requestId: String(d.requestId ?? "")
-                })
-              } else if (eventName === "thread.run_settled") {
-                PubSub.publishUnsafe(milestonePubSub, {
-                  _tag: "RunSettled",
-                  threadId: tid,
-                  runId: String(d.runId ?? ""),
-                  outcome: String(d.outcome ?? "completed")
-                })
-              }
-            }
-          },
-          catch: (e) => new GatewayUnavailable({ reason: String(e) })
-        }).pipe(
-          Effect.tapError((e) => Effect.logDebug(`[t3] ${eventName} stream dropped: ${e.reason}`)),
-          Effect.ignore,
-          Effect.andThen(Effect.sleep("2 seconds")),
-          Effect.forever,
-          Effect.forkScoped
-        )
-
-      for (const name of ["thread.run_settled", "thread.needs_input", "thread.input_resolved"]) {
-        yield* runEventStream(name, { current: null })
-      }
-
-      return {
-        listProjects: () =>
-          wrap(async () => {
-            const out = await callTool<{ projects?: Array<any> }>("t3_project_list", { limit: 100 })
-            return (out.projects ?? []).map((p) => ({
-              projectId: String(p.id ?? p.projectId),
-              name: String(p.title ?? p.name ?? "Project"),
-              path: String(p.workspaceRoot ?? p.path ?? "")
-            }))
-          }),
-
-        createProject: ({ title, workspaceRoot, defaultModelSelection }) =>
-          wrap(async () => {
-            const out = await callTool<{ id?: string; projectId?: string }>("t3_project_create", {
-              title,
-              workspaceRoot,
-              createWorkspaceRootIfMissing: true
-            })
-            const projectId = String(out.id ?? out.projectId)
-            // T3 only takes a default model on update, not on create.
-            await callTool("t3_project_update", { projectId, defaultModelSelection })
-            return projectId
-          }),
-
-        listThreads: (opts = {}) =>
-          wrap(async () => {
-            const projMap = await projectNames()
-            const out = await callTool<{ threads?: Array<any> }>("t3_thread_list", {
-              ...(opts.projectId ? { projectId: opts.projectId } : { allProjects: true }),
-              ...(opts.titleContains ? { titleContains: opts.titleContains } : {}),
-              limit: opts.limit ?? 100
-            })
-            return Promise.all(
-              (out.threads ?? []).map((t) => toSummary(t, projMap, Boolean(t.waitingForInput)))
-            )
-          }),
-
-        getThread: (threadId) =>
-          wrap(async () => {
-            const projMap = await projectNames()
-            const out = await callTool<{ thread: any }>("t3_thread_read", { threadId, limit: 1 })
-            return toSummary(out.thread, projMap, Number(out.thread?.pendingRequestCount ?? 0) > 0)
-          }),
-
-        readThreadMessages: (threadId, limit = 12) =>
-          wrap(async () => {
-            const out = await callTool<{ items?: Array<any> }>("t3_thread_read", {
-              threadId,
-              view: "messages",
-              limit
-            })
-            return (out.items ?? []).map((item, idx) => ({
-              id: String(item.itemId ?? item.id ?? `msg-${idx}`),
-              role: item.type === "user_message" ? "user" as const : "assistant" as const,
-              text: String(item.text ?? ""),
-              createdAtMs: parseTime(item.updatedAt ?? item.createdAtMs),
-              runId: item.runId ? String(item.runId) : null
-            }))
-          }),
-
-        launchThread: ({ projectId, title, message, modelSelection, runtimeMode }) =>
-          wrap(async () => {
-            const out = await callTool<{ threadId: string }>("t3_thread_launch", {
-              projectId,
-              title,
-              ...(modelSelection ? { modelSelection } : {}),
-              ...(runtimeMode ? { runtimeMode } : {}),
-              interactionMode: "default",
-              message,
-              clientRequestId: `swa-${crypto.randomUUID()}`
-            })
-            return AgentId.make(out.threadId)
-          }),
-
-        sendMessage: ({ threadId, message, mode, freshContext }) =>
-          wrap(async () => {
-            const send = (m: string) =>
-              callTool<{ runId?: string }>("t3_thread_send", {
-                threadId,
-                message,
-                mode: m,
-                ...(freshContext ? { freshContext: true } : {}),
-                clientRequestId: `swa-${crypto.randomUUID()}`
-              })
-            let out: { runId?: string }
-            try {
-              out = await send(mode)
-            } catch (e) {
-              // T3 refuses "restart" when nothing is running; then just start a new turn.
-              if (mode !== "restart" || !/thread_not_sendable|no running turn/.test(String(e))) throw e
-              out = await send("auto")
-            }
-            return { runId: String(out.runId ?? "") }
-          }),
-
-        waitForRun: ({ threadId, runId, timeoutMs }) =>
-          wrap(async () => {
-            const deadline = Date.now() + timeoutMs
-            while (true) {
-              const remaining = deadline - Date.now()
-              if (remaining <= 0) return { status: "running", timedOut: true }
-              const out = await callTool<{ status?: string; timedOut?: boolean }>("t3_thread_wait", {
-                threadId,
-                ...(runId ? { runId } : {}),
-                timeoutMs: Math.max(1_000, Math.min(remaining, 45_000))
-              })
-              const status = String(out.status ?? "completed")
-              if (!out.timedOut && !RUNNING_STATUSES.has(status)) return { status, timedOut: false }
-            }
-          }),
-
-        interruptThread: (threadId, reason) =>
-          wrap(async () => {
-            await callTool("t3_thread_interrupt", { threadId, reason })
-          }),
-
-        answerQuestion: ({ threadId, requestId, answer }) =>
-          wrap(async () => {
-            const read = await callTool<{ questions?: Array<{ id: string }> }>("t3_pending_request", {
-              action: "read",
-              threadId,
-              requestId
-            })
-            const answers = Object.fromEntries(
-              (read.questions ?? [{ id: "q1" }]).map((q) => [q.id, answer])
-            )
-            await callTool("t3_pending_request", {
-              action: "respond",
-              threadId,
-              requestId,
-              answers
-            })
-          }),
-
-        respondApproval: ({ threadId, requestId, decision }) =>
-          wrap(() => dispatchWsApproval(threadId, requestId, decision)),
-
-        milestones: Stream.fromPubSub(milestonePubSub)
-      }
-    })
+  LiveT3ClientLayerWith(options).pipe(
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(BunFileSystem.layer),
+    Layer.provide(Socket.layerWebSocketConstructorGlobal)
   )
 
-class SessionLost extends Error {}
-
-const PLACEHOLDER_SUMMARY = "Waiting for your input"
+// ---------------------------------------------------------------------------------------------
+// Dry run
+// ---------------------------------------------------------------------------------------------
 
 /** The kinds of agent thread a dry run may still act on: throwaway smoke threads and the Host. */
 export const DRY_RUN_ALLOWED_TITLE_PREFIXES = ["SWA smoke", "[SpeakWithAgents Host]"] as const
+export const DRY_RUN_SMOKE_PREFIX = "SWA smoke"
+/** Must equal HostRouter's HOST_THREAD_TITLE / HOST_PROJECT_TITLE (a test checks). */
+export const DRY_RUN_HOST_THREAD_TITLE = "[SpeakWithAgents Host]"
+export const DRY_RUN_HOST_PROJECT_TITLE = "SpeakWithAgents Host"
+
+/** May a dry run act on a thread with this title? Smoke threads by prefix, the Host exactly. */
+export const dryRunAllowsTitle = (title: string): boolean =>
+  title.startsWith(DRY_RUN_SMOKE_PREFIX) || title === DRY_RUN_HOST_THREAD_TITLE
 
 /**
- * Wraps a T3Client so it only acts on smoke-test threads and the Host thread. Every other
- * send / interrupt / answer / approval / launch is logged and skipped. Turn on with
- * `SWA_DRY_RUN_ACTIONS=1` to exercise Host routing against real threads safely.
+ * Wraps a T3Client so it only acts on smoke-test threads (title starting "SWA smoke") and the
+ * Host thread (exact title). Every other send / interrupt / answer / approval / launch / project
+ * creation is logged and skipped. A thread whose title cannot be read is treated as real work.
+ * Smoke threads it launches go into a new T3 Scratch folder (never a real project checkout) and
+ * run in approval-required mode unless a mode is given. Turn on with `SWA_DRY_RUN_ACTIONS=1`.
  */
 export const DryRunT3ClientLayer = Layer.effect(
   T3Client,
   Effect.gen(function*() {
     const inner = yield* T3Client
-    const allowedTitle = (title: string) => DRY_RUN_ALLOWED_TITLE_PREFIXES.some((p) => title.startsWith(p))
     const allowed = (threadId: AgentId) =>
       inner.getThread(threadId).pipe(
-        Effect.map((t) => ({ ok: allowedTitle(t.title), title: t.title })),
+        Effect.map((t) => ({ ok: dryRunAllowsTitle(t.title) && t.parentThreadId === null, title: t.title })),
         Effect.orElseSucceed(() => ({ ok: false, title: "(unknown)" }))
       )
     const guard = <A>(
@@ -695,12 +1220,22 @@ export const DryRunT3ClientLayer = Layer.effect(
 
     return {
       ...inner,
-      launchThread: (args) =>
-        allowedTitle(args.title)
-          ? inner.launchThread(args)
-          : Effect.logWarning(`[dry-run] would launch thread "${args.title}"; skipped`).pipe(
-            Effect.as(AgentId.make(`dry-run-${crypto.randomUUID().slice(0, 8)}`))
+      createProject: (args) =>
+        args.title === DRY_RUN_HOST_PROJECT_TITLE
+          ? inner.createProject(args)
+          : Effect.logWarning(`[dry-run] would create project "${args.title}"; skipped`).pipe(
+            Effect.andThen(Effect.fail(new GatewayUnavailable({ reason: "dry run: project creation skipped" })))
           ),
+      launchThread: (args) => {
+        if (args.title === DRY_RUN_HOST_THREAD_TITLE) return inner.launchThread(args)
+        if (args.title.startsWith(DRY_RUN_SMOKE_PREFIX)) {
+          return inner.launchThread({ ...args, scratch: true, runtimeMode: args.runtimeMode ?? "approval-required" })
+        }
+        return Effect.logWarning(`[dry-run] would launch thread "${args.title}"; skipped`).pipe(
+          Effect.andThen(randomUuid),
+          Effect.map((id) => AgentId.make(`dry-run-${id.slice(0, 8)}`))
+        )
+      },
       sendMessage: (args) =>
         guard(args.threadId, `send (${args.mode}) "${args.message.slice(0, 80)}"`, inner.sendMessage(args), {
           runId: ""
@@ -715,7 +1250,22 @@ export const DryRunT3ClientLayer = Layer.effect(
   })
 )
 
+// ---------------------------------------------------------------------------------------------
+// Fake (demo mode and tests)
+// ---------------------------------------------------------------------------------------------
+
 const LIVE_FLAGS = { settled: false, archived: false, parentThreadId: null } as const
+
+/**
+ * Prompts that make the fake behave like a real agent would (used by the smoke scenarios, which
+ * send the same prompts to real throwaway threads): a tool call that needs approval, an
+ * AskUserQuestion, and a long task that keeps the thread busy until it is interrupted.
+ */
+export const FAKE_TRIGGERS = {
+  approval: /\b(?:Write|Bash) tool\b/i,
+  question: /\bAskUserQuestion\b/i,
+  busy: /\bnumbers 1 to \d{3,}\b/i
+} as const
 
 export const FakeT3ClientLayer = (
   environment: "personal" | "work" = "personal"
@@ -723,33 +1273,38 @@ export const FakeT3ClientLayer = (
   Layer.effect(
     T3Client,
     Effect.gen(function*() {
+      const now0 = yield* Clock.currentTimeMillis
+      const projectId0 = environment === "personal" ? "proj-personal" : "proj-work"
+      const projectName0 = environment === "personal" ? "Personal" : "Work"
       const seedThreads: Array<T3ThreadSummary> =
         environment === "personal"
           ? [
               {
                 threadId: AgentId.make("thread-heart"),
-                projectId: "proj-personal",
-                projectName: "Personal",
+                latestRunId: "run-h-1",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "Blog image pipeline",
                 status: "done",
                 pending: null,
-                updatedAtMs: Date.now() - 120_000,
+                updatedAtMs: now0 - 120_000,
                 ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-bella"),
-                projectId: "proj-personal",
-                projectName: "Personal",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "Recipe app onboarding",
                 status: "working",
                 pending: null,
-                updatedAtMs: Date.now() - 60_000,
+                updatedAtMs: now0 - 60_000,
                 ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-puck"),
-                projectId: "proj-personal",
-                projectName: "Personal",
+                latestRunId: "run-p-1",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "Home dashboard tiles",
                 status: "waiting",
                 pending: new PendingQuestion({
@@ -758,35 +1313,36 @@ export const FakeT3ClientLayer = (
                   summary: "Keep compact weather tile or expand weekly forecast?",
                   options: ["Compact", "Weekly forecast"]
                 }),
-                updatedAtMs: Date.now() - 15_000,
+                updatedAtMs: now0 - 15_000,
                 ...LIVE_FLAGS
               }
             ]
           : [
               {
                 threadId: AgentId.make("thread-michael"),
-                projectId: "proj-work",
-                projectName: "Work",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "Billing webhook fix",
                 status: "working",
                 pending: null,
-                updatedAtMs: Date.now() - 90_000,
+                updatedAtMs: now0 - 90_000,
                 ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-emma"),
-                projectId: "proj-work",
-                projectName: "Work",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "SSO login redirect",
                 status: "error",
                 pending: null,
-                updatedAtMs: Date.now() - 45_000,
+                updatedAtMs: now0 - 45_000,
                 ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-george"),
-                projectId: "proj-work",
-                projectName: "Work",
+                latestRunId: "run-g-1",
+                projectId: projectId0,
+                projectName: projectName0,
                 title: "Auth refactor",
                 status: "waiting",
                 pending: new PendingQuestion({
@@ -795,13 +1351,13 @@ export const FakeT3ClientLayer = (
                   summary: "Run session token migration on staging?",
                   options: ["Approve", "Decline"]
                 }),
-                updatedAtMs: Date.now() - 10_000,
+                updatedAtMs: now0 - 10_000,
                 ...LIVE_FLAGS
               }
             ]
 
-      const threadsRef = yield* Ref.make<Array<T3ThreadSummary>>(seedThreads)
-      const messagesRef = yield* Ref.make<Map<string, Array<T3MessageItem>>>(
+      const threadsRef = yield* Ref.make<ReadonlyArray<T3ThreadSummary>>(seedThreads)
+      const messagesRef = yield* Ref.make<ReadonlyMap<string, ReadonlyArray<T3MessageItem>>>(
         new Map([
           [
             "thread-george",
@@ -821,7 +1377,7 @@ export const FakeT3ClientLayer = (
                   "The token is now a signed payload instead of random hex. Existing sessions are rewritten lazily on first use so nobody gets logged out. The migration hasn't run on staging yet.",
                   "Modified: src/auth/session.ts, src/auth/token.ts, migrations/20261210_session_token.sql"
                 ].join("\n"),
-                createdAtMs: Date.now() - 20_000,
+                createdAtMs: now0 - 20_000,
                 runId: "run-g-1"
               }
             ]
@@ -833,7 +1389,7 @@ export const FakeT3ClientLayer = (
                 id: "m-h-1",
                 role: "assistant",
                 text: "The image pipeline is done. Thumbnails now generate in the background, and uploads are twice as fast. All nineteen pipeline tests are green and the worker queue drains cleanly under load.",
-                createdAtMs: Date.now() - 120_000,
+                createdAtMs: now0 - 120_000,
                 runId: "run-h-1"
               }
             ]
@@ -845,125 +1401,185 @@ export const FakeT3ClientLayer = (
                 id: "m-p-1",
                 role: "assistant",
                 text: "Quick decision on the home dashboard tiles: should I keep the compact weather tile or expand it to a seven-day forecast?",
-                createdAtMs: Date.now() - 15_000,
+                createdAtMs: now0 - 15_000,
                 runId: "run-p-1"
               }
             ]
           ]
         ])
       )
+      /** threadId -> the run that is still open (busy, or waiting on the user). */
+      const activeRunRef = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
       const pubsub = yield* PubSub.unbounded<T3MilestoneEvent>()
+      const shortId = Effect.map(randomUuid, (id) => id.slice(0, 8))
 
-      return {
-        listProjects: () =>
-          Effect.succeed([
-            {
-              projectId: environment === "personal" ? "proj-personal" : "proj-work",
-              name: environment === "personal" ? "Personal" : "Work",
-              path: "/workspace/demo"
-            }
-          ]),
+      const findThread = (threadId: AgentId) =>
+        Ref.get(threadsRef).pipe(
+          Effect.flatMap((list) => {
+            const found = list.find((t) => t.threadId === threadId)
+            return found
+              ? Effect.succeed(found)
+              : Effect.fail(new GatewayUnavailable({ reason: `T3 thread_not_found: Unknown thread ${threadId}` }))
+          })
+        )
+      const patchThread = (threadId: AgentId, patch: Partial<T3ThreadSummary>) =>
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          Ref.update(threadsRef, (list) =>
+            list.map((t) => (t.threadId === threadId ? { ...t, ...patch, updatedAtMs: now } : t))
+          ))
+      const appendMessage = (threadId: AgentId, role: "user" | "assistant", text: string, runId: string | null) =>
+        Effect.gen(function*() {
+          const now = yield* Clock.currentTimeMillis
+          const id = `${role === "user" ? "u" : "a"}-${yield* shortId}`
+          yield* Ref.update(messagesRef, (map) =>
+            new Map(map).set(threadId, [...(map.get(threadId) ?? []), { id, role, text, createdAtMs: now, runId }]))
+        })
+      const setActiveRun = (threadId: AgentId, runId: string | null) =>
+        Ref.update(activeRunRef, (m) => {
+          const next = new Map(m)
+          if (runId === null) next.delete(threadId)
+          else next.set(threadId, runId)
+          return next
+        })
+      const settle = (threadId: AgentId, runId: string, outcome: string, reply: string | null) =>
+        Effect.gen(function*() {
+          if (reply !== null) yield* appendMessage(threadId, "assistant", reply, runId)
+          yield* setActiveRun(threadId, null)
+          yield* patchThread(threadId, {
+            status: outcome === "completed" ? "done" : outcome === "failed" ? "error" : "idle",
+            pending: null
+          })
+          yield* PubSub.publish(pubsub, { _tag: "RunSettled", threadId, runId, outcome })
+        })
+      /** Like T3: a voice message to a busy thread interrupts the open run first. */
+      const interruptOpenRun = (threadId: AgentId) =>
+        Effect.gen(function*() {
+          const open = (yield* Ref.get(activeRunRef)).get(threadId)
+          const thread = yield* findThread(threadId)
+          if (open) {
+            if (thread.pending) yield* PubSub.publish(pubsub, { _tag: "InputResolved", threadId, requestId: thread.pending.requestId })
+            yield* settle(threadId, open, "interrupted", null)
+          } else if (thread.status === "working") {
+            yield* patchThread(threadId, { status: "idle" })
+          }
+        })
+      /** Runs one turn: the trigger prompts open an approval, a question, or a long task. */
+      const startTurn = (threadId: AgentId, message: string, runId: string) =>
+        Effect.gen(function*() {
+          yield* patchThread(threadId, { latestRunId: runId })
+          if (FAKE_TRIGGERS.approval.test(message)) {
+            const requestId = `req-${yield* shortId}`
+            yield* setActiveRun(threadId, runId)
+            yield* patchThread(threadId, {
+              status: "waiting",
+              pending: new PendingQuestion({
+                requestId,
+                kind: "approval",
+                summary: "Write a file in the workspace?",
+                options: ["Approve", "Decline"]
+              })
+            })
+            yield* PubSub.publish(pubsub, { _tag: "NeedsInput", threadId, requestId, kind: "approval" })
+          } else if (FAKE_TRIGGERS.question.test(message)) {
+            const requestId = `req-${yield* shortId}`
+            yield* setActiveRun(threadId, runId)
+            yield* patchThread(threadId, {
+              status: "waiting",
+              pending: new PendingQuestion({
+                requestId,
+                kind: "user_input",
+                summary: "Do you prefer red or blue?",
+                options: ["Red", "Blue"]
+              })
+            })
+            yield* PubSub.publish(pubsub, { _tag: "NeedsInput", threadId, requestId, kind: "user_input" })
+          } else if (FAKE_TRIGGERS.busy.test(message)) {
+            yield* setActiveRun(threadId, runId)
+            yield* patchThread(threadId, { status: "working", pending: null })
+          } else {
+            yield* settle(
+              threadId,
+              runId,
+              "completed",
+              `Got it — I'll handle "${message.slice(0, 80)}" right away and ping you when it settles.`
+            )
+          }
+        })
+      const resolvePendingRun = (threadId: AgentId, requestId: string, reply: string) =>
+        Effect.gen(function*() {
+          const thread = yield* findThread(threadId)
+          if (!thread.pending || thread.pending.requestId !== requestId) {
+            return yield* new GatewayUnavailable({
+              reason: `T3 invalid_request: no pending request ${requestId} on ${threadId}`
+            })
+          }
+          yield* patchThread(threadId, { status: "working", pending: null })
+          yield* PubSub.publish(pubsub, { _tag: "InputResolved", threadId, requestId })
+          const open = (yield* Ref.get(activeRunRef)).get(threadId)
+          if (open) yield* settle(threadId, open, "completed", reply)
+        })
+
+      const service: T3Client["Service"] = {
+        listProjects: () => Effect.succeed([{ projectId: projectId0, name: projectName0, path: "/workspace/demo" }]),
 
         createProject: ({ title }) => Effect.succeed(`proj-${title.toLowerCase().replace(/\W+/g, "-")}`),
 
         listThreads: () => Ref.get(threadsRef),
 
-        getThread: (threadId) =>
-          Ref.get(threadsRef).pipe(
-            Effect.flatMap((list) => {
-              const found = list.find((t) => t.threadId === threadId)
-              return found
-                ? Effect.succeed(found)
-                : Effect.fail(new GatewayUnavailable({ reason: `Unknown thread ${threadId}` }))
-            })
-          ),
+        getThread: findThread,
 
         waitForRun: () => Effect.succeed({ status: "completed", timedOut: false }),
 
         readThreadMessages: (threadId, limit = 12) =>
-          Ref.get(messagesRef).pipe(
-            Effect.map((m) => (m.get(threadId) ?? []).slice(-limit))
-          ),
+          Ref.get(messagesRef).pipe(Effect.map((m) => (m.get(threadId) ?? []).slice(-limit))),
 
-        launchThread: ({ projectId, title, message }) =>
+        launchThread: ({ projectId, title, message, scratch }) =>
           Effect.gen(function*() {
-            const id = AgentId.make(`thread-${crypto.randomUUID().slice(0, 8)}`)
+            const id = AgentId.make(`thread-${yield* shortId}`)
+            const now = yield* Clock.currentTimeMillis
             yield* Ref.update(threadsRef, (list) => [
               {
                 threadId: id,
-                projectId,
-                projectName: environment === "personal" ? "Personal" : "Work",
+                projectId: scratch ? "proj-scratch" : projectId,
+                projectName: scratch ? "Scratch" : projectName0,
                 title,
                 status: "working" as const,
                 pending: null,
-                updatedAtMs: Date.now(),
+                updatedAtMs: now,
                 ...LIVE_FLAGS
               },
               ...list
             ])
-            yield* Ref.update(messagesRef, (map) => {
-              const next = new Map(map)
-              next.set(id, [{ id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now(), runId: null }])
-              return next
-            })
+            const runId = `run-${yield* shortId}`
+            yield* appendMessage(id, "user", message, runId)
+            yield* startTurn(id, message, runId)
             return id
           }),
 
-        sendMessage: ({ threadId, message }) =>
+        sendMessage: ({ threadId, message, mode }) =>
           Effect.gen(function*() {
-            const runId = `run-${crypto.randomUUID().slice(0, 8)}`
-            const reply = `Got it — I'll handle "${message.slice(0, 80)}" right away and ping you when it settles.`
-            yield* Ref.update(messagesRef, (map) => {
-              const next = new Map(map)
-              const prev = next.get(threadId) ?? []
-              next.set(threadId, [
-                ...prev,
-                { id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now(), runId },
-                { id: `a-${Date.now() + 1}`, role: "assistant", text: reply, createdAtMs: Date.now() + 1, runId }
-              ])
-              return next
-            })
-            yield* Ref.update(threadsRef, (list) =>
-              list.map((t) =>
-                t.threadId === threadId ? { ...t, status: "done" as const, updatedAtMs: Date.now() } : t
-              )
-            )
-            yield* PubSub.publish(pubsub, { _tag: "RunSettled", threadId, runId, outcome: "completed" })
+            yield* findThread(threadId)
+            if (mode === "restart") yield* interruptOpenRun(threadId)
+            const runId = `run-${yield* shortId}`
+            yield* appendMessage(threadId, "user", message, runId)
+            yield* startTurn(threadId, message, runId)
             return { runId }
           }),
 
-        interruptThread: (threadId) =>
-          Ref.update(threadsRef, (list) =>
-            list.map((t) =>
-              t.threadId === threadId ? { ...t, status: "idle" as const, updatedAtMs: Date.now() } : t
-            )
+        interruptThread: (threadId) => Effect.flatMap(findThread(threadId), () => interruptOpenRun(threadId)),
+
+        answerQuestion: ({ threadId, requestId, answer }) =>
+          resolvePendingRun(threadId, requestId, `You chose ${answer.slice(0, 60)}.`),
+
+        respondApproval: ({ threadId, requestId, decision }) =>
+          resolvePendingRun(
+            threadId,
+            requestId,
+            decision === "accept" ? "Done. The file is written." : "Okay, I won't do that."
           ),
-
-        answerQuestion: ({ threadId, requestId }) =>
-          Effect.gen(function*() {
-            yield* Ref.update(threadsRef, (list) =>
-              list.map((t) =>
-                t.threadId === threadId
-                  ? { ...t, status: "working" as const, pending: null, updatedAtMs: Date.now() }
-                  : t
-              )
-            )
-            yield* PubSub.publish(pubsub, { _tag: "InputResolved", threadId, requestId })
-          }),
-
-        respondApproval: ({ threadId, requestId }) =>
-          Effect.gen(function*() {
-            yield* Ref.update(threadsRef, (list) =>
-              list.map((t) =>
-                t.threadId === threadId
-                  ? { ...t, status: "working" as const, pending: null, updatedAtMs: Date.now() }
-                  : t
-              )
-            )
-            yield* PubSub.publish(pubsub, { _tag: "InputResolved", threadId, requestId })
-          }),
 
         milestones: Stream.fromPubSub(pubsub)
       }
+      return service
     })
   )

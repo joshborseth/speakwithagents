@@ -69,7 +69,13 @@ export class Agent extends Schema.Class<Agent>("swa/Agent")({
   status: AgentStatus,
   pending: Schema.NullOr(PendingQuestion),
   hasMoreDetail: Schema.Boolean,
-  updatedAtMs: Schema.Number
+  updatedAtMs: Schema.Number,
+  /**
+   * Spoken text of a reply or question this agent has not been heard on yet (a pending
+   * delivery the gateway keeps durably, across restarts). `HearWaiting` plays exactly this.
+   * Absent when nothing is waiting to be heard, and always absent from older gateways.
+   */
+  unheardSummary: Schema.optionalKey(Schema.String)
 }) {}
 
 /**

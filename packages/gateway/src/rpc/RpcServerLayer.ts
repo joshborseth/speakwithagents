@@ -2,21 +2,21 @@ import { GatewayRpcs } from "@swa/protocol"
 import { Effect, Layer } from "effect"
 import { HttpRouter, HttpServerResponse } from "effect/http"
 import { RpcSerialization, RpcServer } from "effect/rpc"
-import { GatewayConfig } from "../config/GatewayConfig.ts"
+import { GatewayConfig, type RpcSerializationMode } from "../config/GatewayConfig.ts"
 import { Stt } from "../speech/Stt.ts"
 import { Tts } from "../speech/Tts.ts"
 import { RpcHandlersLive } from "./RpcHandlers.ts"
 
-export const serialization =
-  process.env.SWA_SERIALIZATION === "binary"
-    ? RpcSerialization.layerSchemaBinary()
-    : RpcSerialization.layerNdjson
+export const serializationLayer = (mode: RpcSerializationMode) =>
+  mode === "binary" ? RpcSerialization.layerSchemaBinary() : RpcSerialization.layerNdjson
 
-export const GatewayRpcRoute = RpcServer.layer(GatewayRpcs).pipe(
-  Layer.provide(RpcHandlersLive),
-  Layer.provide(RpcServer.layerProtocolWebsocket({ path: "/rpc" })),
-  Layer.provide(serialization)
-)
+/** The app's `/rpc` WebSocket (wire format from `SWA_SERIALIZATION`, NDJSON by default). */
+export const GatewayRpcRoute = (mode: RpcSerializationMode) =>
+  RpcServer.layer(GatewayRpcs).pipe(
+    Layer.provide(RpcHandlersLive),
+    Layer.provide(RpcServer.layerProtocolWebsocket({ path: "/rpc" })),
+    Layer.provide(serializationLayer(mode))
+  )
 
 export const HealthRoute = HttpRouter.add("GET", "/health", HttpServerResponse.text("ok"))
 

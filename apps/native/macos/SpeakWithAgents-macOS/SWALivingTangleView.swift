@@ -2,13 +2,22 @@ import AppKit
 import EffectUINative
 import QuartzCore
 
-/// Nocturne Living Tangle — native 60/120fps CoreGraphics neural creature view
-/// for macOS 14+, registered with `@effect/ui-native`'s `EffectUI.register`.
+/// Nocturne Living Tangle: native CoreGraphics neural creature view
+/// registered with `@effect/ui-native`'s `EffectUI.register`.
 ///
-/// Renders a tightly packed 96-node organic 3D neural ball wrapped in 52 coiled
-/// writhing Bezier filaments around a shadowy watching inner core, driven by
-/// conversation state, real-time audio level, waiting heartbeat, and per-agent
-/// movement signature parameters.
+/// A port of the canvas renderer in `design/mockups/nocturne-d-synapse.html`:
+/// a tightly packed 96-node organic 3D neural ball wrapped in 52 coiled
+/// writhing filaments around a shadowy inner core, driven by voice phase,
+/// real-time audio level, a waiting heartbeat and the active speaker's
+/// movement signature.
+///
+/// Rendering: Core Graphics in `draw(_:)`, recorded on the main thread and
+/// rasterized off the main thread (`drawsAsynchronously`) at the window's
+/// backing scale. The view is flipped so its math matches UIKit's.
+///
+/// Keep this file in step with the iOS copy in
+/// `ios/SpeakWithAgents/SWALivingTangleView.swift`: only the sections
+/// marked "Platform" differ.
 @MainActor
 public final class SWALivingTangleView: NSView, EffectUIHostedView {
   public static let viewName = "SWALivingTangle"
@@ -33,6 +42,34 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   }
 
   // MARK: - Simulation Types
+
+  /// The `VoicePhase` literals from `packages/protocol/src/Domain.ts`
+  /// ("Idle", "Listening", "Thinking", "HostSpeaking", "AgentSpeaking",
+  /// "Waiting", "HandsFree", "Offline"), plus the mockup's state names.
+  private enum Mode: Equatable {
+    case idle
+    case listening
+    case handsFree
+    case thinking
+    case hostSpeaking
+    case agentSpeaking
+    case waiting
+    case offline
+
+    static func parse(_ raw: Any) -> Mode {
+      guard let name = raw as? String else { return .idle }
+      switch name.lowercased() {
+      case "listening": return .listening
+      case "handsfree", "hands-free": return .handsFree
+      case "thinking": return .thinking
+      case "hostspeaking", "host": return .hostSpeaking
+      case "agentspeaking", "agent", "speaking": return .agentSpeaking
+      case "waiting": return .waiting
+      case "offline", "error": return .offline
+      default: return .idle
+      }
+    }
+  }
 
   private struct RGB {
     var r: CGFloat
@@ -66,8 +103,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     }
 
     func cgColor(alpha: CGFloat) -> CGColor {
-      let a = max(0, min(1, alpha))
-      return NSColor(srgbRed: r, green: g, blue: b, alpha: a).cgColor
+      CGColor(srgbRed: r, green: g, blue: b, alpha: max(0, min(1, alpha)))
     }
   }
 
@@ -142,24 +178,34 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   private static let nodeCount = 96
   private static let threadCount = 52
   private static let sparkCapacity = 28
+  /// A `level` prop above the noise floor counts as live audio for this long.
+  private static let liveLevelWindow: Double = 1.2
 
   private static let defaultIdleRGB = RGB(r: 176 / 255, g: 188 / 255, b: 236 / 255)
   private static let defaultAccentRGB = RGB(r: 238 / 255, g: 176 / 255, b: 196 / 255)
   private static let offlineRGB = RGB(r: 104 / 255, g: 106 / 255, b: 118 / 255)
   private static let offlineAccentRGB = RGB(r: 86 / 255, g: 88 / 255, b: 98 / 255)
   private static let listeningAccentRGB = RGB(r: 156 / 255, g: 224 / 255, b: 255 / 255)
+  private static let handsFreeAccentRGB = RGB(r: 165 / 255, g: 232 / 255, b: 255 / 255)
+  private static let thinkingAccentRGB = RGB(r: 255 / 255, g: 128 / 255, b: 68 / 255)
+  private static let hostSpeakingAccentRGB = RGB(r: 218 / 255, g: 182 / 255, b: 255 / 255)
+  private static let speakingTintRGB = RGB(r: 1, g: 232 / 255, b: 224 / 255)
   private static let waitingAccentRGB = RGB(r: 255 / 255, g: 196 / 255, b: 148 / 255)
   private static let whiteRGB = RGB(r: 1, g: 1, b: 1)
   private static let warmWhiteRGB = RGB(r: 1, g: 250 / 255, b: 252 / 255)
+  private static let haloWhiteRGB = RGB(r: 1, g: 252 / 255, b: 1)
   private static let deepCoreTintRGB = RGB(r: 8 / 255, g: 4 / 255, b: 14 / 255)
+  private static let voidCenterRGB = RGB(r: 2 / 255, g: 2 / 255, b: 4 / 255)
+  private static let voidMidRGB = RGB(r: 4 / 255, g: 4 / 255, b: 9 / 255)
 
   // MARK: - Props State
 
   private let ctx: EffectUIContext
-  private var phaseName: String = "idle"
+  private var mode: Mode = .idle
   private var propPrimaryRGB: RGB = defaultIdleRGB
   private var propAccentRGB: RGB?
   private var propLevel: CGFloat = 0
+  private var lastLiveLevelAt: Double = -100
   private var breathRate: CGFloat = 1.0
   private var tightnessSignature: CGFloat = 1.0
   private var sparkRate: CGFloat = 1.0
@@ -187,14 +233,21 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
   private var simPhase: CGFloat = 0
   private var gazeX: CGFloat = 0
   private var gazeY: CGFloat = 0
+  /// Seconds of animation; starts at the mockup's first frame (t = 1.4).
   private var simTime: Double = 1.4
+  /// Breathing phase, advanced by `dt * breathRate` so a new speaker's
+  /// breath rate changes the tempo without a jump in the breath.
+  private var breathPhase: Double = 1.4
   private var lastTimestamp: CFTimeInterval = 0
 
   private var displayLink: CADisplayLink?
-  private let colorSpace = CGColorSpaceCreateDeviceRGB()
+  private var appliedFrameRate: Float = 0
+  private var frameRateCheckAt: Double = 0
+  private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
   // MARK: - DisplayLink Weak Proxy
 
+  /// A display link retains its target; the proxy keeps that from retaining the view.
   private final class DisplayLinkProxy: NSObject {
     weak var owner: SWALivingTangleView?
     init(_ owner: SWALivingTangleView) { self.owner = owner }
@@ -205,15 +258,29 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     }
   }
 
-  // MARK: - Lifecycle
+  // MARK: - Platform: Lifecycle (AppKit)
+
+  /// True while AppKit reports the window fully covered, minimized or hidden.
+  private var windowOccluded = false
 
   public init(_ ctx: EffectUIContext) {
     self.ctx = ctx
     super.init(frame: .zero)
     wantsLayer = true
+    layerContentsRedrawPolicy = .onSetNeedsDisplay
     layer?.backgroundColor = NSColor.clear.cgColor
+    layer?.isOpaque = false
+    layer?.drawsAsynchronously = true
+    // Decorative: the phase is spoken and shown as text elsewhere.
+    setAccessibilityElement(false)
     buildGeometry()
     stepSimulation(dt: 0.016, t: simTime)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self,
+      selector: #selector(reduceMotionChanged),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+      object: nil
+    )
   }
 
   @available(*, unavailable)
@@ -225,6 +292,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     displayLink?.invalidate()
   }
 
+  /// Top-left origin, as UIKit and the mockup's canvas.
   public override var isFlipped: Bool {
     true
   }
@@ -237,20 +305,80 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     NSSize(width: 304, height: 304)
   }
 
+  public override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    needsDisplay = true
+  }
+
+  public override func viewWillMove(toWindow newWindow: NSWindow?) {
+    super.viewWillMove(toWindow: newWindow)
+    if let oldWindow = window {
+      NotificationCenter.default.removeObserver(
+        self,
+        name: NSWindow.didChangeOcclusionStateNotification,
+        object: oldWindow
+      )
+    }
+  }
+
   public override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    if window != nil {
-      startDisplayLink()
-    } else {
-      stopDisplayLink()
+    // Assume visible until AppKit says otherwise: the notification arrives
+    // when the window's occlusion changes.
+    windowOccluded = false
+    if let window = window {
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(occlusionChanged),
+        name: NSWindow.didChangeOcclusionStateNotification,
+        object: window
+      )
+      needsDisplay = true
     }
+    updateAnimationState()
+  }
+
+  @objc private func occlusionChanged() {
+    windowOccluded = !(window?.occlusionState.contains(.visible) ?? false)
+    updateAnimationState()
+  }
+
+  private var reduceMotion: Bool {
+    NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  }
+
+  private var canAnimate: Bool {
+    window != nil && !windowOccluded && !reduceMotion
+  }
+
+  private func requestRedraw() {
+    needsDisplay = true
+  }
+
+  @objc private func reduceMotionChanged() {
+    if reduceMotion {
+      settleForReducedMotion()
+    }
+    updateAnimationState()
+  }
+
+  /// `NSView.displayLink(target:selector:)` (macOS 14) follows the display
+  /// the view is on and does not fire while the view is hidden or off screen.
+  private func makeDisplayLink(_ proxy: DisplayLinkProxy) -> CADisplayLink {
+    displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+  }
+
+  public override func draw(_ dirtyRect: NSRect) {
+    guard let g = NSGraphicsContext.current?.cgContext else { return }
+    renderFrame(in: g)
   }
 
   // MARK: - EffectUIHostedView
 
   public func update(_ changed: [String: Any]) {
+    let previousMode = mode
     if let raw = changed["phase"] {
-      phaseName = (raw as? String)?.lowercased() ?? "idle"
+      mode = Mode.parse(raw)
     }
     if let raw = changed["colorHex"] {
       if let hex = raw as? String, let parsed = RGB.fromHex(hex) {
@@ -267,43 +395,58 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
       }
     }
     if let raw = changed["level"] {
-      propLevel = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0, 0, 1)
+      propLevel = Self.number(raw, default: 0, 0, 1)
+      if propLevel > 0.02 {
+        lastLiveLevelAt = simTime
+      }
     }
     if let raw = changed["breathRate"] {
-      breathRate = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 1.0, 0.25, 3.0)
+      breathRate = Self.number(raw, default: 1.0, 0.25, 3.0)
     }
     if let raw = changed["tightness"] {
-      tightnessSignature = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 1.0, 0.72, 1.35)
+      tightnessSignature = Self.number(raw, default: 1.0, 0.72, 1.35)
     }
     if let raw = changed["sparkRate"] {
-      sparkRate = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 1.0, 0.15, 3.0)
+      sparkRate = Self.number(raw, default: 1.0, 0.15, 3.0)
     }
     if let raw = changed["twitchiness"] {
-      twitchiness = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 1.0, 0.0, 3.0)
+      twitchiness = Self.number(raw, default: 1.0, 0.0, 3.0)
     }
     if let raw = changed["writheSpeed"] {
-      writheSpeed = Self.clamp((raw as? NSNumber).map { CGFloat($0.doubleValue) } ?? 1.0, 0.2, 3.0)
+      writheSpeed = Self.number(raw, default: 1.0, 0.2, 3.0)
     }
     if let raw = changed["waiting"] {
       isWaiting = (raw as? NSNumber)?.boolValue ?? false
     }
 
-    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      stepSimulation(dt: 0.016, t: simTime)
-      needsDisplay = true
+    if mode != previousMode {
+      applyFrameRate()
+    }
+    // Under Reduce Motion the audio level alone does not redraw: a level
+    // stream would otherwise turn the still frame back into an animation.
+    if reduceMotion && changed.keys.contains(where: { $0 != "level" }) {
+      settleForReducedMotion()
     }
   }
 
-  // MARK: - DisplayLink (macOS 14+ native ProMotion CADisplayLink)
+  // MARK: - Animation Loop
+
+  private func updateAnimationState() {
+    if canAnimate {
+      startDisplayLink()
+    } else {
+      stopDisplayLink()
+    }
+  }
 
   private func startDisplayLink() {
     guard displayLink == nil else { return }
-    let proxy = DisplayLinkProxy(self)
-    let link = displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+    let link = makeDisplayLink(DisplayLinkProxy(self))
+    displayLink = link
+    appliedFrameRate = 0
+    applyFrameRate()
     link.add(to: .main, forMode: .common)
     lastTimestamp = 0
-    displayLink = link
   }
 
   private func stopDisplayLink() {
@@ -312,10 +455,29 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     lastTimestamp = 0
   }
 
-  private func onDisplayLink(timestamp: CFTimeInterval) {
-    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      return
+  /// 120 fps while the creature is actively reacting, 60 while it idles,
+  /// 30 in Low Power Mode or when the device is hot.
+  private func applyFrameRate() {
+    guard let link = displayLink else { return }
+    let info = ProcessInfo.processInfo
+    let thermal = info.thermalState
+    let rate: Float
+    if info.isLowPowerModeEnabled || thermal == .serious || thermal == .critical {
+      rate = 30
+    } else {
+      switch mode {
+      case .idle, .waiting, .offline:
+        rate = 60
+      case .listening, .handsFree, .thinking, .hostSpeaking, .agentSpeaking:
+        rate = 120
+      }
     }
+    guard rate != appliedFrameRate else { return }
+    appliedFrameRate = rate
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: min(30, rate), maximum: rate, preferred: rate)
+  }
+
+  private func onDisplayLink(timestamp: CFTimeInterval) {
     if lastTimestamp == 0 {
       lastTimestamp = timestamp
       return
@@ -323,11 +485,33 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     let dt = min(0.04, max(0.001, timestamp - lastTimestamp))
     lastTimestamp = timestamp
     simTime += dt
+    if simTime >= frameRateCheckAt {
+      frameRateCheckAt = simTime + 2
+      applyFrameRate()
+    }
     stepSimulation(dt: dt, t: simTime)
-    needsDisplay = true
+    requestRedraw()
   }
 
-  // MARK: - Geometry Generation
+  /// Reduce Motion: no animation. Snap to the current phase's look and draw
+  /// one still frame, as the mockup does under `prefers-reduced-motion`.
+  private func settleForReducedMotion() {
+    let target = computeTargets(t: simTime)
+    curRGB = target.rgb
+    curRGB2 = target.rgb2
+    curLevel = target.level
+    curEnergy = target.energy
+    curTight = target.tight
+    curGlow = target.glow
+    twitch.power = 0
+    for i in 0..<nodes.count {
+      nodes[i].charge = 0
+    }
+    stepSimulation(dt: 0, t: simTime)
+    requestRedraw()
+  }
+
+  // MARK: - Geometry Generation (matches nocturne-d-synapse.html)
 
   private func buildGeometry() {
     var seed: Int64 = 4219
@@ -352,9 +536,9 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
           bx: cos(theta) * radAtY * r,
           by: y0 * r * 0.96,
           bz: sin(theta) * radAtY * r,
-          p1: rand() * 6.2831853,
-          p2: rand() * 6.2831853,
-          p3: rand() * 6.2831853,
+          p1: rand() * 6.28,
+          p2: rand() * 6.28,
+          p3: rand() * 6.28,
           f1: 0.6 + rand() * 1.1,
           f2: 0.5 + rand() * 0.9,
           size: 0.9 + rand() * 1.7
@@ -389,7 +573,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
             a: i,
             b: j,
             bend: (rand() - 0.5) * 0.42,
-            wobP: rand() * 6.2831853,
+            wobP: rand() * 6.28,
             wobF: 1.0 + rand() * 1.8,
             weight: 0.45 + rand() * 0.95
           )
@@ -403,17 +587,24 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     threads.reserveCapacity(Self.threadCount)
     for k in 0..<Self.threadCount {
       let stray = k < 10
+      let basePhi = rand() * CGFloat.pi * 2.0
+      let baseTilt = (rand() - 0.5) * CGFloat.pi
+      let rLoop = 0.44 + rand() * 0.46
+      let twist = (rand() > 0.5 ? 1.0 : -1.0) * (1.8 + rand() * 3.0)
+      let seedP = rand() * 6.28
+      let freq = 0.7 + rand() * 1.4
+      let width = stray ? 0.52 : (0.55 + rand() * 0.95)
       threads.append(
         Filament(
           pts: 11,
-          basePhi: rand() * CGFloat.pi * 2.0,
-          baseTilt: (rand() - 0.5) * CGFloat.pi,
-          rLoop: 0.44 + rand() * 0.46,
-          twist: (rand() > 0.5 ? 1.0 : -1.0) * (1.8 + rand() * 3.0),
-          seedP: rand() * 6.2831853,
+          basePhi: basePhi,
+          baseTilt: baseTilt,
+          rLoop: rLoop,
+          twist: twist,
+          seedP: seedP,
           stray: stray,
-          freq: 0.7 + rand() * 1.4,
-          width: stray ? 0.52 : (0.55 + rand() * 0.95)
+          freq: freq,
+          width: width
         )
       )
     }
@@ -421,21 +612,21 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     sparks.removeAll(keepingCapacity: true)
     sparks.reserveCapacity(Self.sparkCapacity)
     for _ in 0..<Self.sparkCapacity {
-      let edgeIdx = edges.isEmpty ? 0 : Int(floor(rand() * CGFloat(edges.count))) % edges.count
-      sparks.append(
-        Spark(
-          edgeIndex: edgeIdx,
-          dir: rand() > 0.5 ? 1 : -1,
-          t: rand(),
-          speed: 0.9 + rand() * 1.6,
-          active: true
-        )
-      )
+      let edgeIdx = Int(floor(rand() * CGFloat(edges.count))) % max(1, edges.count)
+      let dir = rand() > 0.5 ? 1 : -1
+      let t = rand()
+      let speed = 0.9 + rand() * 1.6
+      sparks.append(Spark(edgeIndex: edgeIdx, dir: dir, t: t, speed: speed, active: true))
     }
   }
 
   // MARK: - Simulation Step
 
+  private var hasLiveLevel: Bool {
+    simTime - lastLiveLevelAt < Self.liveLevelWindow
+  }
+
+  /// The mockup's stand-in voice envelope, used while no live audio level arrives.
   private func syntheticVoice(_ t: Double, seed: Double) -> CGFloat {
     let gate: Double = (sin(t * 0.88 + seed) + sin(t * 0.41 + seed * 2.0)) > -0.82 ? 1.0 : 0.1
     let syl = pow(abs(sin(t * 4.8 + seed)), 1.3) * 0.62 + abs(sin(t * 11.2 + seed * 3.0)) * 0.38
@@ -449,61 +640,73 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     return CGFloat(lub + dub)
   }
 
+  /// The mockup's `targets(t)`, with the live audio level in place of the
+  /// synthetic voice and the speaker's colors from props.
   private func computeTargets(t: Double) -> SimTargets {
-    let baseRGB = (phaseName == "offline" || phaseName == "error") ? Self.offlineRGB : propPrimaryRGB
+    let baseRGB = mode == .offline ? Self.offlineRGB : propPrimaryRGB
     var rgb2 = propAccentRGB ?? RGB.mix(baseRGB, Self.defaultAccentRGB, 0.34)
     var level: CGFloat = 0.06
     var energy: CGFloat = 0.34
     var tight: CGFloat = 1.0
     var glow: CGFloat = 0.76
     var spin: CGFloat = 0.16
+    let live = hasLiveLevel
 
-    switch phaseName {
-    case "listening":
-      let v = propLevel > 0.02 ? propLevel : (0.22 + 0.68 * syntheticVoice(t, seed: 1.0))
-      level = max(0.18, v)
+    switch mode {
+    case .listening:
+      let v = live ? propLevel : syntheticVoice(t, seed: 1.0)
+      level = 0.22 + 0.78 * v
       energy = 1.05 + level * 0.7
       tight = 0.90 + level * 0.10
       glow = 0.94
       spin = 0.28
-      rgb2 = propAccentRGB ?? Self.listeningAccentRGB
+      rgb2 = Self.listeningAccentRGB
 
-    case "handsfree":
-      let v = propLevel > 0.02 ? propLevel : (0.14 + 0.45 * syntheticVoice(t * 0.75, seed: 7.0))
-      level = max(0.12, v)
-      energy = 0.62 + level * 0.35
+    case .handsFree:
+      let v = live ? propLevel : syntheticVoice(t * 0.75, seed: 7.0)
+      level = 0.14 + 0.45 * v
+      energy = 0.62
       tight = 0.96 + level * 0.08
       glow = 0.82
       spin = 0.22
-      rgb2 = propAccentRGB ?? Self.listeningAccentRGB
+      rgb2 = Self.handsFreeAccentRGB
 
-    case "thinking":
-      level = max(0.38, propLevel)
+    case .thinking:
+      level = 0.38
       energy = 2.15
       tight = 0.88
       glow = 1.0
       spin = 0.72
-      rgb2 = propAccentRGB ?? RGB(r: 1.0, g: 128 / 255, b: 68 / 255)
+      rgb2 = Self.thinkingAccentRGB
 
-    case "speaking", "agent", "host":
-      let v = propLevel > 0.02 ? propLevel : (0.16 + 0.80 * syntheticVoice(t, seed: 5.0))
-      level = max(0.14, v)
-      energy = 1.05 + level * 0.35
+    case .hostSpeaking:
+      let v = live ? propLevel : syntheticVoice(t, seed: 3.0)
+      level = 0.14 + 0.76 * v
+      energy = 0.95
+      tight = 0.96 + level * 0.14
+      glow = 0.94
+      spin = 0.24
+      rgb2 = propAccentRGB ?? Self.hostSpeakingAccentRGB
+
+    case .agentSpeaking:
+      let v = live ? propLevel : syntheticVoice(t, seed: 5.0)
+      level = 0.16 + 0.84 * v
+      energy = 1.15
       tight = 0.95 + level * 0.16
       glow = 1.0
       spin = 0.28
-      rgb2 = propAccentRGB ?? RGB.mix(baseRGB, RGB(r: 1.0, g: 232 / 255, b: 224 / 255), 0.42)
+      rgb2 = propAccentRGB ?? RGB.mix(baseRGB, Self.speakingTintRGB, 0.42)
 
-    case "waiting":
+    case .waiting:
       let hb = heartbeat(t)
       level = 0.08 + 0.42 * hb
       energy = 0.48 + 0.75 * hb
       tight = 0.95 + 0.10 * hb
       glow = 0.66 + 0.34 * hb
       spin = 0.14
-      rgb2 = propAccentRGB ?? Self.waitingAccentRGB
+      rgb2 = Self.waitingAccentRGB
 
-    case "offline", "error":
+    case .offline:
       level = 0.01
       energy = 0.08
       tight = 1.06
@@ -511,11 +714,13 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
       spin = 0.03
       rgb2 = Self.offlineAccentRGB
 
-    default:
+    case .idle:
       level = max(0.06, propLevel * 0.5)
     }
 
-    if isWaiting && phaseName != "waiting" && phaseName != "offline" && phaseName != "error" {
+    // A faint heartbeat while some agent waits on you, only in the calm
+    // phases, so it never muddies listening, thinking or speaking.
+    if isWaiting && (mode == .idle || mode == .handsFree) {
       let hb = heartbeat(t)
       level = max(level, 0.08 + 0.36 * hb)
       energy += 0.45 * hb
@@ -523,8 +728,9 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
       glow = min(1.0, glow + 0.20 * hb)
     }
 
-    tight *= (1.0 / tightnessSignature)
-    tight = Self.clamp(tight, 0.72, 1.24)
+    // Movement signature: `tightness` scales the ball's radius
+    // (0.86 = coiled tight, 1.04 = slightly looser); `writheSpeed` the spin.
+    tight = Self.clamp(tight * tightnessSignature, 0.72, 1.24)
     spin *= writheSpeed
 
     return SimTargets(
@@ -551,22 +757,23 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     curGlow += (target.glow - curGlow) * CGFloat(1.0 - pow(0.05, dt))
 
     simPhase += dtF * (0.52 + curEnergy * 0.95) * writheSpeed
-    rotY += dtF * target.spin
-    rotX = CGFloat(sin(t * 0.31) * 0.22 + sin(t * 1.9) * 0.02) * max(0.5, curEnergy)
+    rotY = (rotY + dtF * target.spin).truncatingRemainder(dividingBy: CGFloat.pi * 2.0)
+    rotX = CGFloat(sin(t * 0.31) * 0.22) + CGFloat(sin(t * 1.9) * 0.02) * curEnergy
     gazeX = CGFloat(sin(t * 0.47) * 0.14 + cos(t * 1.13) * 0.05)
     gazeY = CGFloat(cos(t * 0.39) * 0.11)
+    breathPhase += dt * Double(breathRate)
 
-    let isOffline = (phaseName == "offline" || phaseName == "error")
-    if !isOffline && twitchiness > 0.02 && t >= twitch.nextAt {
+    let isOffline = mode == .offline
+    if dt > 0 && !isOffline && twitchiness > 0.02 && t >= twitch.nextAt {
       let ang = Double.random(in: 0..<(Double.pi * 2.0))
       let elev = Double.random(in: -0.9...0.9)
       twitch.x = CGFloat(cos(ang) * 0.7)
       twitch.y = CGFloat(sin(elev) * 0.7)
       twitch.z = CGFloat(sin(ang) * 0.7)
-      let basePower: CGFloat = (phaseName == "thinking") ? 1.0 : 0.75
+      let basePower: CGFloat = mode == .thinking ? 1.0 : 0.75
       twitch.power = min(1.6, basePower * twitchiness)
       let cadence = Double(max(0.3, twitchiness))
-      let baseDelay = (phaseName == "thinking")
+      let baseDelay = mode == .thinking
         ? Double.random(in: 0.35...0.85)
         : Double.random(in: 2.1...5.1)
       twitch.nextAt = t + baseDelay / cadence
@@ -578,8 +785,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     let cX = cos(rotX)
     let sX = sin(rotX)
 
-    let bT = t * Double(breathRate)
-    let breath = CGFloat(1.0 + 0.042 * sin(bT * 1.05) + 0.015 * sin(bT * 2.1 - 0.8))
+    let breath = CGFloat(1.0 + 0.042 * sin(breathPhase * 1.05) + 0.015 * sin(breathPhase * 2.1 - 0.8))
     let chargeDecay = CGFloat(pow(0.025, dt))
     let tF = CGFloat(t)
 
@@ -620,16 +826,17 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     }
 
     let baseSparks: Int
-    if isOffline {
+    switch mode {
+    case .offline:
       baseSparks = 2
-    } else if phaseName == "thinking" {
+    case .thinking:
       baseSparks = 24
-    } else if phaseName == "speaking" || phaseName == "agent" || phaseName == "host" || phaseName == "listening" {
+    case .listening, .hostSpeaking, .agentSpeaking:
       baseSparks = 18
-    } else {
+    case .idle, .handsFree, .waiting:
       baseSparks = 10
     }
-    let activeSparks = max(1, min(Self.sparkCapacity, Int(round(CGFloat(baseSparks) * sparkRate))))
+    let activeSparks = max(1, min(Self.sparkCapacity, Int((CGFloat(baseSparks) * sparkRate).rounded())))
 
     for s in 0..<sparks.count {
       sparks[s].active = s < activeSparks
@@ -640,11 +847,10 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
         let dest = sparks[s].dir > 0 ? currentEdge.b : currentEdge.a
         nodes[dest].charge = min(1.0, nodes[dest].charge + 0.9)
 
-        let neighbors = adjacentEdges[dest]
-        if let nextEdgeIdx = neighbors.randomElement() {
+        if let nextEdgeIdx = adjacentEdges[dest].randomElement() {
           sparks[s].edgeIndex = nextEdgeIdx
           let nextEdge = edges[nextEdgeIdx]
-          sparks[s].dir = nextEdge.a == dest ? 1 : (nextEdge.b == dest ? -1 : (Bool.random() ? 1 : -1))
+          sparks[s].dir = nextEdge.a == dest ? 1 : -1
         } else if !edges.isEmpty {
           sparks[s].edgeIndex = Int.random(in: 0..<edges.count)
           sparks[s].dir = Bool.random() ? 1 : -1
@@ -654,10 +860,9 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     }
   }
 
-  // MARK: - CoreGraphics Rendering
+  // MARK: - CoreGraphics Rendering (y grows downward on both platforms)
 
-  public override func draw(_ dirtyRect: NSRect) {
-    guard let g = NSGraphicsContext.current?.cgContext else { return }
+  private func renderFrame(in g: CGContext) {
     let w = bounds.width
     let h = bounds.height
     guard w > 1, h > 1 else { return }
@@ -670,18 +875,22 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     g.clear(bounds)
 
     // 1. Subdued eerie outer aura
-    drawRadialGradient(
-      in: g,
-      center: CGPoint(x: cx, y: cy),
-      startRadius: radius * 0.15,
-      endRadius: radius * 1.48,
-      stops: [
-        (0.0, curRGB.cgColor(alpha: 0.24 * curGlow)),
-        (0.52, curRGB2.cgColor(alpha: 0.10 * curGlow)),
-        (1.0, curRGB.cgColor(alpha: 0.0)),
-      ]
-    )
+    if let aura = makeGradient([
+      (0.0, curRGB.cgColor(alpha: 0.24 * curGlow)),
+      (0.52, curRGB2.cgColor(alpha: 0.10 * curGlow)),
+      (1.0, curRGB.cgColor(alpha: 0.0)),
+    ]) {
+      g.drawRadialGradient(
+        aura,
+        startCenter: CGPoint(x: cx, y: cy),
+        startRadius: radius * 0.15,
+        endCenter: CGPoint(x: cx, y: cy),
+        endRadius: radius * 1.48,
+        options: []
+      )
+    }
 
+    // Project the 3D nodes
     for i in 0..<nodes.count {
       let p = fov / (fov - nodes[i].z)
       nodes[i].sx = cx + nodes[i].x * radius * p
@@ -694,96 +903,118 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     let cX = cos(rotX)
     let sX = sin(rotX)
 
-    // 2. Back hemisphere
+    // 2. Back hemisphere of tangled fibers and coiled filaments
     drawThreadPass(in: g, frontOnly: false, cx: cx, cy: cy, radius: radius, fov: fov, cY: cY, sY: sY, cX: cX, sX: sX)
     drawEdgePass(in: g, frontOnly: false)
 
-    // 3. Uncanny dark organic inner core
+    // 3. Dark organic inner core: a shadowy, watching presence
     let coreX = cx + gazeX * radius * 0.42
     let coreY = cy + gazeY * radius * 0.42
-    let coreR = radius * (0.56 + 0.04 * CGFloat(sin(simTime * 1.1 * Double(breathRate))) - curLevel * 0.06)
-
-    drawRadialGradient(
-      in: g,
-      startCenter: CGPoint(x: coreX, y: coreY),
-      startRadius: coreR * 0.08,
-      endCenter: CGPoint(x: cx, y: cy),
-      endRadius: coreR * 1.25,
-      stops: [
-        (0.0, NSColor(srgbRed: 2 / 255, green: 2 / 255, blue: 4 / 255, alpha: 0.92).cgColor),
-        (0.55, NSColor(srgbRed: 4 / 255, green: 4 / 255, blue: 9 / 255, alpha: 0.72).cgColor),
-        (0.85, RGB.mix(curRGB, Self.deepCoreTintRGB, 0.75).cgColor(alpha: 0.28)),
-        (1.0, NSColor.clear.cgColor),
-      ]
-    )
-
-    g.saveGState()
-    g.setBlendMode(.screen)
-    let pulseR = radius * (0.28 + curLevel * 0.16)
-    drawRadialGradient(
-      in: g,
-      center: CGPoint(x: coreX, y: coreY),
-      startRadius: 0,
-      endRadius: pulseR,
-      stops: [
-        (0.0, RGB.mix(curRGB2, Self.whiteRGB, 0.4).cgColor(alpha: (0.22 + curLevel * 0.48) * curGlow)),
-        (1.0, curRGB.cgColor(alpha: 0.0)),
-      ]
-    )
-    g.restoreGState()
-
-    // 4. Front hemisphere
-    drawEdgePass(in: g, frontOnly: true)
-    drawThreadPass(in: g, frontOnly: true, cx: cx, cy: cy, radius: radius, fov: fov, cY: cY, sY: sY, cX: cX, sX: sX)
-
-    // 5. Hot synaptic sparks & nerve junctions
-    g.saveGState()
-    g.setBlendMode(.screen)
-
-    for sp in sparks where sp.active {
-      let e = edges[sp.edgeIndex]
-      let a = nodes[sp.dir > 0 ? e.a : e.b]
-      let b = nodes[sp.dir > 0 ? e.b : e.a]
-      let px = a.sx + (b.sx - a.sx) * sp.t
-      let py = a.sy + (b.sy - a.sy) * sp.t
-      let pz = a.z + (b.z - a.z) * sp.t
-      let depth = Self.clamp((pz + 1.1) / 2.1, 0.25, 1.0)
-      let sr = (2.6 + curLevel * 2.0) * depth
-      drawRadialGradient(
-        in: g,
-        center: CGPoint(x: px, y: py),
-        startRadius: 0,
-        endRadius: sr * 2.6,
-        stops: [
-          (0.0, Self.warmWhiteRGB.cgColor(alpha: 0.95 * depth)),
-          (0.38, curRGB2.cgColor(alpha: 0.52 * depth)),
-          (1.0, curRGB.cgColor(alpha: 0.0)),
-        ]
+    let coreR = radius * (0.56 + 0.04 * CGFloat(sin(breathPhase * 1.1)) - curLevel * 0.06)
+    if let void = makeGradient([
+      (0.0, Self.voidCenterRGB.cgColor(alpha: 0.92)),
+      (0.55, Self.voidMidRGB.cgColor(alpha: 0.72)),
+      (0.85, RGB.mix(curRGB, Self.deepCoreTintRGB, 0.75).cgColor(alpha: 0.28)),
+      (1.0, Self.voidCenterRGB.cgColor(alpha: 0.0)),
+    ]) {
+      g.drawRadialGradient(
+        void,
+        startCenter: CGPoint(x: coreX, y: coreY),
+        startRadius: coreR * 0.08,
+        endCenter: CGPoint(x: cx, y: cy),
+        endRadius: coreR * 1.25,
+        options: []
       )
     }
 
-    let isOffline = (phaseName == "offline" || phaseName == "error")
+    // Deep inner pulse glow peeking from behind the dark pupil-like core
+    g.saveGState()
+    g.setBlendMode(.screen)
+    let pulseR = radius * (0.28 + curLevel * 0.16)
+    if let pulse = makeGradient([
+      (0.0, RGB.mix(curRGB2, Self.whiteRGB, 0.4).cgColor(alpha: (0.22 + curLevel * 0.48) * curGlow)),
+      (1.0, curRGB.cgColor(alpha: 0.0)),
+    ]) {
+      g.drawRadialGradient(
+        pulse,
+        startCenter: CGPoint(x: coreX, y: coreY),
+        startRadius: 0,
+        endCenter: CGPoint(x: coreX, y: coreY),
+        endRadius: pulseR,
+        options: []
+      )
+    }
+    g.restoreGState()
+
+    // 4. Front hemisphere wrapping over the dark inner core
+    drawEdgePass(in: g, frontOnly: true)
+    drawThreadPass(in: g, frontOnly: true, cx: cx, cy: cy, radius: radius, fov: fov, cY: cY, sY: sY, cX: cX, sX: sX)
+
+    // 5. Hot synaptic sparks and restrained nerve junctions. Each gradient is
+    // built once per frame at full strength; per-item strength is `setAlpha`.
+    g.saveGState()
+    g.setBlendMode(.screen)
+
+    if let sparkGlow = makeGradient([
+      (0.0, Self.warmWhiteRGB.cgColor(alpha: 0.95)),
+      (0.38, curRGB2.cgColor(alpha: 0.52)),
+      (1.0, curRGB.cgColor(alpha: 0.0)),
+    ]) {
+      for sp in sparks where sp.active {
+        let e = edges[sp.edgeIndex]
+        let a = nodes[sp.dir > 0 ? e.a : e.b]
+        let b = nodes[sp.dir > 0 ? e.b : e.a]
+        let px = a.sx + (b.sx - a.sx) * sp.t
+        let py = a.sy + (b.sy - a.sy) * sp.t
+        let pz = a.z + (b.z - a.z) * sp.t
+        let depth = Self.clamp((pz + 1.1) / 2.1, 0.25, 1.0)
+        let sr = (2.6 + curLevel * 2.0) * depth
+        let center = CGPoint(x: px, y: py)
+        g.setAlpha(depth)
+        g.drawRadialGradient(
+          sparkGlow,
+          startCenter: center,
+          startRadius: 0,
+          endCenter: center,
+          endRadius: sr * 2.6,
+          options: []
+        )
+      }
+    }
+
+    let haloPrimary = makeGradient([
+      (0.0, Self.haloWhiteRGB.cgColor(alpha: 0.85)),
+      (0.45, curRGB.cgColor(alpha: 0.38)),
+      (1.0, curRGB.cgColor(alpha: 0.0)),
+    ])
+    let haloAccent = makeGradient([
+      (0.0, Self.haloWhiteRGB.cgColor(alpha: 0.85)),
+      (0.45, curRGB2.cgColor(alpha: 0.38)),
+      (1.0, curRGB2.cgColor(alpha: 0.0)),
+    ])
+    let isOffline = mode == .offline
     for i in 0..<nodes.count {
       let n = nodes[i]
       if n.z < -0.35 && n.charge < 0.25 { continue }
       let depth = Self.clamp((n.z + 1.1) / 2.1, 0.2, 1.0)
       let r = n.size * n.sc * (0.68 + n.charge * 0.75)
-      let col = (i % 3 == 0) ? curRGB2 : curRGB
+      let accent = i % 3 == 0
+      let col = accent ? curRGB2 : curRGB
+      let center = CGPoint(x: n.sx, y: n.sy)
 
-      if n.charge > 0.18 {
-        drawRadialGradient(
-          in: g,
-          center: CGPoint(x: n.sx, y: n.sy),
+      if n.charge > 0.18, let halo = accent ? haloAccent : haloPrimary {
+        g.setAlpha(min(1, n.charge * depth))
+        g.drawRadialGradient(
+          halo,
+          startCenter: center,
           startRadius: 0,
+          endCenter: center,
           endRadius: r * 4.2,
-          stops: [
-            (0.0, Self.warmWhiteRGB.cgColor(alpha: n.charge * 0.85 * depth)),
-            (0.45, col.cgColor(alpha: n.charge * 0.38 * depth)),
-            (1.0, col.cgColor(alpha: 0.0)),
-          ]
+          options: []
         )
       }
 
+      g.setAlpha(1)
       let knotR = max(0.7, r * 0.72)
       let alpha = (0.28 + 0.52 * depth) * (isOffline ? 0.4 : 1.0)
       g.setFillColor(RGB.mix(col, Self.whiteRGB, 0.62 + n.charge * 0.35).cgColor(alpha: alpha))
@@ -839,6 +1070,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
         pts2d.append(CGPoint(x: cx + rx * radius * p, y: cy + ry * radius * p))
       }
 
+      guard pts2d.count >= 3 else { continue }
       let avgZ = zSum / CGFloat(th.pts)
       if frontOnly ? (avgZ < 0) : (avgZ >= 0) { continue }
 
@@ -857,9 +1089,7 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
         let mid = CGPoint(x: (cur.x + next.x) * 0.5, y: (cur.y + next.y) * 0.5)
         g.addQuadCurve(to: mid, control: cur)
       }
-      if let last = pts2d.last {
-        g.addLine(to: last)
-      }
+      g.addLine(to: pts2d[pts2d.count - 1])
       g.strokePath()
     }
 
@@ -901,44 +1131,17 @@ public final class SWALivingTangleView: NSView, EffectUIHostedView {
     g.restoreGState()
   }
 
-  private func drawRadialGradient(
-    in g: CGContext,
-    center: CGPoint,
-    startRadius: CGFloat,
-    endRadius: CGFloat,
-    stops: [(CGFloat, CGColor)]
-  ) {
-    drawRadialGradient(
-      in: g,
-      startCenter: center,
-      startRadius: startRadius,
-      endCenter: center,
-      endRadius: endRadius,
-      stops: stops
-    )
-  }
-
-  private func drawRadialGradient(
-    in g: CGContext,
-    startCenter: CGPoint,
-    startRadius: CGFloat,
-    endCenter: CGPoint,
-    endRadius: CGFloat,
-    stops: [(CGFloat, CGColor)]
-  ) {
+  private func makeGradient(_ stops: [(CGFloat, CGColor)]) -> CGGradient? {
     let colors = stops.map(\.1) as CFArray
     let locations = stops.map(\.0)
-    guard let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) else {
-      return
+    return CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations)
+  }
+
+  private static func number(_ raw: Any, default fallback: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+    guard let value = (raw as? NSNumber)?.doubleValue, value.isFinite else {
+      return fallback
     }
-    g.drawRadialGradient(
-      gradient,
-      startCenter: startCenter,
-      startRadius: startRadius,
-      endCenter: endCenter,
-      endRadius: endRadius,
-      options: []
-    )
+    return clamp(CGFloat(value), lo, hi)
   }
 
   private static func clamp(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
