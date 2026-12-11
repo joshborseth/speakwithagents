@@ -3,38 +3,40 @@ import "@effect/ui-native/networking"
 import { AppState } from "@effect/ui-native/kit"
 import * as NativeApp from "@effect/ui-native/NativeApp"
 import { Layer } from "effect"
-import { DispatchVoiceAction, Home } from "./App.ts"
+import { ApplyGatewaySettings, DispatchVoiceAction, Home, ReadPasteboard } from "./App.ts"
 import { VoiceSession } from "./machine/VoiceMachine.ts"
 import { AudioBridge } from "./services/AudioBridge.ts"
 import { FeedbackService } from "./services/FeedbackService.ts"
-import { GatewayClient, type GatewayConfig } from "./services/GatewayClient.ts"
+import { GatewayClient } from "./services/GatewayClient.ts"
+import { GatewaySettings } from "./services/GatewaySettings.ts"
+import { GatewaySettingsStore, Pasteboard } from "./services/GatewaySettingsStore.ts"
 import { GlobalHotkeyService } from "./services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "./services/LiveActivityService.ts"
 
-interface RuntimeLaunchConfig {
-  readonly __SWA_GATEWAY__?: GatewayConfig | undefined
-}
-
-const gatewayConfig = (globalThis as unknown as RuntimeLaunchConfig).__SWA_GATEWAY__
-const hasConfiguredGateway = Boolean(gatewayConfig?.personalUrl || gatewayConfig?.workUrl)
-
+// The gateway client starts unconnected. GatewaySettings reads the saved URLs
+// from the Keychain, then connects (live), or leaves the settings screen up
+// with the demo option when nothing is saved.
 const platformServices = Layer.mergeAll(
   AudioBridge.layerNative,
   FeedbackService.layerNative,
   LiveActivityService.layerNative,
   GlobalHotkeyService.layerNative,
-  hasConfiguredGateway && gatewayConfig
-    ? GatewayClient.layerLive(gatewayConfig)
-    : GatewayClient.layerFake
+  GatewayClient.layerLive(),
+  GatewaySettingsStore.layerNative,
+  Pasteboard.layerNative
 )
 
-const sessionLayer = (
-  hasConfiguredGateway ? VoiceSession.layerLive : VoiceSession.layerDemo
-).pipe(Layer.provideMerge(platformServices))
+const sessionLayer = VoiceSession.layer.pipe(Layer.provideMerge(platformServices))
+
+const settingsLayer = GatewaySettings.layer.pipe(Layer.provideMerge(sessionLayer))
 
 const appServices = Layer.mergeAll(
-  DispatchVoiceAction.layer.pipe(Layer.provideMerge(sessionLayer)),
-  AppState.layerVisibility
+  DispatchVoiceAction.layer,
+  ApplyGatewaySettings.layer,
+  ReadPasteboard.layer
+).pipe(
+  Layer.provideMerge(settingsLayer),
+  Layer.merge(AppState.layerVisibility)
 )
 
 NativeApp.register(NativeApp.mount(Home, {}).pipe(Layer.provide(appServices)))

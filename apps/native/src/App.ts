@@ -1,5 +1,5 @@
 // Keep exports component-only / command-only so Fast Refresh preserves state.
-import { AppState, Dimensions, SafeArea, SFSymbol } from "@effect/ui-native/kit"
+import { AppState, Dimensions, Pressable, SafeArea, SFSymbol } from "@effect/ui-native/kit"
 import * as Native from "@effect/ui-native/Native"
 import {
   ActionReceipt,
@@ -16,12 +16,17 @@ import { Command, Subscription, UiSchema } from "effect/ui"
 import { ActionReceiptBar } from "./components/ActionReceipt.ts"
 import { AgentCapsule, AgentSwitcherPopover } from "./components/AgentCapsule.ts"
 import { ControlDock } from "./components/ControlDock.ts"
+import { GatewaySettingsPanel, SettingsButton } from "./components/GatewaySettingsPanel.ts"
 import { LivingTangle } from "./components/LivingTangle.ts"
 import { MacSidebar } from "./components/MacSidebar.ts"
 import { TranscriptPanel } from "./components/TranscriptPanel.ts"
 import { WaitingBanner } from "./components/WaitingBanner.ts"
 import { VoiceEvent, VoiceSession } from "./machine/VoiceMachine.ts"
 import { AudioBridge } from "./services/AudioBridge.ts"
+import { GatewaySettings, GatewaySettingsState, INITIAL_SETTINGS_STATE } from "./services/GatewaySettings.ts"
+import { Pasteboard } from "./services/GatewaySettingsStore.ts"
+import { GlobalHotkeyService } from "./services/GlobalHotkeyService.ts"
+import { validateDrafts } from "./settings/gatewayUrl.ts"
 import { envTheme, Nocturne, phaseLabel } from "./theme/Nocturne.ts"
 
 const SpeakerEnvironment = Schema.Literals(["personal", "work", "both", "offline"])
@@ -52,6 +57,8 @@ const SnapshotSchema = Schema.Struct({
   connected: Schema.Boolean
 })
 
+const Env = Schema.Literals(["personal", "work"])
+
 const VoiceActionSchema = Schema.Union([
   Schema.TaggedStruct("PressedTalk", {}),
   Schema.TaggedStruct("ReleasedTalk", {}),
@@ -76,8 +83,72 @@ const Message = UiSchema.TaggedEnum({
   SyncedSnapshot: { snapshot: SnapshotSchema },
   MeasuredLevel: { level: Schema.Number },
   ChangedAppState: { state: Schema.String },
-  ResizedWindow: { width: Schema.Number, height: Schema.Number }
+  ResizedWindow: { width: Schema.Number, height: Schema.Number },
+  OpenedSettings: {},
+  ClosedSettings: {},
+  SyncedSettings: { settings: GatewaySettingsState },
+  EditedDraft: { env: Env, value: Schema.String },
+  StartedEditingDraft: { env: Env },
+  FinishedEditingDraft: {},
+  PressedPaste: { env: Env },
+  PastedDraft: { env: Env, text: Schema.NullOr(Schema.String), error: Schema.NullOr(Schema.String) },
+  ClearedDraft: { env: Env },
+  PressedSaveSettings: {},
+  PressedUseDemo: {},
+  PressedClearSettings: {}
 })
+
+const SettingsActionSchema = Schema.Union([
+  Schema.TaggedStruct("Save", { personalUrl: Schema.NullOr(Schema.String), workUrl: Schema.NullOr(Schema.String) }),
+  Schema.TaggedStruct("UseDemo", {}),
+  Schema.TaggedStruct("Clear", {})
+])
+
+/** Saves, clears or switches gateways through `GatewaySettings`; the result arrives as settings state. */
+export class ApplyGatewaySettings extends Command.Service<ApplyGatewaySettings>()(
+  "swa/ApplyGatewaySettings",
+  {
+    args: { action: SettingsActionSchema }
+  }
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function*() {
+      const settings = yield* GatewaySettings
+      return ({ action }) => {
+        switch (action._tag) {
+          case "Save":
+            return settings.save({ personalUrl: action.personalUrl, workUrl: action.workUrl })
+          case "UseDemo":
+            return settings.useDemo
+          case "Clear":
+            return settings.clear
+        }
+      }
+    })
+  )
+}
+
+/** Reads the clipboard for a gateway field's Paste button. */
+export class ReadPasteboard extends Command.Service<ReadPasteboard>()(
+  "swa/ReadPasteboard",
+  {
+    args: { env: Env },
+    success: Message
+  }
+) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function*() {
+      const pasteboard = yield* Pasteboard
+      return ({ env }) =>
+        pasteboard.readText.pipe(
+          Effect.match({
+            onSuccess: (text) => Message.PastedDraft({ env, text, error: null }),
+            onFailure: (error) => Message.PastedDraft({ env, text: null, error: error.message })
+          })
+        )
+    })
+  )
+}
 
 export class DispatchVoiceAction extends Command.Service<DispatchVoiceAction>()(
   "swa/DispatchVoiceAction",
@@ -127,8 +198,32 @@ const HomeModel = Schema.Struct({
   windowHeight: Schema.Number,
   agentsMenuOpen: Schema.Boolean,
   transcriptOpen: Schema.Boolean,
-  expandedAttachments: Schema.Array(Schema.String)
+  expandedAttachments: Schema.Array(Schema.String),
+  settings: GatewaySettingsState,
+  settingsOpen: Schema.Boolean,
+  draftPersonal: Schema.String,
+  draftWork: Schema.String,
+  editingEnv: Schema.NullOr(Env),
+  settingsNotice: Schema.NullOr(Schema.String)
 })
+
+type HomeModel = typeof HomeModel.Type
+
+const settingsVisible = (model: HomeModel) => model.settingsOpen || model.settings.mode === "unconfigured"
+
+/** The offline banner's line: connecting, a failure reason, or plain unreachable. */
+const offlineMessage = (settings: GatewaySettingsState): string => {
+  const failed = (["personal", "work"] as const).find((env) => settings.status[env]._tag === "Failed")
+  if (failed !== undefined) {
+    const state = settings.status[failed]
+    const reason = state._tag === "Failed" ? state.reason : ""
+    return `${envTheme(failed).label} gateway: ${reason}. Retrying…`
+  }
+  if (settings.status.personal._tag === "Connecting" || settings.status.work._tag === "Connecting") {
+    return "Connecting to your gateway…"
+  }
+  return "Offline. Gateway unreachable. Retrying…"
+}
 
 const renderEnvBadge = <Msg>(
   h: Native.H<Msg>,
@@ -163,7 +258,8 @@ const renderEnvBadge = <Msg>(
 
 const renderMacTitlebar = <Msg>(
   h: Native.H<Msg>,
-  env: typeof SpeakerEnvironment.Type
+  env: typeof SpeakerEnvironment.Type,
+  settings: { readonly onOpen: Msg; readonly attention: boolean }
 ) => {
   const label =
     env === "personal"
@@ -210,6 +306,9 @@ const renderMacTitlebar = <Msg>(
         })
         .children("SpeakWithAgents"),
       h.view
+        .style({ flexDirection: "row", alignItems: "center", gap: 8 })
+        .children(
+      h.view
         .prop("testID", "mac-env-pill")
         .style({
           flexDirection: "row",
@@ -242,13 +341,17 @@ const renderMacTitlebar = <Msg>(
               fontWeight: "500"
             })
             .children(label)
+        ),
+          SettingsButton(h, { onPress: settings.onOpen, isMac: true, attention: settings.attention })
         )
     )
 }
 
-const renderOfflineBanner = <Msg>(h: Native.H<Msg>, isMac: boolean) =>
-  h.view
+const renderOfflineBanner = <Msg>(h: Native.H<Msg>, isMac: boolean, text: string, onPress: Msg) =>
+  Pressable(h, { onPress, props: { pressedStyle: { opacity: 0.85 } } })
     .prop("testID", "offline-banner")
+    .prop("role", "button")
+    .prop("accessibilityLabel", `${text} Tap for gateway settings.`)
     .style({
       position: "absolute",
       top: isMac ? 14 : 10,
@@ -277,7 +380,8 @@ const renderOfflineBanner = <Msg>(h: Native.H<Msg>, isMac: boolean) =>
           fontSize: 12.5,
           flexShrink: 1
         })
-        .children("Offline. Gateway unreachable. Retrying…")
+        .prop("testID", "offline-banner-text")
+        .children(text)
     )
 
 export const Home = Native.component({
@@ -314,7 +418,13 @@ export const Home = Native.component({
     windowHeight: 844,
     agentsMenuOpen: false,
     transcriptOpen: false,
-    expandedAttachments: []
+    expandedAttachments: [],
+    settings: INITIAL_SETTINGS_STATE,
+    settingsOpen: false,
+    draftPersonal: "",
+    draftWork: "",
+    editingEnv: null,
+    settingsNotice: null
   }),
   update: {
     PressedTalk: ($) =>
@@ -372,7 +482,76 @@ export const Home = Native.component({
       $.evolve({
         windowWidth: width > 0 ? width : $.model.windowWidth,
         windowHeight: height > 0 ? height : $.model.windowHeight
+      }),
+    OpenedSettings: ($) =>
+      $.evolve({
+        settingsOpen: true,
+        agentsMenuOpen: false,
+        draftPersonal: $.model.settings.personalUrl ?? "",
+        draftWork: $.model.settings.workUrl ?? "",
+        editingEnv: null,
+        settingsNotice: null
+      }),
+    ClosedSettings: ($) => $.evolve({ settingsOpen: false, editingEnv: null, settingsNotice: null }),
+    SyncedSettings: ($, { settings }) => {
+      // Saved URLs arriving at launch fill the drafts the screen will show.
+      const loaded = $.model.settings.mode === "loading" && settings.mode !== "loading"
+      return $.evolve({
+        settings,
+        draftPersonal: loaded ? settings.personalUrl ?? "" : $.model.draftPersonal,
+        draftWork: loaded ? settings.workUrl ?? "" : $.model.draftWork
       })
+    },
+    EditedDraft: ($, { env, value }) =>
+      $.evolve(env === "personal" ? { draftPersonal: value, settingsNotice: null } : { draftWork: value, settingsNotice: null }),
+    StartedEditingDraft: ($, { env }) => $.evolve({ editingEnv: env }),
+    FinishedEditingDraft: ($) => $.evolve({ editingEnv: null }),
+    PressedPaste: ($, { env }) => $.run(ReadPasteboard.make({ env })),
+    PastedDraft: ($, { env, error, text }) => {
+      if (text === null) {
+        return $.evolve({
+          settingsNotice: error === null ? "The clipboard has no text to paste." : `Couldn't read the clipboard: ${error}`
+        })
+      }
+      const value = text.trim()
+      return $.evolve(
+        env === "personal"
+          ? { draftPersonal: value, editingEnv: null, settingsNotice: null }
+          : { draftWork: value, editingEnv: null, settingsNotice: null }
+      )
+    },
+    ClearedDraft: ($, { env }) =>
+      $.evolve(env === "personal" ? { draftPersonal: "", settingsNotice: null } : { draftWork: "", settingsNotice: null }),
+    PressedSaveSettings: ($) => {
+      const result = validateDrafts({ personal: $.model.draftPersonal, work: $.model.draftWork })
+      if (result._tag === "Invalid") {
+        return $.evolve({ settingsNotice: "Fix the URL marked in red, then save again." })
+      }
+      const nothingSaved = $.model.settings.personalUrl === null && $.model.settings.workUrl === null
+      if (result.urls.personalUrl === null && result.urls.workUrl === null && nothingSaved) {
+        return $.evolve({ settingsNotice: "Paste at least one gateway URL, or use the demo agents." })
+      }
+      // Stay on the screen (it may be the first-run one) to show each gateway connecting.
+      return $.evolve({
+        settingsOpen: true,
+        editingEnv: null,
+        settingsNotice: null,
+        draftPersonal: result.urls.personalUrl ?? "",
+        draftWork: result.urls.workUrl ?? ""
+      }).run(
+        ApplyGatewaySettings.make({
+          action: { _tag: "Save", personalUrl: result.urls.personalUrl, workUrl: result.urls.workUrl }
+        })
+      )
+    },
+    PressedUseDemo: ($) =>
+      $.evolve({ settingsOpen: false, editingEnv: null, settingsNotice: null }).run(
+        ApplyGatewaySettings.make({ action: { _tag: "UseDemo" } })
+      ),
+    PressedClearSettings: ($) =>
+      $.evolve({ draftPersonal: "", draftWork: "", editingEnv: null, settingsNotice: null }).run(
+        ApplyGatewaySettings.make({ action: { _tag: "Clear" } })
+      )
   },
   subscriptions: ({ model }) => [
     Subscription.make(
@@ -392,6 +571,20 @@ export const Home = Native.component({
           Stream.map((level) => Message.MeasuredLevel({ level }))
         )
       ),
+    Subscription.make(
+      "gateway-settings",
+      Stream.unwrap(Effect.map(Effect.service(GatewaySettings), (settings) => settings.state)).pipe(
+        Stream.map((settings) => Message.SyncedSettings({ settings }))
+      )
+    ),
+    // The macOS menu bar's "Gateway settings…" item.
+    Subscription.make(
+      "menu-open-settings",
+      Stream.unwrap(Effect.map(Effect.service(GlobalHotkeyService), (hotkey) => hotkey.hotkeyEvents)).pipe(
+        Stream.filter((event) => event === "openSettings"),
+        Stream.map(() => Message.OpenedSettings())
+      )
+    ),
     AppState.onChange((state) => Message.ChangedAppState({ state })),
     Dimensions.onChange(({ window }) =>
       Message.ResizedWindow({ width: window.width, height: window.height })
@@ -429,7 +622,14 @@ export const Home = Native.component({
             isMac,
             onListen: (agentId) => Message.TappedWaitingBanner({ agentId })
           }),
-        model.phase === "Offline" && renderOfflineBanner(h, isMac),
+        model.phase === "Offline" &&
+          renderOfflineBanner(h, isMac, offlineMessage(model.settings), Message.OpenedSettings()),
+        !isMac &&
+          SettingsButton(h, {
+            onPress: Message.OpenedSettings(),
+            isMac: false,
+            attention: model.phase === "Offline"
+          }),
         !isMac &&
           AgentCapsule(h, {
             agents: model.agents,
@@ -558,7 +758,25 @@ export const Home = Native.component({
           expandedAttachments: model.expandedAttachments,
           onClose: Message.ClosedTranscript(),
           onToggleAttachment: (key) => Message.ToggledAttachment({ key })
-        })
+        }),
+        settingsVisible(model) &&
+          GatewaySettingsPanel(h, {
+            isMac,
+            settings: model.settings,
+            drafts: { personal: model.draftPersonal, work: model.draftWork },
+            editing: model.editingEnv,
+            notice: model.settingsNotice,
+            dismissable: model.settings.mode !== "unconfigured",
+            onEditDraft: (env, value) => Message.EditedDraft({ env, value }),
+            onStartEditing: (env) => Message.StartedEditingDraft({ env }),
+            onFinishEditing: Message.FinishedEditingDraft(),
+            onPaste: (env) => Message.PressedPaste({ env }),
+            onClearDraft: (env) => Message.ClearedDraft({ env }),
+            onSave: Message.PressedSaveSettings(),
+            onClear: Message.PressedClearSettings(),
+            onUseDemo: Message.PressedUseDemo(),
+            onClose: Message.ClosedSettings()
+          })
       )
 
     if (isMac) {
@@ -566,7 +784,10 @@ export const Home = Native.component({
         .prop("testID", "app-root-mac")
         .style({ flex: 1, backgroundColor: Nocturne.colors.void })
         .children(
-          renderMacTitlebar(h, model.activeSpeaker.environment),
+          renderMacTitlebar(h, model.activeSpeaker.environment, {
+            onOpen: Message.OpenedSettings(),
+            attention: model.phase === "Offline"
+          }),
           h.view
             .style({ flex: 1, flexDirection: "row" })
             .children(
