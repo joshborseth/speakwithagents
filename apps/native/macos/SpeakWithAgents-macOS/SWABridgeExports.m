@@ -40,3 +40,15 @@ RCT_EXTERN_METHOD(updateMenuBar:(NSDictionary *)payload)
 RCT_EXTERN_METHOD(setHotkeyEnabled:(BOOL)enabled)
 RCT_EXTERN_METHOD(openMainWindow)
 @end
+
+@interface RCT_EXTERN_MODULE(SWAGatewaySettings, NSObject)
+RCT_EXTERN_METHOD(load:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(save:(NSDictionary *)payload
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(clear:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(readClipboard:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject)
+@end

@@ -17,6 +17,14 @@ export interface GatewaySettings {
   readonly t3WsBearerFile: string
   readonly t3HostProjectId: string | undefined
   readonly t3HostThreadId: string | undefined
+  /** Empty directory the Host's own T3 project points at. */
+  readonly hostWorkspace: string
+  readonly hostModel: { readonly instanceId: string; readonly model: string }
+  readonly hostTimeoutMs: number
+  /** File holding the gateway access token (created on first `serve`). */
+  readonly tokenFile: string
+  /** SWA_DRY_RUN_ACTIONS=1: only act on "SWA smoke" threads and the Host; log everything else. */
+  readonly dryRunActions: boolean
   readonly hexBin: string
   readonly hexModel: string
   readonly hexLanguage: string

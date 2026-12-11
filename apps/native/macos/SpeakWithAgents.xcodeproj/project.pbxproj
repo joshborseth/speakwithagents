@@ -11,6 +11,7 @@
 		514201522437B4B40078DB4F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 514201512437B4B40078DB4F /* Assets.xcassets */; };
 		B20100012D00000100574102 /* SWALivingTangleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20100022D00000100574102 /* SWALivingTangleView.swift */; };
 		B20100032D00000100574102 /* SWAAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20100042D00000100574102 /* SWAAudioBridge.swift */; };
+		B20100F12D00000100574102 /* SWAGatewaySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20100F22D00000100574102 /* SWAGatewaySettings.swift */; };
 		B20100052D00000100574102 /* SWASoundCue.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20100062D00000100574102 /* SWASoundCue.swift */; };
 		B20100072D00000100574102 /* SWAMenuBarAndHotkey.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20100082D00000100574102 /* SWAMenuBarAndHotkey.swift */; };
 		B20100092D00000100574102 /* SWANativeBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = B201000A2D00000100574102 /* SWANativeBootstrap.swift */; };
@@ -28,6 +29,7 @@
 		514201592437B4B40078DB4F /* SpeakWithAgents.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = SpeakWithAgents.entitlements; sourceTree = "<group>"; };
 		B20100022D00000100574102 /* SWALivingTangleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWALivingTangleView.swift; sourceTree = "<group>"; };
 		B20100042D00000100574102 /* SWAAudioBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWAAudioBridge.swift; sourceTree = "<group>"; };
+		B20100F22D00000100574102 /* SWAGatewaySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWAGatewaySettings.swift; sourceTree = "<group>"; };
 		B20100062D00000100574102 /* SWASoundCue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWASoundCue.swift; sourceTree = "<group>"; };
 		B20100082D00000100574102 /* SWAMenuBarAndHotkey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWAMenuBarAndHotkey.swift; sourceTree = "<group>"; };
 		B201000A2D00000100574102 /* SWANativeBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SWANativeBootstrap.swift; sourceTree = "<group>"; };
@@ -68,6 +70,7 @@
 				B201000A2D00000100574102 /* SWANativeBootstrap.swift */,
 				B20100022D00000100574102 /* SWALivingTangleView.swift */,
 				B20100042D00000100574102 /* SWAAudioBridge.swift */,
+				B20100F22D00000100574102 /* SWAGatewaySettings.swift */,
 				B20100062D00000100574102 /* SWASoundCue.swift */,
 				B20100082D00000100574102 /* SWAMenuBarAndHotkey.swift */,
 				B201000C2D00000100574102 /* SWABridgeExports.m */,
@@ -296,6 +299,7 @@
 				B20100092D00000100574102 /* SWANativeBootstrap.swift in Sources */,
 				B20100012D00000100574102 /* SWALivingTangleView.swift in Sources */,
 				B20100032D00000100574102 /* SWAAudioBridge.swift in Sources */,
+				B20100F12D00000100574102 /* SWAGatewaySettings.swift in Sources */,
 				B20100052D00000100574102 /* SWASoundCue.swift in Sources */,
 				B20100072D00000100574102 /* SWAMenuBarAndHotkey.swift in Sources */,
 				B201000B2D00000100574102 /* SWABridgeExports.m in Sources */,

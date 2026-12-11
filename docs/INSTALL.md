@@ -1,0 +1,147 @@
+# Installing SpeakWithAgents
+
+Every push to `main` builds both apps on GitHub Actions and publishes them to the rolling
+[`nightly` prerelease](https://github.com/joshborseth/speakwithagents/releases/tag/nightly).
+The release is replaced on each build, so these links always fetch the newest one:
+
+| Platform | Download | What it is |
+| --- | --- | --- |
+| Mac | [`SpeakWithAgents-macOS.zip`](https://github.com/joshborseth/speakwithagents/releases/download/nightly/SpeakWithAgents-macOS.zip) | Universal app (Apple silicon and Intel), ad-hoc signed, not notarized |
+| iPhone | [`SpeakWithAgents-iOS.ipa`](https://github.com/joshborseth/speakwithagents/releases/download/nightly/SpeakWithAgents-iOS.ipa) | Unsigned app, to be signed by a sideloading tool with your Apple ID |
+
+`SHA256SUMS.txt` on the same release lists the checksums. The release notes name the commit
+each build came from.
+
+The project has no paid Apple Developer Program membership, so neither app is notarized or
+distributed through the App Store. Both install fine with a free Apple ID, as described below.
+
+## Mac
+
+Requires macOS 14 or later.
+
+1. Download `SpeakWithAgents-macOS.zip` and open it. Finder unzips it to `SpeakWithAgents.app`.
+2. Drag `SpeakWithAgents.app` into **Applications**.
+3. Open it. On macOS 15 and later, macOS refuses with "Apple could not verify
+   'SpeakWithAgents' is free of malware". That is expected: the app is signed ad hoc, not by an
+   identified developer, and is not notarized. Click **Done**, then allow it in one of two ways:
+   - **System Settings → Privacy & Security**, scroll to the Security section, click
+     **Open Anyway** next to "SpeakWithAgents was blocked", enter your password, and click
+     **Open Anyway** again; or
+   - in Terminal, remove the download quarantine flag and open it normally:
+
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/SpeakWithAgents.app
+     open /Applications/SpeakWithAgents.app
+     ```
+
+4. When asked, allow microphone access. If you dismissed the prompt, turn it on in
+   **System Settings → Privacy & Security → Microphone**.
+
+### Updating the Mac app
+
+Quit the app, then replace `/Applications/SpeakWithAgents.app` with the new download and repeat
+step 3. Each build has a new ad-hoc signature, so macOS may ask for microphone access again. If
+the Microphone switch is on but the app hears nothing, reset the permission and relaunch:
+
+```bash
+tccutil reset Microphone "$(defaults read /Applications/SpeakWithAgents.app/Contents/Info CFBundleIdentifier)"
+```
+
+## iPhone (sideloading with a free Apple ID)
+
+Requires iOS 17 or later. Apple limits free Apple IDs as follows:
+
+- an installed app stops opening **7 days** after it was signed, until you refresh (re-sign) it;
+- at most 3 sideloaded apps can be active at once, and at most 10 app IDs can be registered per
+  7 days.
+
+Use a secondary Apple ID if you prefer: the sideloading tools sign in to Apple with it.
+
+### Option A: SideStore (refreshes on the phone)
+
+[SideStore](https://sidestore.io) runs on the iPhone and can re-sign apps over Wi-Fi without a
+computer, so the weekly refresh is a tap.
+
+1. Install SideStore by following its official guide at <https://docs.sidestore.io>. The
+   one-time setup needs a computer to create a pairing file and the VPN app the guide names.
+2. On the iPhone, download `SpeakWithAgents-iOS.ipa` from the
+   [nightly release](https://github.com/joshborseth/speakwithagents/releases/tag/nightly) in
+   Safari (it lands in Files → Downloads).
+3. In SideStore, open **My Apps**, tap **+**, and choose the `.ipa`.
+4. Before the 7 days run out, open SideStore and tap **Refresh All**.
+
+AltStore works the same way with AltServer running on a computer on the same network.
+
+### Option B: Sideloadly (from a Mac or Windows PC)
+
+1. Install [Sideloadly](https://sideloadly.io) on your computer and connect the iPhone by USB.
+   Unlock the phone and tap **Trust** if it asks.
+2. Drag `SpeakWithAgents-iOS.ipa` into Sideloadly, enter your Apple ID, and click **Start**.
+3. Repeat within 7 days to renew. Sideloadly can also renew automatically over Wi-Fi while the
+   computer is on.
+
+### First launch on the iPhone
+
+1. If iOS says "Untrusted Developer", open **Settings → General → VPN & Device Management**, tap
+   your Apple ID under Developer App, and tap **Trust**.
+2. If iOS asks for Developer Mode, turn it on in **Settings → Privacy & Security → Developer
+   Mode** and restart the phone when asked.
+3. Allow microphone access when SpeakWithAgents asks.
+
+## Connecting the app to your gateway
+
+The app talks to a SpeakWithAgents gateway running next to your T3 Code server. Until you
+connect one, it offers demo agents so you can try the interface.
+
+1. Make the gateway reachable from your devices over HTTPS. With Tailscale, on the gateway
+   machine:
+
+   ```bash
+   tailscale serve --bg --https=5443 http://127.0.0.1:8787
+   ```
+
+   The app needs `wss://`: iOS refuses unencrypted connections to other machines.
+2. Print the URL to paste into the app (it contains the gateway's access token, so treat it like
+   a password):
+
+   ```bash
+   cd packages/gateway
+   bun src/main.ts pair --public-url wss://<your-machine>.<your-tailnet>.ts.net:5443/rpc
+   ```
+
+3. In the app, open **Gateway settings** (shown at first launch, or the gear on the main screen),
+   paste the URL into **Personal gateway** (and a second gateway's URL into **Work gateway** if
+   you run one), and tap **Save & connect**.
+
+## Building from source in Xcode (fallback)
+
+Use this if you prefer to sign the apps yourself, or the downloads above do not work. You need a
+Mac with Xcode 16 or later, Node.js 22, [Bun](https://bun.sh), Ruby with Bundler, and a free Apple
+ID added in **Xcode → Settings → Accounts**.
+
+```bash
+git clone https://github.com/joshborseth/speakwithagents.git
+cd speakwithagents
+bun install
+cd apps/native
+bundle install
+```
+
+iPhone:
+
+```bash
+bun run pods:ios
+open ios/SpeakWithAgents.xcworkspace
+```
+
+Mac:
+
+```bash
+bun run pods:macos
+open macos/SpeakWithAgents.xcworkspace
+```
+
+In Xcode, select the app target, open **Signing & Capabilities**, choose your
+**Personal Team**, and change the bundle identifier to something unique if Xcode reports it is
+taken. Choose your iPhone (connected by USB) or **My Mac** as the destination and press **⌘R**.
+An iPhone build made this way also expires after 7 days; run it again from Xcode to renew.

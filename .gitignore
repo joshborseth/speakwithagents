@@ -19,3 +19,6 @@ models/
 DerivedData/
 *.xcuserstate
 xcuserdata/
+
+# agent worktrees
+.claude/

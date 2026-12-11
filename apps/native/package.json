@@ -12,7 +12,8 @@
     "bundle:ios": "mkdir -p dist/ios && NODE_ENV=production react-native bundle --platform ios --entry-file index.js --dev false --bundle-output dist/ios/main.jsbundle --assets-dest dist/ios",
     "bundle:macos": "mkdir -p dist/macos && NODE_ENV=production react-native bundle --platform macos --entry-file index.js --dev false --bundle-output dist/macos/main.jsbundle --assets-dest dist/macos",
     "typecheck": "tsc --noEmit -p . --checkers 1",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:macos": "RN_PLATFORM=macos vitest run"
   },
   "dependencies": {
     "@effect/ui-native": "4.2.1",

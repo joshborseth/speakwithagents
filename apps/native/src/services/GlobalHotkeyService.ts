@@ -1,7 +1,7 @@
 import * as Native from "@effect/ui-native/Native"
 import { Context, Effect, Layer, PubSub, Queue, Ref, Stream } from "effect"
 
-export type HotkeyEvent = "down" | "up" | "toggleHandsFree" | "openWindow"
+export type HotkeyEvent = "down" | "up" | "toggleHandsFree" | "openWindow" | "openSettings"
 
 export interface MenuBarPayload {
   readonly waitingCount: number
@@ -17,7 +17,8 @@ export interface GlobalHotkeyFakeHandle {
 }
 
 const isHotkeyEvent = (value: unknown): value is HotkeyEvent =>
-  value === "down" || value === "up" || value === "toggleHandsFree" || value === "openWindow"
+  value === "down" || value === "up" || value === "toggleHandsFree" || value === "openWindow" ||
+  value === "openSettings"
 
 /**
  * macOS global hotkey (Option+Space) + menu bar status item bridge

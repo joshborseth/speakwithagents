@@ -154,6 +154,55 @@ export const AGENT_PERSONAS: ReadonlyArray<Persona> = [
   })
 ]
 
+const extraPersona = (
+  id: string,
+  name: string,
+  kokoroVoice: string,
+  lang: "en-us" | "en-gb",
+  colorHex: string,
+  accentHex: string,
+  [breathRate, tightness, sparkRate, twitchiness, writheSpeed]: readonly [number, number, number, number, number]
+): Persona =>
+  new Persona({
+    id,
+    name,
+    kokoroVoice,
+    lang,
+    colorHex,
+    accentHex,
+    movement: new MovementSignature({ id: `${id}-signature`, breathRate, tightness, sparkRate, twitchiness, writheSpeed })
+  })
+
+/**
+ * The rest of the English kokoro-v1.0 voices (af_nova stays with the Host), each with a short,
+ * distinct first name that speech-to-text hears reliably. Together with the eight above this gives
+ * 27 personas, so the gateway can keep every listed agent's name unique.
+ */
+const EXTRA_PERSONAS: ReadonlyArray<Persona> = [
+  extraPersona("ruby", "Ruby", "af_alloy", "en-us", "#e5484d", "#ffc7c9", [1.04, 0.94, 1.16, 0.86, 1.08]),
+  extraPersona("nora", "Nora", "af_aoede", "en-us", "#d6a2f0", "#f2dcfc", [0.94, 0.97, 0.98, 0.6, 0.96]),
+  extraPersona("jessica", "Jessica", "af_jessica", "en-us", "#ff9ec4", "#ffe0ec", [1.12, 0.93, 1.22, 0.92, 1.14]),
+  extraPersona("kate", "Kate", "af_kore", "en-us", "#7aa7ff", "#d3e2ff", [1.0, 0.92, 1.3, 1.0, 1.1]),
+  extraPersona("nicole", "Nicole", "af_nicole", "en-us", "#c9a0ff", "#ebdcff", [0.88, 0.98, 0.9, 0.5, 0.92]),
+  extraPersona("river", "River", "af_river", "en-us", "#3fb8af", "#c4f0ec", [0.96, 0.9, 1.02, 0.66, 1.2]),
+  extraPersona("sarah", "Sarah", "af_sarah", "en-us", "#f7c948", "#fdedb5", [1.06, 0.96, 1.08, 0.74, 1.0]),
+  extraPersona("skye", "Skye", "af_sky", "en-us", "#8fd3fe", "#dcf2ff", [1.18, 1.0, 1.26, 0.96, 1.24]),
+  extraPersona("adam", "Adam", "am_adam", "en-us", "#c2703d", "#f0cfb8", [0.8, 0.87, 0.96, 0.7, 0.84]),
+  extraPersona("owen", "Owen", "am_echo", "en-us", "#5fa8d3", "#cbe6f5", [0.9, 0.9, 1.06, 0.64, 0.98]),
+  extraPersona("eric", "Eric", "am_eric", "en-us", "#9acd32", "#e2f5bd", [1.1, 0.95, 1.2, 1.02, 1.12]),
+  extraPersona("liam", "Liam", "am_liam", "en-us", "#20c997", "#c0f2e2", [1.16, 0.97, 1.34, 1.08, 1.18]),
+  extraPersona("oscar", "Oscar", "am_onyx", "en-us", "#8892b0", "#d7dbea", [0.74, 0.86, 0.88, 0.62, 0.8]),
+  extraPersona("hugo", "Hugo", "am_santa", "en-us", "#e8590c", "#ffd0b5", [0.82, 0.9, 1.0, 0.56, 0.86]),
+  extraPersona("grace", "Grace", "bf_isabella", "en-gb", "#f783ac", "#ffd6e5", [0.98, 0.95, 1.04, 0.68, 1.04]),
+  extraPersona("lily", "Lily", "bf_lily", "en-gb", "#b5e48c", "#e6f7d6", [1.2, 0.99, 1.28, 1.1, 1.2]),
+  extraPersona("daniel", "Daniel", "bm_daniel", "en-gb", "#4c6ef5", "#cdd6fd", [0.84, 0.89, 1.02, 0.6, 0.9]),
+  extraPersona("felix", "Felix", "bm_fable", "en-gb", "#fab005", "#feeab0", [1.22, 1.01, 1.4, 1.2, 1.26]),
+  extraPersona("lewis", "Lewis", "bm_lewis", "en-gb", "#748ffc", "#d5ddfe", [0.78, 0.88, 0.94, 0.66, 0.82])
+]
+
+/** Every agent persona: the original eight first, then the extended set. Names and voices are unique. */
+export const ALL_AGENT_PERSONAS: ReadonlyArray<Persona> = [...AGENT_PERSONAS, ...EXTRA_PERSONAS]
+
 /** Deterministic persona assignment from a T3 thread ID (can be overridden per entity). */
 export const personaForThreadId = (threadId: string): Persona => {
   let hash = 2166136261
@@ -161,9 +210,9 @@ export const personaForThreadId = (threadId: string): Persona => {
     hash ^= threadId.charCodeAt(i)
     hash = Math.imul(hash, 16777619)
   }
-  const index = (hash >>> 0) % AGENT_PERSONAS.length
-  return AGENT_PERSONAS[index]!
+  const index = (hash >>> 0) % ALL_AGENT_PERSONAS.length
+  return ALL_AGENT_PERSONAS[index]!
 }
 
 export const personaById = (id: string): Persona | undefined =>
-  id === HOST_PERSONA.id ? HOST_PERSONA : AGENT_PERSONAS.find((p) => p.id === id)
+  id === HOST_PERSONA.id ? HOST_PERSONA : ALL_AGENT_PERSONAS.find((p) => p.id === id)

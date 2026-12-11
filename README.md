@@ -61,9 +61,18 @@ bun run gateway serve --demo --env personal --port 8787
    bun run gateway serve --env personal --port 8787 --db ./data/personal.sqlite
    ```
 
+## Download & install (Mac and iPhone)
+
+Every push to `main` publishes fresh builds to the rolling [`nightly` prerelease](https://github.com/joshborseth/speakwithagents/releases/tag/nightly):
+
+- **Mac:** [`SpeakWithAgents-macOS.zip`](https://github.com/joshborseth/speakwithagents/releases/download/nightly/SpeakWithAgents-macOS.zip), a universal app, ad-hoc signed (not notarized, so allow it once under Privacy & Security).
+- **iPhone:** [`SpeakWithAgents-iOS.ipa`](https://github.com/joshborseth/speakwithagents/releases/download/nightly/SpeakWithAgents-iOS.ipa), unsigned, for sideloading with SideStore, AltStore or Sideloadly and a free Apple ID (re-sign every 7 days).
+
+Step-by-step instructions, including first launch and building from source, are in **[docs/INSTALL.md](./docs/INSTALL.md)**.
+
 ## Building & sideloading on Apple devices (free Apple ID)
 
-GitHub Actions (`.github/workflows/apple.yml`) builds unsigned iOS and macOS bundles on macOS runners for every push/PR. To sideload onto your iPhone with a free Apple ID (7-day re-sign, no paid Developer Program required):
+GitHub Actions builds the apps on macOS runners: `.github/workflows/apple.yml` on every pull request (workflow artifacts) and `.github/workflows/release.yml` on every push to `main` (the `nightly` release); both use `.github/workflows/build-apple.yml`. To build and run on your iPhone from Xcode with a free Apple ID instead (7-day re-sign, no paid Developer Program required):
 
 ```bash
 cd apps/native

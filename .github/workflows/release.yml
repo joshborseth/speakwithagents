@@ -1,0 +1,132 @@
+name: Nightly Release
+
+# Builds the iOS .ipa and the macOS .zip and publishes them to a rolling prerelease.
+#   push to main             -> release tag `nightly`
+#   manual run on main       -> release tag `nightly`
+#   manual run on a branch   -> release tag `nightly-<branch>` (for testing a branch build)
+# The release and its tag are deleted and recreated on every run, so the download
+# links below always point at the newest build:
+#   https://github.com/<owner>/<repo>/releases/download/nightly/SpeakWithAgents-macOS.zip
+#   https://github.com/<owner>/<repo>/releases/download/nightly/SpeakWithAgents-iOS.ipa
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    uses: ./.github/workflows/build-apple.yml
+    with:
+      configuration: Release
+      retention-days: 7
+
+  publish:
+    name: Publish prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Choose release tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            tag="nightly"
+          else
+            slug=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-' | sed -E 's/-+/-/g; s/^-|-$//g')
+            tag="nightly-${slug}"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $tag"
+
+      - name: Write checksums and release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          test -s SpeakWithAgents-macOS.zip
+          test -s SpeakWithAgents-iOS.ipa
+          sha256sum SpeakWithAgents-macOS.zip SpeakWithAgents-iOS.ipa > SHA256SUMS.txt
+
+          short_sha="${GITHUB_SHA::7}"
+          built_at="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          server="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "Rolling build of \`$GITHUB_REF_NAME\`. It is replaced on every run."
+            echo
+            echo "- Commit: [\`$short_sha\`]($server/commit/$GITHUB_SHA) (\`$GITHUB_SHA\`)"
+            echo "- Built: $built_at"
+            echo "- Workflow run: $server/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "## Mac (\`SpeakWithAgents-macOS.zip\`)"
+            echo
+            echo "Universal (Apple silicon and Intel), ad-hoc signed, not notarized."
+            echo
+            echo "1. Download and unzip, then move \`SpeakWithAgents.app\` to Applications."
+            echo "2. Open it once. macOS blocks it because it is not notarized."
+            echo "3. Open System Settings → Privacy & Security, scroll down and click **Open Anyway**,"
+            echo "   or run \`xattr -dr com.apple.quarantine /Applications/SpeakWithAgents.app\`."
+            echo "4. Allow microphone access when asked."
+            echo
+            echo "## iPhone (\`SpeakWithAgents-iOS.ipa\`)"
+            echo
+            echo "Unsigned. Install it with SideStore, AltStore or Sideloadly using a free Apple ID;"
+            echo "free-account installs expire after 7 days and must be refreshed."
+            echo
+            echo "Full instructions: $server/blob/$GITHUB_SHA/docs/INSTALL.md"
+            echo
+            echo "## Checksums (SHA-256)"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../release-notes.md
+          cat ../release-notes.md
+
+      - name: Replace prerelease
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --cleanup-tag --yes
+          fi
+          # A tag can outlive its release; remove it so it is recreated at this commit.
+          gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$TAG" >/dev/null 2>&1 || true
+
+          gh release create "$TAG" \
+            dist/SpeakWithAgents-macOS.zip \
+            dist/SpeakWithAgents-iOS.ipa \
+            dist/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Nightly ($GITHUB_REF_NAME, ${GITHUB_SHA::7})" \
+            --notes-file release-notes.md \
+            --prerelease \
+            --latest=false
+
+          url=$(gh release view "$TAG" --json url --jq .url)
+          echo "Published $url"
+          echo "### Published [$TAG]($url)" >> "$GITHUB_STEP_SUMMARY"

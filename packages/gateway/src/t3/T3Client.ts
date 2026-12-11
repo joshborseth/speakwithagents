@@ -21,6 +21,9 @@ export interface T3ThreadSummary {
   readonly status: AgentStatus
   readonly pending: PendingQuestion | null
   readonly updatedAtMs: number
+  readonly settled: boolean
+  readonly archived: boolean
+  readonly parentThreadId: string | null
 }
 
 export interface T3MessageItem {
@@ -28,29 +31,56 @@ export interface T3MessageItem {
   readonly role: "user" | "assistant" | "system"
   readonly text: string
   readonly createdAtMs: number
+  readonly runId: string | null
 }
+
+export interface T3ModelSelection {
+  readonly instanceId: string
+  readonly model: string
+}
+
+export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access"
 
 export type T3MilestoneEvent =
   | {
-      readonly _tag: "RunSettled"
-      readonly threadId: AgentId
-      readonly runId: string
-      readonly latestText: string
-    }
+    readonly _tag: "RunSettled"
+    readonly threadId: AgentId
+    readonly runId: string
+    readonly outcome: string
+  }
   | {
-      readonly _tag: "NeedsInput"
-      readonly threadId: AgentId
-      readonly pending: PendingQuestion
-    }
+    readonly _tag: "NeedsInput"
+    readonly threadId: AgentId
+    readonly requestId: string
+    readonly kind: "approval" | "user_input"
+  }
   | {
-      readonly _tag: "InputResolved"
-      readonly threadId: AgentId
-      readonly requestId: string
-    }
+    readonly _tag: "InputResolved"
+    readonly threadId: AgentId
+    readonly requestId: string
+  }
+
+export interface T3RunWaitResult {
+  /** T3 run status (completed, failed, interrupted, running, ...). */
+  readonly status: string
+  readonly timedOut: boolean
+}
 
 export class T3Client extends Context.Service<T3Client, {
   readonly listProjects: () => Effect.Effect<ReadonlyArray<T3ProjectSummary>, GatewayUnavailable>
-  readonly listThreads: () => Effect.Effect<ReadonlyArray<T3ThreadSummary>, GatewayUnavailable>
+  readonly createProject: (args: {
+    readonly title: string
+    readonly workspaceRoot: string
+    readonly defaultModelSelection: T3ModelSelection
+  }) => Effect.Effect<string, GatewayUnavailable>
+  /** Newest first. Includes settled, archived and child threads; callers filter. */
+  readonly listThreads: (options?: {
+    readonly projectId?: string
+    readonly titleContains?: string
+    readonly limit?: number
+  }) => Effect.Effect<ReadonlyArray<T3ThreadSummary>, GatewayUnavailable>
+  readonly getThread: (threadId: AgentId) => Effect.Effect<T3ThreadSummary, GatewayUnavailable>
+  /** Oldest first (the newest `limit` messages). */
   readonly readThreadMessages: (
     threadId: AgentId,
     limit?: number
@@ -59,13 +89,21 @@ export class T3Client extends Context.Service<T3Client, {
     readonly projectId: string
     readonly title: string
     readonly message: string
-    readonly model?: string
+    readonly modelSelection?: T3ModelSelection
+    readonly runtimeMode?: T3RuntimeMode
   }) => Effect.Effect<AgentId, GatewayUnavailable>
   readonly sendMessage: (args: {
     readonly threadId: AgentId
     readonly message: string
     readonly mode: "restart" | "queue"
-  }) => Effect.Effect<{ readonly runId: string; readonly latestReply?: string }, GatewayUnavailable>
+    readonly freshContext?: boolean
+  }) => Effect.Effect<{ readonly runId: string }, GatewayUnavailable>
+  /** Blocks until the run leaves the running states or `timeoutMs` passes. */
+  readonly waitForRun: (args: {
+    readonly threadId: AgentId
+    readonly runId: string
+    readonly timeoutMs: number
+  }) => Effect.Effect<T3RunWaitResult, GatewayUnavailable>
   readonly interruptThread: (
     threadId: AgentId,
     reason: string
@@ -85,6 +123,7 @@ export class T3Client extends Context.Service<T3Client, {
 
 const STATELESS_MCP_VERSION = "2026-07-28"
 const LEGACY_MCP_VERSION = "2025-06-18"
+const RUNNING_STATUSES = new Set(["preparing", "queued", "starting", "running"])
 
 async function* readSseOrJson(res: Response): AsyncGenerator<any> {
   const ct = res.headers.get("content-type") ?? ""
@@ -113,24 +152,27 @@ async function* readSseOrJson(res: Response): AsyncGenerator<any> {
   }
 }
 
-const mapT3Status = (raw: string | undefined, hasPending: boolean): AgentStatus => {
+/** Maps a T3 thread status onto the app's five states. */
+export const mapT3Status = (raw: string | undefined, hasPending: boolean): AgentStatus => {
   if (hasPending) return "waiting"
   switch (raw) {
-    case "running":
-    case "working":
+    case "preparing":
     case "queued":
+    case "starting":
+    case "running":
+    case "waiting": // T3 "waiting": blocked on a sub-thread or background task, still busy
       return "working"
-    case "error":
     case "failed":
       return "error"
-    case "waiting":
     case "completed":
-    case "settled":
       return "done"
-    default:
+    default: // idle, interrupted, cancelled, rolled_back
       return "idle"
   }
 }
+
+const parseTime = (raw: unknown): number =>
+  typeof raw === "string" ? Date.parse(raw) || Date.now() : Number(raw ?? Date.now())
 
 export interface LiveT3Options {
   readonly origin: string
@@ -160,6 +202,7 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
 
       const endpoint = new URL("/mcp", options.origin).href
       let sessionId: string | null = null
+      let connecting: Promise<void> | null = null
       let nextId = 1
 
       const headers = (extra: Record<string, string> = {}) => ({
@@ -169,8 +212,7 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
         ...extra
       })
 
-      const ensureConnected = async () => {
-        if (sessionId) return
+      const connect = async () => {
         const res = await fetch(endpoint, {
           method: "POST",
           headers: headers(),
@@ -186,20 +228,27 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
           })
         })
         if (!res.ok) throw new Error(`T3 MCP initialize HTTP ${res.status}`)
-        sessionId = res.headers.get("mcp-session-id")
+        const sid = res.headers.get("mcp-session-id")
         for await (const _ of readSseOrJson(res)) {
           // drain initialize body
         }
         await fetch(endpoint, {
           method: "POST",
-          headers: headers(
-            sessionId ? { "mcp-session-id": sessionId, "mcp-protocol-version": LEGACY_MCP_VERSION } : {}
-          ),
+          headers: headers(sid ? { "mcp-session-id": sid, "mcp-protocol-version": LEGACY_MCP_VERSION } : {}),
           body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })
         }).then((r) => r.body?.cancel())
+        sessionId = sid
       }
 
-      const callTool = async <T = any>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
+      const ensureConnected = async () => {
+        if (sessionId) return
+        connecting ??= connect().finally(() => {
+          connecting = null
+        })
+        await connecting
+      }
+
+      const callToolOnce = async <T>(name: string, args: Record<string, unknown>): Promise<T> => {
         await ensureConnected()
         const id = nextId++
         const res = await fetch(endpoint, {
@@ -209,6 +258,12 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
           ),
           body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } })
         })
+        if (res.status === 404 || res.status === 400) {
+          // Session expired (T3 restarted): reconnect once.
+          await res.body?.cancel()
+          sessionId = null
+          throw new SessionLost()
+        }
         if (!res.ok) throw new Error(`T3 tool ${name} HTTP ${res.status}`)
         for await (const msg of readSseOrJson(res)) {
           if (msg.id === id) {
@@ -220,6 +275,15 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
           }
         }
         throw new Error(`${name}: empty MCP response`)
+      }
+
+      const callTool = async <T = any>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
+        try {
+          return await callToolOnce<T>(name, args)
+        } catch (e) {
+          if (e instanceof SessionLost) return await callToolOnce<T>(name, args)
+          throw e
+        }
       }
 
       const dispatchWsApproval = async (threadId: string, requestId: string, decision: "accept" | "decline") => {
@@ -277,85 +341,180 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
       const milestonePubSub = yield* PubSub.unbounded<T3MilestoneEvent>()
       const pendingByThread = new Map<string, PendingQuestion>()
 
-      // Background SEP-3415 event streams for live thread notifications
+      const readQuestion = async (tid: string, reqId: string): Promise<PendingQuestion | null> => {
+        const q = await callTool<{
+          requestId?: string
+          questions?: Array<{
+            question?: string
+            header?: string
+            options?: Array<{ label?: string } | string>
+          }>
+        }>("t3_pending_request", { action: "read", threadId: tid, requestId: reqId })
+        const firstQ = q.questions?.[0]
+        if (!firstQ) return null
+        return new PendingQuestion({
+          requestId: String(q.requestId ?? reqId),
+          kind: "user_input",
+          summary: String(firstQ.question ?? firstQ.header ?? "Waiting for your input"),
+          options: Array.isArray(firstQ.options)
+            ? firstQ.options.map((o) => (typeof o === "string" ? o : String(o?.label ?? "")))
+            : []
+        })
+      }
+
+      /** Pending question for a thread T3 reports as waiting for input. */
+      const resolvePending = async (tid: AgentId, waiting: boolean): Promise<PendingQuestion | null> => {
+        if (!waiting) {
+          pendingByThread.delete(tid)
+          return null
+        }
+        const cached = pendingByThread.get(tid)
+        if (cached && cached.summary !== PLACEHOLDER_SUMMARY) return cached
+        let pending: PendingQuestion | null = null
+        try {
+          if (cached?.kind === "user_input") {
+            pending = await readQuestion(tid, cached.requestId)
+          } else if (!cached) {
+            const list = await callTool<{ requestIds?: Array<string> }>("t3_pending_request", {
+              action: "list",
+              threadId: tid
+            })
+            const reqId = list.requestIds?.[0]
+            if (reqId) pending = await readQuestion(tid, reqId)
+          }
+        } catch {
+          // fall through to the placeholder
+        }
+        pending ??= cached ?? new PendingQuestion({
+          requestId: "pending",
+          kind: "approval",
+          summary: PLACEHOLDER_SUMMARY,
+          options: []
+        })
+        pendingByThread.set(tid, pending)
+        return pending
+      }
+
+      const projectNames = async (): Promise<Map<string, string>> => {
+        const projects = await callTool<{ projects?: Array<any> }>("t3_project_list", { limit: 100 })
+        const map = new Map<string, string>()
+        for (const p of projects.projects ?? []) {
+          map.set(String(p.id ?? p.projectId), String(p.title ?? p.name ?? "Project"))
+        }
+        return map
+      }
+
+      const toSummary = async (
+        t: any,
+        projMap: Map<string, string>,
+        waiting: boolean
+      ): Promise<T3ThreadSummary> => {
+        const tid = AgentId.make(String(t.threadId ?? t.id))
+        const pending = await resolvePending(tid, waiting)
+        const pid = String(t.projectId ?? "")
+        return {
+          threadId: tid,
+          projectId: pid,
+          projectName: projMap.get(pid) ?? "T3",
+          title: String(t.title ?? "Untitled thread"),
+          status: mapT3Status(t.status, pending !== null),
+          pending,
+          updatedAtMs: parseTime(t.updatedAt ?? t.updatedAtMs),
+          settled: Boolean(t.settled),
+          archived: Boolean(t.archived),
+          parentThreadId: t.parentThreadId ? String(t.parentThreadId) : null
+        }
+      }
+
+      // Background SEP-3415 event streams for live thread notifications. Each one reconnects
+      // (resuming from its last cursor) when T3 closes it or restarts.
       const abort = new AbortController()
       yield* Effect.addFinalizer(() => Effect.sync(() => abort.abort()))
 
-      const startEventStream = (eventName: string) =>
-        Effect.forkScoped(
-          Effect.tryPromise({
-            try: async () => {
-              const res = await fetch(endpoint, {
-                method: "POST",
-                signal: abort.signal,
-                headers: headers({
-                  "mcp-protocol-version": STATELESS_MCP_VERSION,
-                  "mcp-method": "events/stream",
-                  "mcp-name": eventName
-                }),
-                body: JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: nextId++,
-                  method: "events/stream",
-                  params: {
-                    name: eventName,
-                    arguments: {},
-                    cursor: null,
-                    heartbeatMs: 15_000,
-                    _meta: {
-                      "io.modelcontextprotocol/protocolVersion": STATELESS_MCP_VERSION,
-                      "io.modelcontextprotocol/clientInfo": {
-                        name: "speakwithagents-gateway",
-                        version: "0.1.0"
-                      },
-                      "io.modelcontextprotocol/clientCapabilities": {}
-                    }
+      const runEventStream = (eventName: string, cursorRef: { current: string | null }) =>
+        Effect.tryPromise({
+          try: async () => {
+            const res = await fetch(endpoint, {
+              method: "POST",
+              signal: abort.signal,
+              headers: headers({
+                "mcp-protocol-version": STATELESS_MCP_VERSION,
+                "mcp-method": "events/stream",
+                "mcp-name": eventName
+              }),
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: nextId++,
+                method: "events/stream",
+                params: {
+                  name: eventName,
+                  arguments: {},
+                  cursor: cursorRef.current,
+                  heartbeatMs: 15_000,
+                  _meta: {
+                    "io.modelcontextprotocol/protocolVersion": STATELESS_MCP_VERSION,
+                    "io.modelcontextprotocol/clientInfo": {
+                      name: "speakwithagents-gateway",
+                      version: "0.1.0"
+                    },
+                    "io.modelcontextprotocol/clientCapabilities": {}
                   }
-                })
-              })
-              if (!res.ok) return
-              for await (const msg of readSseOrJson(res)) {
-                if (msg.method !== "notifications/events/event") continue
-                const d = msg.params?.data
-                if (!d?.threadId) continue
-                const tid = AgentId.make(String(d.threadId))
-                if (eventName === "thread.needs_input") {
-                  const pending = new PendingQuestion({
-                    requestId: String(d.requestId ?? crypto.randomUUID()),
-                    kind: d.kind === "approval" ? "approval" : "user_input",
-                    summary: String(d.summary ?? d.prompt ?? "Needs your input"),
-                    options: Array.isArray(d.options) ? d.options.map(String) : []
-                  })
-                  pendingByThread.set(tid, pending)
-                  PubSub.publishUnsafe(milestonePubSub, {
-                    _tag: "NeedsInput",
-                    threadId: tid,
-                    pending
-                  })
-                } else if (eventName === "thread.input_resolved") {
-                  pendingByThread.delete(tid)
-                  PubSub.publishUnsafe(milestonePubSub, {
-                    _tag: "InputResolved",
-                    threadId: tid,
-                    requestId: String(d.requestId ?? "")
-                  })
-                } else if (eventName === "thread.run_settled") {
-                  PubSub.publishUnsafe(milestonePubSub, {
-                    _tag: "RunSettled",
-                    threadId: tid,
-                    runId: String(d.runId ?? ""),
-                    latestText: String(d.summary ?? "")
-                  })
                 }
+              })
+            })
+            if (!res.ok) {
+              await res.body?.cancel()
+              cursorRef.current = null
+              throw new Error(`events/stream ${eventName} HTTP ${res.status}`)
+            }
+            for await (const msg of readSseOrJson(res)) {
+              const cursor = msg.params?.cursor ?? msg.cursor
+              if (typeof cursor === "string") cursorRef.current = cursor
+              if (msg.error) {
+                cursorRef.current = null
+                throw new Error(`events/stream ${eventName}: ${JSON.stringify(msg.error)}`)
               }
-            },
-            catch: () => undefined
-          }).pipe(Effect.ignore)
+              if (msg.method !== "notifications/events/event") continue
+              const d = msg.params?.data
+              if (!d?.threadId) continue
+              const tid = AgentId.make(String(d.threadId))
+              if (eventName === "thread.needs_input") {
+                const kind = d.kind === "approval" ? "approval" : "user_input"
+                const requestId = String(d.requestId ?? "")
+                pendingByThread.set(
+                  tid,
+                  new PendingQuestion({ requestId, kind, summary: PLACEHOLDER_SUMMARY, options: [] })
+                )
+                PubSub.publishUnsafe(milestonePubSub, { _tag: "NeedsInput", threadId: tid, requestId, kind })
+              } else if (eventName === "thread.input_resolved") {
+                pendingByThread.delete(tid)
+                PubSub.publishUnsafe(milestonePubSub, {
+                  _tag: "InputResolved",
+                  threadId: tid,
+                  requestId: String(d.requestId ?? "")
+                })
+              } else if (eventName === "thread.run_settled") {
+                PubSub.publishUnsafe(milestonePubSub, {
+                  _tag: "RunSettled",
+                  threadId: tid,
+                  runId: String(d.runId ?? ""),
+                  outcome: String(d.outcome ?? "completed")
+                })
+              }
+            }
+          },
+          catch: (e) => new GatewayUnavailable({ reason: String(e) })
+        }).pipe(
+          Effect.tapError((e) => Effect.logDebug(`[t3] ${eventName} stream dropped: ${e.reason}`)),
+          Effect.ignore,
+          Effect.andThen(Effect.sleep("2 seconds")),
+          Effect.forever,
+          Effect.forkScoped
         )
 
-      yield* startEventStream("thread.run_settled")
-      yield* startEventStream("thread.needs_input")
-      yield* startEventStream("thread.input_resolved")
+      for (const name of ["thread.run_settled", "thread.needs_input", "thread.input_resolved"]) {
+        yield* runEventStream(name, { current: null })
+      }
 
       return {
         listProjects: () =>
@@ -368,90 +527,37 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
             }))
           }),
 
-        listThreads: () =>
+        createProject: ({ title, workspaceRoot, defaultModelSelection }) =>
           wrap(async () => {
-            const projects = await callTool<{ projects?: Array<any> }>("t3_project_list", { limit: 100 })
-            const projMap = new Map<string, string>()
-            for (const p of projects.projects ?? []) {
-              projMap.set(String(p.id ?? p.projectId), String(p.title ?? p.name ?? "Project"))
-            }
-            const out = await callTool<{ threads?: Array<any> }>("t3_thread_list", {
-              allProjects: true,
-              limit: 25
+            const out = await callTool<{ id?: string; projectId?: string }>("t3_project_create", {
+              title,
+              workspaceRoot,
+              createWorkspaceRootIfMissing: true
             })
-            const results: Array<T3ThreadSummary> = []
-            for (const t of out.threads ?? []) {
-              const tid = AgentId.make(String(t.threadId ?? t.id))
-              const waitingFlag = Boolean(t.waitingForInput)
-              let pending: PendingQuestion | null = pendingByThread.get(tid) ?? null
-              if (waitingFlag && !pending) {
-                try {
-                  const list = await callTool<{ requestIds?: Array<string> }>("t3_pending_request", {
-                    action: "list",
-                    threadId: tid
-                  })
-                  const reqId = list.requestIds?.[0]
-                  if (reqId) {
-                    const q = await callTool<{
-                      requestId?: string
-                      questions?: Array<{
-                        question?: string
-                        header?: string
-                        options?: Array<{ label?: string } | string>
-                      }>
-                    }>("t3_pending_request", {
-                      action: "read",
-                      threadId: tid,
-                      requestId: reqId
-                    })
-                    const firstQ = q.questions?.[0]
-                    pending = new PendingQuestion({
-                      requestId: String(q.requestId ?? reqId),
-                      kind: "user_input",
-                      summary: String(firstQ?.question ?? firstQ?.header ?? "Waiting for your input"),
-                      options: Array.isArray(firstQ?.options)
-                        ? firstQ.options.map((o) => (typeof o === "string" ? o : String(o?.label ?? "")))
-                        : []
-                    })
-                  } else {
-                    pending = new PendingQuestion({
-                      requestId: "pending",
-                      kind: "approval",
-                      summary: "Waiting for your input",
-                      options: []
-                    })
-                  }
-                } catch {
-                  pending = new PendingQuestion({
-                    requestId: "pending",
-                    kind: "approval",
-                    summary: "Waiting for your input",
-                    options: []
-                  })
-                }
-                pendingByThread.set(tid, pending)
-              } else if (!waitingFlag) {
-                pendingByThread.delete(tid)
-                pending = null
-              }
+            const projectId = String(out.id ?? out.projectId)
+            // T3 only takes a default model on update, not on create.
+            await callTool("t3_project_update", { projectId, defaultModelSelection })
+            return projectId
+          }),
 
-              const pid = String(t.projectId ?? "")
-              const updatedAtMs =
-                typeof t.updatedAt === "string"
-                  ? Date.parse(t.updatedAt) || Date.now()
-                  : Number(t.updatedAtMs ?? Date.now())
+        listThreads: (opts = {}) =>
+          wrap(async () => {
+            const projMap = await projectNames()
+            const out = await callTool<{ threads?: Array<any> }>("t3_thread_list", {
+              ...(opts.projectId ? { projectId: opts.projectId } : { allProjects: true }),
+              ...(opts.titleContains ? { titleContains: opts.titleContains } : {}),
+              limit: opts.limit ?? 100
+            })
+            return Promise.all(
+              (out.threads ?? []).map((t) => toSummary(t, projMap, Boolean(t.waitingForInput)))
+            )
+          }),
 
-              results.push({
-                threadId: tid,
-                projectId: pid,
-                projectName: projMap.get(pid) ?? "T3",
-                title: String(t.title ?? "Untitled thread"),
-                status: mapT3Status(t.status, pending !== null),
-                pending,
-                updatedAtMs
-              })
-            }
-            return results
+        getThread: (threadId) =>
+          wrap(async () => {
+            const projMap = await projectNames()
+            const out = await callTool<{ thread: any }>("t3_thread_read", { threadId, limit: 1 })
+            return toSummary(out.thread, projMap, Number(out.thread?.pendingRequestCount ?? 0) > 0)
           }),
 
         readThreadMessages: (threadId, limit = 12) =>
@@ -463,21 +569,20 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
             })
             return (out.items ?? []).map((item, idx) => ({
               id: String(item.itemId ?? item.id ?? `msg-${idx}`),
-              role: item.type === "user_message" ? "user" : "assistant",
+              role: item.type === "user_message" ? "user" as const : "assistant" as const,
               text: String(item.text ?? ""),
-              createdAtMs:
-                typeof item.updatedAt === "string"
-                  ? Date.parse(item.updatedAt) || Date.now()
-                  : Number(item.createdAtMs ?? Date.now())
+              createdAtMs: parseTime(item.updatedAt ?? item.createdAtMs),
+              runId: item.runId ? String(item.runId) : null
             }))
           }),
 
-        launchThread: ({ projectId, title, message, model }) =>
+        launchThread: ({ projectId, title, message, modelSelection, runtimeMode }) =>
           wrap(async () => {
             const out = await callTool<{ threadId: string }>("t3_thread_launch", {
               projectId,
               title,
-              ...(model ? { modelSelection: { instanceId: "claudeAgent", model } } : {}),
+              ...(modelSelection ? { modelSelection } : {}),
+              ...(runtimeMode ? { runtimeMode } : {}),
               interactionMode: "default",
               message,
               clientRequestId: `swa-${crypto.randomUUID()}`
@@ -485,14 +590,41 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
             return AgentId.make(out.threadId)
           }),
 
-        sendMessage: ({ threadId, message, mode }) =>
+        sendMessage: ({ threadId, message, mode, freshContext }) =>
           wrap(async () => {
-            const out = await callTool<{ runId?: string }>("t3_thread_send", {
-              threadId,
-              message,
-              mode
-            })
-            return { runId: String(out.runId ?? crypto.randomUUID()) }
+            const send = (m: string) =>
+              callTool<{ runId?: string }>("t3_thread_send", {
+                threadId,
+                message,
+                mode: m,
+                ...(freshContext ? { freshContext: true } : {}),
+                clientRequestId: `swa-${crypto.randomUUID()}`
+              })
+            let out: { runId?: string }
+            try {
+              out = await send(mode)
+            } catch (e) {
+              // T3 refuses "restart" when nothing is running; then just start a new turn.
+              if (mode !== "restart" || !/thread_not_sendable|no running turn/.test(String(e))) throw e
+              out = await send("auto")
+            }
+            return { runId: String(out.runId ?? "") }
+          }),
+
+        waitForRun: ({ threadId, runId, timeoutMs }) =>
+          wrap(async () => {
+            const deadline = Date.now() + timeoutMs
+            while (true) {
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) return { status: "running", timedOut: true }
+              const out = await callTool<{ status?: string; timedOut?: boolean }>("t3_thread_wait", {
+                threadId,
+                ...(runId ? { runId } : {}),
+                timeoutMs: Math.max(1_000, Math.min(remaining, 45_000))
+              })
+              const status = String(out.status ?? "completed")
+              if (!out.timedOut && !RUNNING_STATUSES.has(status)) return { status, timedOut: false }
+            }
           }),
 
         interruptThread: (threadId, reason) =>
@@ -526,10 +658,65 @@ export const LiveT3ClientLayer = (options: LiveT3Options): Layer.Layer<T3Client,
     })
   )
 
+class SessionLost extends Error {}
+
+const PLACEHOLDER_SUMMARY = "Waiting for your input"
+
+/** The kinds of agent thread a dry run may still act on: throwaway smoke threads and the Host. */
+export const DRY_RUN_ALLOWED_TITLE_PREFIXES = ["SWA smoke", "[SpeakWithAgents Host]"] as const
+
 /**
- * Rich in-memory T3 Code simulator for unit/integration tests and `--demo` runs.
- * Mirrors the exact 6-agent Nocturne roster (Heart, Bella, Puck, Michael, Emma, George).
+ * Wraps a T3Client so it only acts on smoke-test threads and the Host thread. Every other
+ * send / interrupt / answer / approval / launch is logged and skipped. Turn on with
+ * `SWA_DRY_RUN_ACTIONS=1` to exercise Host routing against real threads safely.
  */
+export const DryRunT3ClientLayer = Layer.effect(
+  T3Client,
+  Effect.gen(function*() {
+    const inner = yield* T3Client
+    const allowedTitle = (title: string) => DRY_RUN_ALLOWED_TITLE_PREFIXES.some((p) => title.startsWith(p))
+    const allowed = (threadId: AgentId) =>
+      inner.getThread(threadId).pipe(
+        Effect.map((t) => ({ ok: allowedTitle(t.title), title: t.title })),
+        Effect.orElseSucceed(() => ({ ok: false, title: "(unknown)" }))
+      )
+    const guard = <A>(
+      threadId: AgentId,
+      action: string,
+      run: Effect.Effect<A, GatewayUnavailable>,
+      skipped: A
+    ): Effect.Effect<A, GatewayUnavailable> =>
+      Effect.flatMap(allowed(threadId), ({ ok, title }) =>
+        ok
+          ? run
+          : Effect.logWarning(`[dry-run] would ${action} on thread ${threadId} ("${title}"); skipped`).pipe(
+            Effect.as(skipped)
+          ))
+
+    return {
+      ...inner,
+      launchThread: (args) =>
+        allowedTitle(args.title)
+          ? inner.launchThread(args)
+          : Effect.logWarning(`[dry-run] would launch thread "${args.title}"; skipped`).pipe(
+            Effect.as(AgentId.make(`dry-run-${crypto.randomUUID().slice(0, 8)}`))
+          ),
+      sendMessage: (args) =>
+        guard(args.threadId, `send (${args.mode}) "${args.message.slice(0, 80)}"`, inner.sendMessage(args), {
+          runId: ""
+        }),
+      interruptThread: (threadId, reason) =>
+        guard(threadId, `interrupt (${reason})`, inner.interruptThread(threadId, reason), undefined),
+      answerQuestion: (args) =>
+        guard(args.threadId, `answer ${args.requestId} with "${args.answer.slice(0, 80)}"`, inner.answerQuestion(args), undefined),
+      respondApproval: (args) =>
+        guard(args.threadId, `${args.decision} approval ${args.requestId}`, inner.respondApproval(args), undefined)
+    }
+  })
+)
+
+const LIVE_FLAGS = { settled: false, archived: false, parentThreadId: null } as const
+
 export const FakeT3ClientLayer = (
   environment: "personal" | "work" = "personal"
 ): Layer.Layer<T3Client> =>
@@ -546,7 +733,8 @@ export const FakeT3ClientLayer = (
                 title: "Blog image pipeline",
                 status: "done",
                 pending: null,
-                updatedAtMs: Date.now() - 120_000
+                updatedAtMs: Date.now() - 120_000,
+                ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-bella"),
@@ -555,7 +743,8 @@ export const FakeT3ClientLayer = (
                 title: "Recipe app onboarding",
                 status: "working",
                 pending: null,
-                updatedAtMs: Date.now() - 60_000
+                updatedAtMs: Date.now() - 60_000,
+                ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-puck"),
@@ -569,7 +758,8 @@ export const FakeT3ClientLayer = (
                   summary: "Keep compact weather tile or expand weekly forecast?",
                   options: ["Compact", "Weekly forecast"]
                 }),
-                updatedAtMs: Date.now() - 15_000
+                updatedAtMs: Date.now() - 15_000,
+                ...LIVE_FLAGS
               }
             ]
           : [
@@ -580,7 +770,8 @@ export const FakeT3ClientLayer = (
                 title: "Billing webhook fix",
                 status: "working",
                 pending: null,
-                updatedAtMs: Date.now() - 90_000
+                updatedAtMs: Date.now() - 90_000,
+                ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-emma"),
@@ -589,7 +780,8 @@ export const FakeT3ClientLayer = (
                 title: "SSO login redirect",
                 status: "error",
                 pending: null,
-                updatedAtMs: Date.now() - 45_000
+                updatedAtMs: Date.now() - 45_000,
+                ...LIVE_FLAGS
               },
               {
                 threadId: AgentId.make("thread-george"),
@@ -603,7 +795,8 @@ export const FakeT3ClientLayer = (
                   summary: "Run session token migration on staging?",
                   options: ["Approve", "Decline"]
                 }),
-                updatedAtMs: Date.now() - 10_000
+                updatedAtMs: Date.now() - 10_000,
+                ...LIVE_FLAGS
               }
             ]
 
@@ -628,7 +821,8 @@ export const FakeT3ClientLayer = (
                   "The token is now a signed payload instead of random hex. Existing sessions are rewritten lazily on first use so nobody gets logged out. The migration hasn't run on staging yet.",
                   "Modified: src/auth/session.ts, src/auth/token.ts, migrations/20261210_session_token.sql"
                 ].join("\n"),
-                createdAtMs: Date.now() - 20_000
+                createdAtMs: Date.now() - 20_000,
+                runId: "run-g-1"
               }
             ]
           ],
@@ -639,7 +833,8 @@ export const FakeT3ClientLayer = (
                 id: "m-h-1",
                 role: "assistant",
                 text: "The image pipeline is done. Thumbnails now generate in the background, and uploads are twice as fast. All nineteen pipeline tests are green and the worker queue drains cleanly under load.",
-                createdAtMs: Date.now() - 120_000
+                createdAtMs: Date.now() - 120_000,
+                runId: "run-h-1"
               }
             ]
           ],
@@ -650,7 +845,8 @@ export const FakeT3ClientLayer = (
                 id: "m-p-1",
                 role: "assistant",
                 text: "Quick decision on the home dashboard tiles: should I keep the compact weather tile or expand it to a seven-day forecast?",
-                createdAtMs: Date.now() - 15_000
+                createdAtMs: Date.now() - 15_000,
+                runId: "run-p-1"
               }
             ]
           ]
@@ -668,7 +864,21 @@ export const FakeT3ClientLayer = (
             }
           ]),
 
+        createProject: ({ title }) => Effect.succeed(`proj-${title.toLowerCase().replace(/\W+/g, "-")}`),
+
         listThreads: () => Ref.get(threadsRef),
+
+        getThread: (threadId) =>
+          Ref.get(threadsRef).pipe(
+            Effect.flatMap((list) => {
+              const found = list.find((t) => t.threadId === threadId)
+              return found
+                ? Effect.succeed(found)
+                : Effect.fail(new GatewayUnavailable({ reason: `Unknown thread ${threadId}` }))
+            })
+          ),
+
+        waitForRun: () => Effect.succeed({ status: "completed", timedOut: false }),
 
         readThreadMessages: (threadId, limit = 12) =>
           Ref.get(messagesRef).pipe(
@@ -686,13 +896,14 @@ export const FakeT3ClientLayer = (
                 title,
                 status: "working" as const,
                 pending: null,
-                updatedAtMs: Date.now()
+                updatedAtMs: Date.now(),
+                ...LIVE_FLAGS
               },
               ...list
             ])
             yield* Ref.update(messagesRef, (map) => {
               const next = new Map(map)
-              next.set(id, [{ id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now() }])
+              next.set(id, [{ id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now(), runId: null }])
               return next
             })
             return id
@@ -707,8 +918,8 @@ export const FakeT3ClientLayer = (
               const prev = next.get(threadId) ?? []
               next.set(threadId, [
                 ...prev,
-                { id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now() },
-                { id: `a-${Date.now() + 1}`, role: "assistant", text: reply, createdAtMs: Date.now() + 1 }
+                { id: `u-${Date.now()}`, role: "user", text: message, createdAtMs: Date.now(), runId },
+                { id: `a-${Date.now() + 1}`, role: "assistant", text: reply, createdAtMs: Date.now() + 1, runId }
               ])
               return next
             })
@@ -717,8 +928,8 @@ export const FakeT3ClientLayer = (
                 t.threadId === threadId ? { ...t, status: "done" as const, updatedAtMs: Date.now() } : t
               )
             )
-            yield* PubSub.publish(pubsub, { _tag: "RunSettled", threadId, runId, latestText: reply })
-            return { runId, latestReply: reply }
+            yield* PubSub.publish(pubsub, { _tag: "RunSettled", threadId, runId, outcome: "completed" })
+            return { runId }
           }),
 
         interruptThread: (threadId) =>

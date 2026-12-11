@@ -185,7 +185,8 @@ export const VoiceEvent = Event({
   RequestedMore: { agentId: Schema.NullOr(AgentId) },
   TappedWaitingBanner: { agentId: AgentId },
   ConnectionChanged: { connected: Schema.Boolean },
-  ClearedReceipt: { receiptId: Schema.String }
+  ClearedReceipt: { receiptId: Schema.String },
+  SessionReset: { mode: Schema.Literals(["demo", "live", "none"]), connected: Schema.Boolean }
 })
 export type VoiceEvent = typeof VoiceEvent.Type
 
@@ -213,26 +214,27 @@ export interface VoiceSnapshot {
   readonly connected: boolean
 }
 
+/**
+ * What the session talks to: `demo` plays seeded fake agents and replies by
+ * itself, `live` follows the gateway, and `none` is an empty session waiting
+ * for the user to configure a gateway or pick demo.
+ */
+export type SessionMode = "demo" | "live" | "none"
+
 export class VoiceTiming extends Context.Service<VoiceTiming, {
   readonly think: Duration.Input
   readonly speak: Duration.Input
   readonly receiptDuration: Duration.Input
-  readonly demoAutoReply: boolean
 }>()("swa/VoiceTiming") {
-  static readonly layerLive = Layer.succeed(VoiceTiming, {
+  static readonly layer = Layer.succeed(VoiceTiming, {
     think: "600 millis",
     speak: "1500 millis",
-    receiptDuration: "3 seconds",
-    demoAutoReply: false
-  })
-
-  static readonly layerDemo = Layer.succeed(VoiceTiming, {
-    think: "600 millis",
-    speak: "1500 millis",
-    receiptDuration: "3 seconds",
-    demoAutoReply: true
+    receiptDuration: "3 seconds"
   })
 }
+
+const OFFLINE_CAPTION = "Gateway unreachable. Retrying connection…"
+const CONNECTING_CAPTION = "Connecting to your gateway…"
 
 interface InternalContext {
   readonly agents: ReadonlyArray<Agent>
@@ -248,6 +250,7 @@ interface InternalContext {
   readonly activeSpeaker: VoiceSnapshot["activeSpeaker"]
   readonly caption: string
   readonly canExpandMore: boolean
+  readonly offlineCaption: string
 }
 
 const hostSpeaker = (): VoiceSnapshot["activeSpeaker"] => ({
@@ -307,7 +310,7 @@ const buildSnapshot = (phase: VoicePhase, ctx: InternalContext): VoiceSnapshot =
 
   if (phase === "Offline") {
     speaker = offlineSpeaker()
-    caption = "Gateway unreachable. Retrying connection…"
+    caption = ctx.offlineCaption
   } else if (phase === "Listening") {
     speaker = youSpeaker(focusAgent)
     if (!caption) {
@@ -366,6 +369,7 @@ interface MachineRuntimeDeps {
   readonly hotkey: Context.Service.Shape<typeof GlobalHotkeyService>
   readonly gateway: Context.Service.Shape<typeof GatewayClient>
   readonly timing: Context.Service.Shape<typeof VoiceTiming>
+  readonly modeRef: Ref.Ref<SessionMode>
   readonly scope: Scope.Scope
   readonly store: SubscriptionRef.SubscriptionRef<InternalContext>
   readonly snapshotsRef: SubscriptionRef.SubscriptionRef<VoiceSnapshot>
@@ -543,7 +547,7 @@ export const voiceMachine = Machine.make({
       const targetId = event.agentId ?? ctx.activeSpeaker.agentId ?? ctx.focusedAgentId
       yield* rt.gateway.requestMore(targetId)
 
-      if (rt.timing.demoAutoReply) {
+      if ((yield* Ref.get(rt.modeRef)) === "demo") {
         const targetAgent =
           (targetId ? ctx.agents.find((a) => a.id === targetId) : undefined) ??
           ctx.agents.find((a) => a.persona.id === "george") ??
@@ -593,19 +597,41 @@ export const voiceMachine = Machine.make({
       yield* publishSnapshot("Thinking")
       return VoiceState.Thinking
     }))
-  // Connection status changes.
+  // Connection status changes. Only a live session follows the gateway.
   .onAny(VoiceEvent.ConnectionChanged, ({ event, state }) =>
     Effect.gen(function*() {
       const rt = yield* VoiceRuntime
+      if ((yield* Ref.get(rt.modeRef)) !== "live") return state
       if (!event.connected) {
-        yield* rt.audio.stopCapture
-        yield* rt.audio.stopPlayback
-        yield* SubscriptionRef.update(rt.store, (s) => ({ ...s, connected: false }))
+        if (state._tag !== "Offline") {
+          yield* rt.audio.stopCapture
+          yield* rt.audio.stopPlayback
+        }
+        yield* SubscriptionRef.update(rt.store, (s) => ({
+          ...s,
+          connected: false,
+          // Still connecting for the first time keeps its caption; a lost connection says so.
+          offlineCaption: s.connected ? OFFLINE_CAPTION : s.offlineCaption
+        }))
         yield* publishSnapshot("Offline")
         return VoiceState.Offline
       }
       yield* SubscriptionRef.update(rt.store, (s) => ({ ...s, connected: true }))
       const next = state._tag === "Offline" ? VoiceState.Idle : state
+      yield* publishSnapshot(next._tag)
+      return next
+    }))
+  // Switching between demo, live and no gateway at runtime starts a fresh session.
+  .onAny(VoiceEvent.SessionReset, ({ event }) =>
+    Effect.gen(function*() {
+      const rt = yield* VoiceRuntime
+      yield* rt.audio.stopCapture
+      yield* rt.audio.stopPlayback
+      const receiptFiber = yield* Ref.getAndSet(rt.receiptFiberRef, null)
+      if (receiptFiber !== null) yield* Fiber.interrupt(receiptFiber)
+      yield* Ref.set(rt.modeRef, event.mode)
+      yield* SubscriptionRef.set(rt.store, initialContextFor(event.mode, event.connected))
+      const next = event.mode === "live" && !event.connected ? VoiceState.Offline : VoiceState.Idle
       yield* publishSnapshot(next._tag)
       return next
     }))
@@ -774,13 +800,13 @@ export const voiceMachine = Machine.make({
         }
       }
     }))
-  // Demo-mode Thinking -> Speaking task (no-op in live mode when demoAutoReply is false).
+  // Demo-mode Thinking -> Speaking task (no-op outside demo mode).
   .spawn(
     VoiceState.Thinking,
     ({ self }) =>
       Effect.gen(function*() {
         const rt = yield* VoiceRuntime
-        if (!rt.timing.demoAutoReply) return
+        if ((yield* Ref.get(rt.modeRef)) !== "demo") return
         yield* Effect.sleep(rt.timing.think)
         const ctx = yield* SubscriptionRef.get(rt.store)
         const target =
@@ -831,17 +857,38 @@ export const voiceMachine = Machine.make({
     ({ self }) =>
       Effect.gen(function*() {
         const rt = yield* VoiceRuntime
-        if (!rt.timing.demoAutoReply) return
+        if ((yield* Ref.get(rt.modeRef)) !== "demo") return
         yield* Effect.sleep(rt.timing.speak)
         yield* self.send(VoiceEvent.PlaybackEnded)
       }),
     { name: "demo-playback-end" }
   )
 
-const makeVoiceSessionEffect = (options: {
-  readonly seedAgents: ReadonlyArray<Agent>
-  readonly seedTranscript: ReadonlyArray<TranscriptItem>
-}) =>
+const initialContextFor = (mode: SessionMode, connected: boolean): InternalContext => {
+  const seedAgents = mode === "demo" ? DEMO_AGENTS : []
+  const seedTranscript = mode === "demo" ? DEMO_TRANSCRIPT : []
+  const initialWaiting =
+    seedAgents.find((a) => a.persona.id === "george" && a.status === "waiting") ??
+    seedAgents.find((a) => a.status === "waiting")
+  return {
+    agents: seedAgents,
+    transcript: seedTranscript,
+    activeReceipt: null,
+    focusedAgentId: null,
+    waitingBannerAgentId: initialWaiting?.id ?? null,
+    activeUtteranceId: null,
+    activeSessionId: null,
+    handsFree: false,
+    connected: mode !== "live" || connected,
+    bargeInCount: 0,
+    activeSpeaker: hostSpeaker(),
+    caption: "Hold to talk. The host routes it.",
+    canExpandMore: seedTranscript.some((t) => t.canExpandMore),
+    offlineCaption: CONNECTING_CAPTION
+  }
+}
+
+const makeVoiceSessionEffect = (initialMode: SessionMode) =>
   Effect.gen(function*() {
       const audio = yield* AudioBridge
       const feedback = yield* FeedbackService
@@ -851,25 +898,8 @@ const makeVoiceSessionEffect = (options: {
       const timing = yield* VoiceTiming
       const scope = yield* Effect.scope
 
-      const initialWaiting =
-        options.seedAgents.find((a) => a.persona.id === "george" && a.status === "waiting") ??
-        options.seedAgents.find((a) => a.status === "waiting")
-
-      const initialContext: InternalContext = {
-        agents: options.seedAgents,
-        transcript: options.seedTranscript,
-        activeReceipt: null,
-        focusedAgentId: null,
-        waitingBannerAgentId: initialWaiting?.id ?? null,
-        activeUtteranceId: null,
-        activeSessionId: null,
-        handsFree: false,
-        connected: true,
-        bargeInCount: 0,
-        activeSpeaker: hostSpeaker(),
-        caption: "Hold to talk. The host routes it.",
-        canExpandMore: options.seedTranscript.some((t) => t.canExpandMore)
-      }
+      const initialContext = initialContextFor(initialMode, true)
+      const modeRef = yield* Ref.make<SessionMode>(initialMode)
 
       const store = yield* SubscriptionRef.make(initialContext)
       const snapshotsRef = yield* SubscriptionRef.make(buildSnapshot("Idle", initialContext))
@@ -884,6 +914,7 @@ const makeVoiceSessionEffect = (options: {
           hotkey,
           gateway,
           timing,
+          modeRef,
           scope,
           store,
           snapshotsRef,
@@ -923,6 +954,7 @@ const makeVoiceSessionEffect = (options: {
             case "toggleHandsFree":
               return actor.send(VoiceEvent.ToggledHandsFree)
             case "openWindow":
+            case "openSettings":
               return Effect.void
           }
         }),
@@ -950,6 +982,16 @@ const makeVoiceSessionEffect = (options: {
 
       return {
         send: (event: VoiceEvent) => actor.send(event),
+        reset: (mode: SessionMode) =>
+          gateway.currentStatus.pipe(
+            Effect.flatMap((status) =>
+              actor.send(VoiceEvent.SessionReset({
+                mode,
+                connected: status.personal._tag === "Connected" || status.work._tag === "Connected"
+              }))
+            )
+          ),
+        mode: Ref.get(modeRef),
         snapshot: SubscriptionRef.get(snapshotsRef),
         states: Stream.concat(Stream.fromEffect(actor.snapshot), actor.changes),
         snapshots,
@@ -961,10 +1003,13 @@ const makeVoiceSessionEffect = (options: {
 
 /**
  * VoiceSession service exposing the `effect-machine` actor and reactive streams
- * for `effect/ui` Commands and Subscriptions.
+ * for `effect/ui` Commands and Subscriptions. `reset` switches it between demo,
+ * live and no gateway at runtime.
  */
 export class VoiceSession extends Context.Service<VoiceSession, {
   readonly send: (event: VoiceEvent) => Effect.Effect<void>
+  readonly reset: (mode: SessionMode) => Effect.Effect<void>
+  readonly mode: Effect.Effect<SessionMode>
   readonly snapshot: Effect.Effect<VoiceSnapshot>
   readonly states: Stream.Stream<VoiceState>
   readonly snapshots: Stream.Stream<VoiceSnapshot>
@@ -972,19 +1017,16 @@ export class VoiceSession extends Context.Service<VoiceSession, {
   readonly transcript: Stream.Stream<ReadonlyArray<TranscriptItem>>
   readonly receipt: Stream.Stream<ActionReceipt | null>
 }>()("swa/VoiceSession") {
-  static readonly layerLive = Layer.effect(
-    VoiceSession,
-    makeVoiceSessionEffect({
-      seedAgents: [],
-      seedTranscript: []
-    })
-  ).pipe(Layer.provide(VoiceTiming.layerLive))
+  /** Starts empty, for the app: `GatewaySettings` picks demo or live once settings load. */
+  static readonly layer = Layer.effect(VoiceSession, makeVoiceSessionEffect("none")).pipe(
+    Layer.provide(VoiceTiming.layer)
+  )
 
-  static readonly layerDemo = Layer.effect(
-    VoiceSession,
-    makeVoiceSessionEffect({
-      seedAgents: DEMO_AGENTS,
-      seedTranscript: DEMO_TRANSCRIPT
-    })
-  ).pipe(Layer.provide(VoiceTiming.layerDemo))
+  static readonly layerLive = Layer.effect(VoiceSession, makeVoiceSessionEffect("live")).pipe(
+    Layer.provide(VoiceTiming.layer)
+  )
+
+  static readonly layerDemo = Layer.effect(VoiceSession, makeVoiceSessionEffect("demo")).pipe(
+    Layer.provide(VoiceTiming.layer)
+  )
 }
