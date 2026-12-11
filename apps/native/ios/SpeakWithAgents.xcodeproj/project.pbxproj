@@ -13,6 +13,7 @@
 		81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */; };
 		A10100012D00000100574101 /* SWALivingTangleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100022D00000100574101 /* SWALivingTangleView.swift */; };
 		A10100032D00000100574101 /* SWAAudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100042D00000100574101 /* SWAAudioBridge.swift */; };
+		A10100F12D00000100574101 /* SWAGatewaySettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100F22D00000100574101 /* SWAGatewaySettings.swift */; };
 		A10100052D00000100574101 /* SWAHapticsAndSound.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100062D00000100574101 /* SWAHapticsAndSound.swift */; };
 		A10100072D00000100574101 /* SWALiveActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10100082D00000100574101 /* SWALiveActivity.swift */; };
 		A10100092D00000100574101 /* SWANativeBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101000A2D00000100574101 /* SWANativeBootstrap.swift */; };
@@ -31,6 +32,7 @@
 		81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; name = LaunchScreen.storyboard; path = SpeakWithAgents/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		A10100022D00000100574101 /* SWALivingTangleView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWALivingTangleView.swift; path = SpeakWithAgents/SWALivingTangleView.swift; sourceTree = "<group>"; };
 		A10100042D00000100574101 /* SWAAudioBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWAAudioBridge.swift; path = SpeakWithAgents/SWAAudioBridge.swift; sourceTree = "<group>"; };
+		A10100F22D00000100574101 /* SWAGatewaySettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWAGatewaySettings.swift; path = SpeakWithAgents/SWAGatewaySettings.swift; sourceTree = "<group>"; };
 		A10100062D00000100574101 /* SWAHapticsAndSound.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWAHapticsAndSound.swift; path = SpeakWithAgents/SWAHapticsAndSound.swift; sourceTree = "<group>"; };
 		A10100082D00000100574101 /* SWALiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWALiveActivity.swift; path = SpeakWithAgents/SWALiveActivity.swift; sourceTree = "<group>"; };
 		A101000A2D00000100574101 /* SWANativeBootstrap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SWANativeBootstrap.swift; path = SpeakWithAgents/SWANativeBootstrap.swift; sourceTree = "<group>"; };
@@ -59,6 +61,7 @@
 				A101000A2D00000100574101 /* SWANativeBootstrap.swift */,
 				A10100022D00000100574101 /* SWALivingTangleView.swift */,
 				A10100042D00000100574101 /* SWAAudioBridge.swift */,
+				A10100F22D00000100574101 /* SWAGatewaySettings.swift */,
 				A10100062D00000100574101 /* SWAHapticsAndSound.swift */,
 				A10100082D00000100574101 /* SWALiveActivity.swift */,
 				A101000C2D00000100574101 /* SWABridgeExports.m */,
@@ -268,6 +271,7 @@
 				A10100092D00000100574101 /* SWANativeBootstrap.swift in Sources */,
 				A10100012D00000100574101 /* SWALivingTangleView.swift in Sources */,
 				A10100032D00000100574101 /* SWAAudioBridge.swift in Sources */,
+				A10100F12D00000100574101 /* SWAGatewaySettings.swift in Sources */,
 				A10100052D00000100574101 /* SWAHapticsAndSound.swift in Sources */,
 				A10100072D00000100574101 /* SWALiveActivity.swift in Sources */,
 				A101000B2D00000100574101 /* SWABridgeExports.m in Sources */,

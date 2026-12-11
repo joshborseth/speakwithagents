@@ -4,11 +4,13 @@ import { ActionReceipt, Agent, AgentId, PendingQuestion, personaById } from "@sw
 import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
 import { Locator, Play, TestHost } from "effect/ui/testing"
-import { DispatchVoiceAction, Home } from "../src/App.ts"
+import { ApplyGatewaySettings, DispatchVoiceAction, Home, ReadPasteboard } from "../src/App.ts"
 import { VoiceSession } from "../src/machine/VoiceMachine.ts"
 import { AudioBridge } from "../src/services/AudioBridge.ts"
 import { FeedbackService } from "../src/services/FeedbackService.ts"
 import { GatewayClient } from "../src/services/GatewayClient.ts"
+import { GatewaySettings } from "../src/services/GatewaySettings.ts"
+import { Pasteboard } from "../src/services/GatewaySettingsStore.ts"
 import { GlobalHotkeyService } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 
@@ -19,13 +21,16 @@ const makeAppEnv = (mode: "demo" | "live" = "demo") =>
     const liveActivity = yield* LiveActivityService.makeFake()
     const hotkey = yield* GlobalHotkeyService.makeFake()
     const gateway = yield* GatewayClient.makeFake()
+    const settings = yield* GatewaySettings.makeFake({ mode: mode === "demo" ? "demo" : "live" })
+    const pasteboard = yield* Pasteboard.makeFake()
 
     const platform = Layer.mergeAll(
       audio.layer,
       feedback.layer,
       liveActivity.layer,
       hotkey.layer,
-      gateway.layer
+      gateway.layer,
+      pasteboard.layer
     )
 
     const session = (mode === "demo" ? VoiceSession.layerDemo : VoiceSession.layerLive).pipe(
@@ -35,7 +40,9 @@ const makeAppEnv = (mode: "demo" | "live" = "demo") =>
     const layer = Layer.mergeAll(
       TestHost.layer(),
       TestDevice.layer("ios"),
-      DispatchVoiceAction.layer.pipe(Layer.provideMerge(session))
+      Layer.mergeAll(DispatchVoiceAction.layer, ApplyGatewaySettings.layer, ReadPasteboard.layer).pipe(
+        Layer.provideMerge(Layer.merge(session, settings.layer))
+      )
     )
 
     return { audio, feedback, liveActivity, hotkey, gateway, layer }
