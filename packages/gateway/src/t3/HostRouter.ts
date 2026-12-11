@@ -1,15 +1,15 @@
+import { mkdirSync } from "node:fs"
 import {
   ActionReceipt,
-  Agent,
+  type Agent,
   AgentId,
   type Environment,
   NotSpokenAttachment,
-  personaById,
-  personaForThreadId,
   SpeechError
 } from "@swa/protocol"
-import { Context, Effect, Layer, Ref } from "effect"
-import { T3Client, type T3ThreadSummary } from "./T3Client.ts"
+import { Context, Effect, Layer, Ref, Semaphore } from "effect"
+import { GatewayStore } from "../store/GatewayStore.ts"
+import { T3Client, type T3ModelSelection } from "./T3Client.ts"
 
 export interface SpokenNarration {
   readonly shortSpoken: string
@@ -87,38 +87,48 @@ export const sanitizeForSpeech = (raw: string): SpokenNarration => {
   return { shortSpoken, fullSpoken, canExpandMore, attachments }
 }
 
+
 export interface HostRouteResult {
   readonly speaker: "host" | "agent"
   readonly agent: Agent | null
   readonly narration: SpokenNarration
   readonly receipt: ActionReceipt | null
+  /** Set when a message went to an agent: the gateway speaks that run's reply when it settles. */
+  readonly awaitReply?: { readonly threadId: AgentId; readonly runId: string } | undefined
 }
 
-const HOST_THREAD_TITLE = "[SpeakWithAgents Host]"
+export const HOST_THREAD_TITLE = "[SpeakWithAgents Host]"
+export const HOST_PROJECT_TITLE = "SpeakWithAgents Host"
+const KV_HOST_PROJECT = "host.projectId"
+const KV_HOST_THREAD = "host.threadId"
 
-const buildHostPrompt = (
-  heardText: string,
-  focusAgent: Agent | null,
-  agents: ReadonlyArray<Agent>
-): string => {
+const STANDING_INSTRUCTION = [
+  "You are the SpeakWithAgents Host, the voice router for the user's T3 Code agent threads.",
+  "Never use tools of any kind: do not read or write files, run commands, or call MCP tools.",
+  "Answer every message with exactly one JSON object and nothing else, no prose and no code fence:",
+  '{"action":"route"|"approve"|"answer"|"interrupt"|"start"|"more"|"host_reply","agentId":string|null,"message":string,"spoken":string}',
+  "- route: pass `message` to the agent `agentId` (this interrupts it if busy).",
+  "- approve / answer / interrupt: act on the agent `agentId` right away; no confirmation.",
+  "- start: start a new thread; `message` is its task.",
+  "- more: expand the last update from `agentId`.",
+  "- host_reply: just answer the user yourself in `spoken` (status questions, small talk).",
+  "`spoken` is 1-2 natural spoken sentences, never code, diffs, file paths or ids."
+].join("\n")
+
+const buildHostPrompt = (heardText: string, agents: ReadonlyArray<Agent>): string => {
   const roster = agents
     .map(
       (a) =>
-        `- ${a.persona.name} (id=${a.id}, title="${a.title}", status=${a.status}${
-          a.pending ? `, pending=${a.pending.kind}:${a.pending.requestId} "${a.pending.summary}"` : ""
+        `- ${a.persona.name} (id=${a.id}, project="${a.projectName}", title="${a.title}", status=${a.status}${
+          a.pending ? `, pending=${a.pending.kind} "${a.pending.summary}"` : ""
         })`
     )
     .join("\n")
-
   return [
-    "You are the SpeakWithAgents voice Host router on top of T3 Code.",
-    "Decide how to handle the user's spoken request. Respond ONLY with a compact JSON object:",
-    '{"action":"route"|"approve"|"answer"|"interrupt"|"start"|"more"|"host_reply","agentId":string|null,"message":string,"spoken":string}',
-    "Rules:",
-    "- spoken must be 1-2 natural spoken sentences, never include code, diffs, or file paths.",
-    "- No confirmation dialogs: execute approvals/answers/interrupts directly.",
-    focusAgent ? `User manually focused agent: ${focusAgent.persona.name} (${focusAgent.id}).` : "Mode: Auto-route.",
-    `Active threads:\n${roster}`,
+    STANDING_INSTRUCTION,
+    "",
+    `Agents:\n${roster || "(none)"}`,
+    "",
     `User said: "${heardText}"`
   ].join("\n")
 }
@@ -130,15 +140,14 @@ interface HostDirective {
   readonly spoken?: string
 }
 
-const parseDirective = (raw: string): HostDirective | null => {
+const DIRECTIVE_ACTIONS = ["route", "approve", "answer", "interrupt", "start", "more", "host_reply"] as const
+
+export const parseDirective = (raw: string): HostDirective | null => {
   const match = raw.match(/\{[\s\S]*\}/)
   if (!match) return null
   try {
     const parsed = JSON.parse(match[0]) as Partial<HostDirective>
-    if (
-      parsed.action &&
-      ["route", "approve", "answer", "interrupt", "start", "more", "host_reply"].includes(parsed.action)
-    ) {
+    if (parsed.action && (DIRECTIVE_ACTIONS as ReadonlyArray<string>).includes(parsed.action)) {
       return {
         action: parsed.action,
         agentId: parsed.agentId ?? null,
@@ -162,89 +171,273 @@ export class HostRouter extends Context.Service<HostRouter, {
     agentId: AgentId | null,
     agents: ReadonlyArray<Agent>
   ) => Effect.Effect<HostRouteResult, SpeechError>
-  readonly summarizeAgent: (agent: Agent) => Effect.Effect<SpokenNarration, SpeechError>
-  readonly toAgentView: (summary: T3ThreadSummary, environment: Environment) => Agent
+  /** Spoken summary of the agent's latest reply (of `runId` when given). */
+  readonly summarizeAgent: (agent: Agent, runId?: string) => Effect.Effect<SpokenNarration, SpeechError>
+  /** The Host's own T3 project, once known; its threads are never listed as agents. */
+  readonly hostProjectId: () => Effect.Effect<string | undefined>
 }>()("swa/HostRouter") {}
 
 export interface HostRouterOptions {
   readonly environment: Environment
+  /** Override: use this project for the Host thread instead of creating one. */
   readonly hostProjectId: string | undefined
+  /** Override: use this thread as the Host. */
   readonly hostThreadId: string | undefined
   readonly demoMode: boolean
+  /** Empty directory the Host project points at, so the Host has no codebase to touch. */
+  readonly hostWorkspace: string
+  readonly hostModel: T3ModelSelection
+  /** How long to wait for the Host's directive before falling back. */
+  readonly hostTimeoutMs: number
 }
 
 const matchNamedAgent = (text: string, agents: ReadonlyArray<Agent>): Agent | undefined => {
   const lower = text.toLowerCase()
   return (
     agents.find((a) => new RegExp(`\\b${a.persona.name.toLowerCase()}\\b`).test(lower)) ??
-    agents.find((a) => lower.includes(a.title.toLowerCase()))
+    agents.find((a) => a.title.length > 3 && lower.includes(a.title.toLowerCase()))
   )
 }
 
-export const HostRouterLive = (options: HostRouterOptions): Layer.Layer<HostRouter, never, T3Client> =>
+const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length
+const APPROVE_RE = /\b(approve|approved|go ahead|yes|yep|run it|accept|allow it|do it)\b/i
+const DECLINE_RE = /\b(decline|deny|reject|don'?t|no|nope)\b/i
+const STOP_RE = /\b(stop|cancel|abort|interrupt|halt)\b/i
+const START_RE = /\b(start a new|new thread|spin up)\b/i
+const STATUS_RE = /\b(what'?s .* up to|status|update|summary|hear)\b/i
+const MORE_RE = /^(?:more|tell me more|expand|details?)[.!?]*$/i
+
+const withNotice = (notice: string, narration: SpokenNarration): SpokenNarration => ({
+  ...narration,
+  shortSpoken: `${notice} ${narration.shortSpoken}`,
+  fullSpoken: `${notice} ${narration.fullSpoken}`
+})
+
+export const HostRouterLive = (
+  options: HostRouterOptions
+): Layer.Layer<HostRouter, never, T3Client | GatewayStore> =>
   Layer.effect(
     HostRouter,
     Effect.gen(function*() {
       const t3 = yield* T3Client
+      const store = yield* GatewayStore
       const hostThreadRef = yield* Ref.make<AgentId | null>(
         options.hostThreadId ? AgentId.make(options.hostThreadId) : null
       )
+      const hostProjectRef = yield* Ref.make<string | undefined>(
+        options.hostProjectId ?? (yield* store.getKv(KV_HOST_PROJECT))
+      )
+      const hostLock = yield* Semaphore.make(1)
       const lastDetailRef = yield* Ref.make<Map<string, { readonly agent: Agent; readonly narration: SpokenNarration }>>(
         new Map()
       )
       const lastSpokenAgentIdRef = yield* Ref.make<AgentId | null>(null)
 
-      const ensureHostThread = (): Effect.Effect<AgentId, SpeechError> =>
+      const hostError = (e: { readonly reason: string }) => new SpeechError({ stage: "host", reason: e.reason })
+
+      /** The dedicated Host project (workspace: an empty directory), created once. */
+      const ensureHostProject = (): Effect.Effect<string, SpeechError> =>
         Effect.gen(function*() {
-          const existing = yield* Ref.get(hostThreadRef)
-          if (existing) return existing
-          const threads = yield* t3.listThreads().pipe(
-            Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason }))
-          )
-          const found = threads.find((t) => t.title === HOST_THREAD_TITLE)
-          if (found) {
-            yield* Ref.set(hostThreadRef, found.threadId)
-            return found.threadId
+          if (options.hostProjectId) return options.hostProjectId
+          const projects = yield* t3.listProjects().pipe(Effect.mapError(hostError))
+          const known = yield* Ref.get(hostProjectRef)
+          const existing =
+            (known ? projects.find((p) => p.projectId === known) : undefined) ??
+            projects.find((p) => p.path === options.hostWorkspace)
+          if (existing) {
+            if (existing.projectId !== known) {
+              yield* Ref.set(hostProjectRef, existing.projectId)
+              yield* store.setKv(KV_HOST_PROJECT, existing.projectId)
+            }
+            return existing.projectId
           }
-          const projectId =
-            options.hostProjectId ??
-            (yield* t3.listProjects().pipe(
-              Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })),
-              Effect.map((ps) => ps[0]?.projectId)
-            ))
-          if (!projectId) {
-            return yield* Effect.fail(new SpeechError({ stage: "host", reason: "No T3 project available for Host thread" }))
-          }
+          yield* Effect.sync(() => mkdirSync(options.hostWorkspace, { recursive: true }))
           const created = yield* t3
-            .launchThread({
-              projectId,
-              title: HOST_THREAD_TITLE,
-              message:
-                "You are the SpeakWithAgents voice Host router. Reply with compact JSON directives when asked to route voice commands."
+            .createProject({
+              title: HOST_PROJECT_TITLE,
+              workspaceRoot: options.hostWorkspace,
+              defaultModelSelection: options.hostModel
             })
-            .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-          yield* Ref.set(hostThreadRef, created)
+            .pipe(Effect.mapError(hostError))
+          yield* Effect.logInfo(`[host] created Host project ${created}`)
+          yield* Ref.set(hostProjectRef, created)
+          yield* store.setKv(KV_HOST_PROJECT, created)
           return created
         })
 
-      const summarizeAgent = (agent: Agent): Effect.Effect<SpokenNarration, SpeechError> =>
+      /** The Host thread: persisted id, else found by title in the Host project, else launched. */
+      const ensureHostThread = (): Effect.Effect<AgentId, SpeechError> =>
         Effect.gen(function*() {
-          const msgs = yield* t3.readThreadMessages(agent.id, 6).pipe(
-            Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason }))
-          )
-          const lastAssistant = [...msgs].reverse().find((m) => m.role === "assistant")
-          const raw = lastAssistant?.text ?? (agent.pending?.summary ?? `${agent.title} is ${agent.status}.`)
-          const narration = sanitizeForSpeech(raw)
-          yield* Ref.update(lastDetailRef, (m) => {
-            const next = new Map(m)
-            next.set(agent.id, { agent, narration })
-            return next
+          const cached = yield* Ref.get(hostThreadRef)
+          if (cached) return cached
+          const stored = yield* store.getKv(KV_HOST_THREAD)
+          if (stored) {
+            const thread = yield* t3.getThread(AgentId.make(stored)).pipe(Effect.option)
+            if (thread._tag === "Some" && !thread.value.archived) {
+              yield* Ref.set(hostThreadRef, thread.value.threadId)
+              return thread.value.threadId
+            }
+          }
+          const projectId = yield* ensureHostProject()
+          const found = (yield* t3
+            .listThreads({ projectId, titleContains: HOST_THREAD_TITLE, limit: 20 })
+            .pipe(Effect.mapError(hostError))).find((t) => t.title === HOST_THREAD_TITLE && !t.archived)
+          const hostId = found
+            ? found.threadId
+            : yield* t3
+              .launchThread({
+                projectId,
+                title: HOST_THREAD_TITLE,
+                message: `${STANDING_INSTRUCTION}\n\nReply now with {"action":"host_reply","agentId":null,"message":"","spoken":"Ready."}`,
+                modelSelection: options.hostModel,
+                // Tool calls would need an approval nobody gives, so a stray tool call stalls
+                // (and the gateway falls back) instead of acting.
+                runtimeMode: "approval-required"
+              })
+              .pipe(
+                Effect.mapError(hostError),
+                Effect.tap((id) => Effect.logInfo(`[host] launched Host thread ${id}`))
+              )
+          yield* Ref.set(hostThreadRef, hostId)
+          yield* store.setKv(KV_HOST_THREAD, hostId)
+          return hostId
+        })
+
+      /** Sends the prompt to the Host and waits for that run's reply (one at a time). */
+      const askHost = (prompt: string): Effect.Effect<HostDirective | null, SpeechError> =>
+        hostLock.withPermits(1)(
+          Effect.gen(function*() {
+            const hostId = yield* ensureHostThread()
+            const { runId } = yield* t3
+              .sendMessage({ threadId: hostId, message: prompt, mode: "restart", freshContext: true })
+              .pipe(Effect.mapError(hostError))
+            const waited = yield* t3
+              .waitForRun({ threadId: hostId, runId, timeoutMs: options.hostTimeoutMs })
+              .pipe(Effect.mapError(hostError))
+            if (waited.timedOut) {
+              return yield* Effect.fail(new SpeechError({ stage: "host", reason: "Host timed out" }))
+            }
+            const msgs = yield* t3.readThreadMessages(hostId, 6).pipe(Effect.mapError(hostError))
+            const reply = msgs.filter((m) => m.role === "assistant" && (!runId || m.runId === runId)).at(-1)
+            return reply ? parseDirective(reply.text) : null
           })
+        )
+
+      const summarizeAgent = (agent: Agent, runId?: string): Effect.Effect<SpokenNarration, SpeechError> =>
+        Effect.gen(function*() {
+          const msgs = yield* t3.readThreadMessages(agent.id, 8).pipe(Effect.mapError(hostError))
+          const assistant = msgs.filter((m) => m.role === "assistant")
+          const latest = (runId ? assistant.filter((m) => m.runId === runId).at(-1) : undefined) ?? assistant.at(-1)
+          const raw = latest?.text ?? (agent.pending?.summary ?? `${agent.title} is ${agent.status}.`)
+          const narration = sanitizeForSpeech(raw)
+          yield* Ref.update(lastDetailRef, (m) => new Map(m).set(agent.id, { agent, narration }))
           yield* Ref.set(lastSpokenAgentIdRef, agent.id)
           return narration
         })
 
-      const executeZeroConfirmAction = (
+      const receipt = (
+        kind: ActionReceipt["kind"],
+        summary: string,
+        heardText: string,
+        agentId: AgentId | null,
+        agentName: string
+      ) =>
+        new ActionReceipt({
+          id: crypto.randomUUID(),
+          kind,
+          summary,
+          heardText,
+          agentId,
+          agentName,
+          environment: options.environment,
+          timestampMs: Date.now()
+        })
+
+      const approve = (target: Agent, decision: "accept" | "decline", heardText: string, spoken?: string) =>
+        Effect.gen(function*() {
+          yield* t3
+            .respondApproval({ threadId: target.id, requestId: target.pending!.requestId, decision })
+            .pipe(Effect.mapError(hostError))
+          const verb = decision === "accept" ? "Approved" : "Declined"
+          return {
+            speaker: "host" as const,
+            agent: target,
+            narration: sanitizeForSpeech(
+              spoken || (decision === "accept"
+                ? `Approved for ${target.persona.name}.`
+                : `Declined for ${target.persona.name}.`)
+            ),
+            receipt: receipt("approved", `${verb} · ${target.persona.name} (${target.title})`, heardText, target.id, target.persona.name)
+          }
+        })
+
+      const answer = (target: Agent, text: string, heardText: string, spoken?: string) =>
+        Effect.gen(function*() {
+          yield* t3
+            .answerQuestion({ threadId: target.id, requestId: target.pending!.requestId, answer: text })
+            .pipe(Effect.mapError(hostError))
+          return {
+            speaker: "host" as const,
+            agent: target,
+            narration: sanitizeForSpeech(spoken || `Sent your answer to ${target.persona.name}.`),
+            receipt: receipt("answered", `Answered ${target.persona.name} · ${target.title}`, heardText, target.id, target.persona.name)
+          }
+        })
+
+      const interrupt = (target: Agent, heardText: string, spoken?: string) =>
+        Effect.gen(function*() {
+          yield* t3.interruptThread(target.id, `Voice interrupt: ${heardText}`).pipe(Effect.mapError(hostError))
+          return {
+            speaker: "host" as const,
+            agent: target,
+            narration: sanitizeForSpeech(spoken || `Stopped ${target.persona.name}.`),
+            receipt: receipt("interrupted", `Interrupted ${target.persona.name} · ${target.title}`, heardText, target.id, target.persona.name)
+          }
+        })
+
+      /** Speaking to an agent INTERRUPTS it when busy (`mode: "restart"`); its reply is spoken when it settles. */
+      const sendToAgent = (target: Agent, message: string, heardText: string) =>
+        Effect.gen(function*() {
+          const wasBusy = target.status === "working"
+          const { runId } = yield* t3
+            .sendMessage({ threadId: target.id, message, mode: "restart" })
+            .pipe(Effect.mapError(hostError))
+          return {
+            speaker: "host" as const,
+            agent: target,
+            narration: sanitizeForSpeech(
+              wasBusy ? `Interrupted ${target.persona.name} and passed that on.` : `Sent to ${target.persona.name}.`
+            ),
+            receipt: receipt(
+              wasBusy ? "interrupted" : "sent",
+              wasBusy
+                ? `Interrupted & sent to ${target.persona.name} · ${target.title}`
+                : `Sent to ${target.persona.name} · ${target.title}`,
+              heardText,
+              target.id,
+              target.persona.name
+            ),
+            awaitReply: runId ? { threadId: target.id, runId } : undefined
+          } satisfies HostRouteResult
+        })
+
+      const startThread = (title: string, heardText: string, spoken?: string) =>
+        Effect.gen(function*() {
+          const projects = yield* t3.listProjects().pipe(Effect.mapError(hostError))
+          const hostProject = yield* Ref.get(hostProjectRef)
+          const projectId = projects.find((p) => p.projectId !== hostProject)?.projectId ?? "default"
+          const newId = yield* t3
+            .launchThread({ projectId, title, message: heardText })
+            .pipe(Effect.mapError(hostError))
+          return {
+            speaker: "host" as const,
+            agent: null,
+            narration: sanitizeForSpeech(spoken || `Started a new thread on ${title}.`),
+            receipt: receipt("started", `Started · ${title}`, heardText, newId, "New thread")
+          }
+        })
+
+      const executeDirective = (
         directive: HostDirective,
         heardText: string,
         agents: ReadonlyArray<Agent>
@@ -253,157 +446,38 @@ export const HostRouterLive = (options: HostRouterOptions): Layer.Layer<HostRout
           const target =
             (directive.agentId ? agents.find((a) => a.id === directive.agentId) : undefined) ??
             matchNamedAgent(heardText, agents) ??
-            agents.find((a) => a.pending !== null) ??
             null
+          const spoken = directive.spoken || undefined
 
-          if (directive.action === "approve" && target?.pending) {
-            yield* t3
-              .respondApproval({
-                threadId: target.id,
-                requestId: target.pending.requestId,
-                decision: "accept"
-              })
-              .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-            const receipt = new ActionReceipt({
-              id: crypto.randomUUID(),
-              kind: "approved",
-              summary: `Approved · ${target.persona.name} (${target.title})`,
-              heardText,
-              agentId: target.id,
-              agentName: target.persona.name,
-              environment: options.environment,
-              timestampMs: Date.now()
-            })
-            return {
-              speaker: "host",
-              agent: target,
-              narration: sanitizeForSpeech(
-                directive.spoken || `Approved for ${target.persona.name}. They're running it now.`
-              ),
-              receipt
-            }
+          switch (directive.action) {
+            case "approve":
+              if (target?.pending?.kind === "approval") return yield* approve(target, "accept", heardText, spoken)
+              if (target?.pending) return yield* answer(target, directive.message || heardText, heardText, spoken)
+              break
+            case "answer":
+              if (target?.pending) return yield* answer(target, directive.message || heardText, heardText, spoken)
+              break
+            case "interrupt":
+              if (target) return yield* interrupt(target, heardText, spoken)
+              break
+            case "start":
+              return yield* startThread((directive.message || heardText).slice(0, 48), directive.message || heardText, spoken)
+            case "route":
+              if (target) return yield* sendToAgent(target, directive.message || heardText, heardText)
+              break
+            case "more":
+              return yield* expandLastMore(target?.id ?? null, agents)
+            case "host_reply":
+              break
           }
-
-          if (directive.action === "answer" && target?.pending) {
-            const answer = directive.message || heardText
-            yield* t3
-              .answerQuestion({
-                threadId: target.id,
-                requestId: target.pending.requestId,
-                answer
-              })
-              .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-            const receipt = new ActionReceipt({
-              id: crypto.randomUUID(),
-              kind: "answered",
-              summary: `Answered ${target.persona.name} · ${target.title}`,
-              heardText,
-              agentId: target.id,
-              agentName: target.persona.name,
-              environment: options.environment,
-              timestampMs: Date.now()
-            })
-            return {
-              speaker: "host",
-              agent: target,
-              narration: sanitizeForSpeech(
-                directive.spoken || `Sent your answer to ${target.persona.name}.`
-              ),
-              receipt
-            }
-          }
-
-          if (directive.action === "interrupt" && target) {
-            yield* t3
-              .interruptThread(target.id, `Voice interrupt: ${heardText}`)
-              .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-            const receipt = new ActionReceipt({
-              id: crypto.randomUUID(),
-              kind: "interrupted",
-              summary: `Interrupted ${target.persona.name} · ${target.title}`,
-              heardText,
-              agentId: target.id,
-              agentName: target.persona.name,
-              environment: options.environment,
-              timestampMs: Date.now()
-            })
-            return {
-              speaker: "host",
-              agent: target,
-              narration: sanitizeForSpeech(directive.spoken || `Stopped ${target.persona.name}.`),
-              receipt
-            }
-          }
-
-          if (directive.action === "start") {
-            const projects = yield* t3.listProjects().pipe(
-              Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason }))
-            )
-            const projectId = options.hostProjectId ?? projects[0]?.projectId ?? "default"
-            const title = directive.message?.slice(0, 48) || heardText.slice(0, 48)
-            const newId = yield* t3
-              .launchThread({ projectId, title, message: heardText })
-              .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-            const persona = personaForThreadId(newId)
-            const receipt = new ActionReceipt({
-              id: crypto.randomUUID(),
-              kind: "started",
-              summary: `Started ${persona.name} · ${title}`,
-              heardText,
-              agentId: newId,
-              agentName: persona.name,
-              environment: options.environment,
-              timestampMs: Date.now()
-            })
-            return {
-              speaker: "host",
-              agent: null,
-              narration: sanitizeForSpeech(
-                directive.spoken || `Started a new thread with ${persona.name} on ${title}.`
-              ),
-              receipt
-            }
-          }
-
-          if (directive.action === "route" && target) {
-            // Speaking to a busy agent INTERRUPTS it via mode: "restart" (per user decision!)
-            const wasBusy = target.status === "working"
-            yield* t3
-              .sendMessage({
-                threadId: target.id,
-                message: directive.message || heardText,
-                mode: "restart"
-              })
-              .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-            const receipt = new ActionReceipt({
-              id: crypto.randomUUID(),
-              kind: wasBusy ? "interrupted" : "sent",
-              summary: wasBusy
-                ? `Interrupted & sent to ${target.persona.name} · ${target.title}`
-                : `Sent to ${target.persona.name} · ${target.title}`,
-              heardText,
-              agentId: target.id,
-              agentName: target.persona.name,
-              environment: options.environment,
-              timestampMs: Date.now()
-            })
-            const narration = yield* summarizeAgent(target)
-            return {
-              speaker: "agent",
-              agent: target,
-              narration,
-              receipt
-            }
-          }
-
           return {
-            speaker: "host",
+            speaker: "host" as const,
             agent: target,
             narration: sanitizeForSpeech(
-              directive.spoken ||
+              spoken ??
                 (target
                   ? `${target.persona.name} is ${target.status} on ${target.title}.`
-                  : "All threads are standing by. Tell me which one you want to talk to.")
+                  : "Tell me which agent you want to talk to.")
             ),
             receipt: null
           }
@@ -450,123 +524,99 @@ export const HostRouterLive = (options: HostRouterOptions): Layer.Layer<HostRout
           }
         })
 
+      /** A focused agent never involves the Host: quick actions on it, else the words go straight to it. */
+      const routeFocused = (focused: Agent, text: string) =>
+        Effect.gen(function*() {
+          const short = wordCount(text) <= 6
+          if (focused.pending?.kind === "approval" && short) {
+            if (DECLINE_RE.test(text)) return yield* approve(focused, "decline", text)
+            if (APPROVE_RE.test(text)) return yield* approve(focused, "accept", text)
+          }
+          if (short && STOP_RE.test(text)) return yield* interrupt(focused, text)
+          if (focused.pending?.kind === "user_input") return yield* answer(focused, text, text)
+          return yield* sendToAgent(focused, text, text)
+        })
+
+      /** Deterministic routing used in demo mode and whenever the Host is slow or unavailable. */
+      const routeDeterministic = (text: string, agents: ReadonlyArray<Agent>) =>
+        Effect.gen(function*() {
+          const named = matchNamedAgent(text, agents) ?? null
+          if (APPROVE_RE.test(text) && !DECLINE_RE.test(text)) {
+            const awaiting = (named?.pending?.kind === "approval" ? named : undefined) ??
+              agents.find((a) => a.pending?.kind === "approval")
+            if (awaiting) return yield* approve(awaiting, "accept", text)
+          }
+          if (named && STOP_RE.test(text) && wordCount(text) <= 6) return yield* interrupt(named, text)
+          if (START_RE.test(text)) return yield* startThread(text.slice(0, 48), text)
+          if (named?.pending?.kind === "user_input") return yield* answer(named, text, text)
+          if (named) {
+            if (STATUS_RE.test(text)) {
+              const narration = yield* summarizeAgent(named)
+              return { speaker: "agent" as const, agent: named, narration, receipt: null }
+            }
+            return yield* sendToAgent(named, text, text)
+          }
+          const waiting = agents.filter((a) => a.status === "waiting")
+          const working = agents.filter((a) => a.status === "working")
+          const summaryText =
+            waiting.length > 0
+              ? `${waiting.map((w) => w.persona.name).join(" and ")} ${waiting.length === 1 ? "is" : "are"} waiting on you. Want to hear ${waiting[0]!.persona.name} first?`
+              : working.length > 0
+              ? `${working.length} of your ${agents.length} agents are working. Name one to hear from it.`
+              : `You have ${agents.length} agents, all quiet. Name one or tell me what to start.`
+          return {
+            speaker: "host" as const,
+            agent: null,
+            narration: sanitizeForSpeech(summaryText),
+            receipt: null
+          }
+        })
+
       return {
-        toAgentView: (summary, env) => toAgentViewSafe(summary, env),
         summarizeAgent,
         expandLastMore,
+        hostProjectId: () => Ref.get(hostProjectRef),
         routeUtterance: ({ heardText, focusAgentId, agents }) =>
           Effect.gen(function*() {
-            const trimmed = heardText.trim()
-            const lower = trimmed.toLowerCase()
-
-            // Fast-path: "more" / "tell me more" expands last agent update directly
-            if (/^(?:more|tell me more|expand|details?)[.!?]*$/i.test(trimmed)) {
-              return yield* expandLastMore(focusAgentId, agents)
-            }
+            const text = heardText.trim()
+            if (MORE_RE.test(text)) return yield* expandLastMore(focusAgentId, agents)
 
             const focused = focusAgentId ? agents.find((a) => a.id === focusAgentId) ?? null : null
-            const named = focused ?? matchNamedAgent(trimmed, agents) ?? null
+            if (focused) return yield* routeFocused(focused, text)
+            if (focusAgentId) {
+              return {
+                speaker: "host" as const,
+                agent: null,
+                narration: sanitizeForSpeech("I can't find that agent any more. Pick another one."),
+                receipt: null
+              }
+            }
 
-            // Fast-path zero-confirmation intents (approve / interrupt / start / status check)
-            if (/\b(approve|go ahead|yes run|accept|allow it)\b/i.test(lower)) {
-              const awaiting =
-                (named?.pending ? named : undefined) ?? agents.find((a) => a.pending?.kind === "approval")
-              if (awaiting) {
-                return yield* executeZeroConfirmAction(
-                  { action: "approve", agentId: awaiting.id },
-                  trimmed,
-                  agents
+            if (options.demoMode) return yield* routeDeterministic(text, agents)
+
+            const directive = yield* askHost(buildHostPrompt(text, agents)).pipe(
+              Effect.timeout(options.hostTimeoutMs + 5_000),
+              Effect.map((d) => ({ _tag: "Ok" as const, directive: d })),
+              Effect.catch((e) =>
+                Effect.logWarning(`[host] falling back to direct routing: ${String((e as { reason?: string }).reason ?? e)}`).pipe(
+                  Effect.as({
+                    _tag: "Failed" as const,
+                    slow: !("reason" in (e as object)) || /timed out/i.test(String((e as { reason?: string }).reason))
+                  })
                 )
-              }
-            }
-
-            if (/\b(stop|cancel|abort|interrupt)\b/i.test(lower) && named) {
-              return yield* executeZeroConfirmAction(
-                { action: "interrupt", agentId: named.id },
-                trimmed,
-                agents
               )
+            )
+            if (directive._tag === "Ok" && directive.directive) {
+              return yield* executeDirective(directive.directive, text, agents)
             }
-
-            if (/\b(start a new|new thread|spin up)\b/i.test(lower)) {
-              return yield* executeZeroConfirmAction(
-                { action: "start", message: trimmed },
-                trimmed,
-                agents
-              )
-            }
-
-            if (named?.pending?.kind === "user_input") {
-              return yield* executeZeroConfirmAction(
-                { action: "answer", agentId: named.id, message: trimmed },
-                trimmed,
-                agents
-              )
-            }
-
-            // In live T3 mode, consult the dedicated Host T3 thread (runs on user's Claude subscription)
-            if (!options.demoMode) {
-              const hostId = yield* ensureHostThread()
-              const prompt = buildHostPrompt(trimmed, focused, agents)
-              yield* t3
-                .sendMessage({ threadId: hostId, message: prompt, mode: "restart" })
-                .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-              const hostMsgs = yield* t3
-                .readThreadMessages(hostId, 2)
-                .pipe(Effect.mapError((e) => new SpeechError({ stage: "host", reason: e.reason })))
-              const reply = [...hostMsgs].reverse().find((m) => m.role === "assistant")?.text ?? ""
-              const directive = parseDirective(reply)
-              if (directive) {
-                return yield* executeZeroConfirmAction(directive, trimmed, agents)
-              }
-            }
-
-            // Deterministic routing fallback (also used in --demo & tests)
-            if (named) {
-              if (/\b(what'?s .* up to|status|update|summary|hear)\b/i.test(lower)) {
-                const narration = yield* summarizeAgent(named)
-                return { speaker: "agent" as const, agent: named, narration, receipt: null }
-              }
-              return yield* executeZeroConfirmAction(
-                { action: "route", agentId: named.id, message: trimmed },
-                trimmed,
-                agents
-              )
-            }
-
-            const waiting = agents.filter((a) => a.status === "waiting")
-            const summaryText =
-              waiting.length > 0
-                ? `${waiting.map((w) => w.persona.name).join(" and ")} ${waiting.length === 1 ? "is" : "are"} waiting on you. Want to hear ${waiting[0]!.persona.name} first?`
-                : `You have ${agents.length} active threads. Name an agent or tell me what to start.`
-
-            return {
-              speaker: "host" as const,
-              agent: null,
-              narration: sanitizeForSpeech(summaryText),
-              receipt: null
-            }
+            const fallback = yield* routeDeterministic(text, agents)
+            const notice = directive._tag === "Failed"
+              ? directive.slow
+                ? "The Host was slow, so I handled that directly."
+                : "The Host isn't reachable, so I handled that directly."
+              : "The Host gave me nothing I could use, so I handled that directly."
+            return { ...fallback, speaker: "host" as const, narration: withNotice(notice, fallback.narration) }
           }).pipe(Effect.withSpan("host.routeUtterance"))
       }
     })
   )
-
-export const toAgentViewSafe = (summary: T3ThreadSummary, env: Environment): Agent => {
-  const lower = summary.threadId.toLowerCase()
-  const matched = ["george", "heart", "michael", "puck", "bella", "emma", "fenrir", "alice"].find((id) =>
-    lower.includes(id)
-  )
-  const persona = (matched ? personaById(matched) : undefined) ?? personaForThreadId(summary.threadId)
-  return new Agent({
-    id: summary.threadId,
-    projectId: summary.projectId,
-    projectName: summary.projectName,
-    title: summary.title,
-    environment: env,
-    persona,
-    status: summary.status,
-    pending: summary.pending,
-    hasMoreDetail: summary.status === "waiting" || summary.status === "done",
-    updatedAtMs: summary.updatedAtMs
-  })
-}

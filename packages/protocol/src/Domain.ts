@@ -126,7 +126,11 @@ export const GatewayEvent = Schema.Union([
     agents: Schema.Array(Agent)
   }),
   Schema.TaggedStruct("AgentUpdated", {
-    agent: Agent
+    agent: Agent,
+    /** Why the agent changed. Optional: older gateways never send it. */
+    reason: Schema.optionalKey(Schema.Literals(["run_settled", "needs_input", "input_resolved"])),
+    /** 1-3 sentence spoken summary of the agent's latest reply (set when a run settles). */
+    spokenSummary: Schema.optionalKey(Schema.String)
   }),
   Schema.TaggedStruct("AgentWaiting", {
     agent: Agent,

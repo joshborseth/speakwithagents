@@ -93,7 +93,7 @@ export const RpcHandlersLive = GatewayRpcs.toLayer(
       RespondPending: ({ agentId, requestId, kind, decision, answer, heardText }) =>
         Effect.gen(function*() {
           const agents = yield* hub
-            .listAgents()
+            .listAgents({ include: [agentId] })
             .pipe(Effect.mapError((e) => new GatewayUnavailable({ reason: e.reason })))
           const agent = agents.find((a) => a.id === agentId)
           if (!agent) return yield* Effect.fail(new AgentNotFound({ agentId }))

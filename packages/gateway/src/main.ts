@@ -3,7 +3,9 @@ import { dirname, resolve } from "node:path"
 import { BunHttpServer, BunRuntime, BunServices } from "@effect/platform-bun"
 import { Config, Effect, Layer } from "effect"
 import { Command, Flag } from "effect/cli"
-import { HttpRouter } from "effect/http"
+import { HttpRouter, UrlParams } from "effect/http"
+import { PersonaRegistryLive } from "./agents/PersonaRegistry.ts"
+import { DEFAULT_TOKEN_FILE, ensureGatewayToken, GatewayAuthMiddleware, pairingUrl } from "./auth/GatewayToken.ts"
 import { AppClusterLive } from "./cluster/ClusterLayer.ts"
 import { expandHome, GatewayConfig, type GatewaySettings } from "./config/GatewayConfig.ts"
 import { EventLogServerLive } from "./eventlog/EventLogServerLayer.ts"
@@ -13,7 +15,8 @@ import { GatewayRpcRoute, HealthRoute, StatusRoute } from "./rpc/RpcServerLayer.
 import { FakeSttLive, HexSttLive } from "./speech/Stt.ts"
 import { FakeTtsLive, KokoroTtsLive } from "./speech/Tts.ts"
 import { HostRouterLive } from "./t3/HostRouter.ts"
-import { FakeT3ClientLayer, LiveT3ClientLayer } from "./t3/T3Client.ts"
+import { SqlGatewayStoreLive } from "./store/GatewayStore.ts"
+import { DryRunT3ClientLayer, FakeT3ClientLayer, LiveT3ClientLayer } from "./t3/T3Client.ts"
 
 const environmentFlag = Flag.Literals("env", ["personal", "work"]).pipe(
   Flag.withDescription("Gateway environment identity (personal or work)"),
@@ -61,6 +64,14 @@ const buildSettings = (args: {
   t3WsBearerFile: expandHome(process.env.T3_WS_BEARER_FILE ?? "~/.config/speakwithagents/t3-ws-bearer"),
   t3HostProjectId: process.env.T3_HOST_PROJECT_ID,
   t3HostThreadId: process.env.T3_HOST_THREAD_ID,
+  hostWorkspace: expandHome(process.env.SWA_HOST_WORKSPACE ?? "~/.local/share/speakwithagents/host-workspace"),
+  hostModel: {
+    instanceId: process.env.SWA_HOST_PROVIDER ?? "claudeAgent",
+    model: process.env.SWA_HOST_MODEL ?? "claude-haiku-5-5"
+  },
+  hostTimeoutMs: Number(process.env.SWA_HOST_TIMEOUT_MS ?? 30_000),
+  tokenFile: expandHome(process.env.SWA_TOKEN_FILE ?? DEFAULT_TOKEN_FILE),
+  dryRunActions: process.env.SWA_DRY_RUN_ACTIONS === "1",
   hexBin: expandHome(process.env.HEX_BIN ?? "~/.cache/speakwithagents/bin/hex"),
   hexModel: process.env.HEX_MODEL ?? "parakeet_unified_en",
   hexLanguage: process.env.HEX_LANGUAGE ?? "en",
@@ -77,13 +88,18 @@ const serve = Command.make(
     const settings = buildSettings(args)
     const workerScript = resolve(import.meta.dirname, "../scripts/kokoro_worker.py")
 
-    const t3Layer = settings.demoMode
+    const token = ensureGatewayToken(settings.tokenFile)
+
+    const baseT3Layer = settings.demoMode
       ? FakeT3ClientLayer(settings.environment)
       : LiveT3ClientLayer({
           origin: settings.t3Origin,
           mcpTokenFile: settings.t3McpTokenFile,
           wsBearerFile: settings.t3WsBearerFile
         })
+    const t3Layer = settings.dryRunActions
+      ? DryRunT3ClientLayer.pipe(Layer.provide(baseT3Layer))
+      : baseT3Layer
 
     const sttLayer =
       settings.demoMode || !existsSync(settings.hexBin)
@@ -109,17 +125,22 @@ const serve = Command.make(
           environment: settings.environment,
           hostProjectId: settings.t3HostProjectId,
           hostThreadId: settings.t3HostThreadId,
-          demoMode: settings.demoMode
+          demoMode: settings.demoMode,
+          hostWorkspace: settings.hostWorkspace,
+          hostModel: settings.hostModel,
+          hostTimeoutMs: settings.hostTimeoutMs
         })
       ),
+      Layer.provideMerge(PersonaRegistryLive),
       Layer.provideMerge(t3Layer),
+      Layer.provideMerge(SqlGatewayStoreLive),
       Layer.provideMerge(sttLayer),
       Layer.provideMerge(ttsLayer),
       Layer.provideMerge(GatewayConfig.layer(settings))
     )
 
     return HttpRouter.serve(
-      Layer.mergeAll(GatewayRpcRoute, HealthRoute, StatusRoute).pipe(
+      Layer.mergeAll(GatewayRpcRoute, HealthRoute, StatusRoute, GatewayAuthMiddleware(token)).pipe(
         Layer.provideMerge(EventLogServerLive)
       )
     ).pipe(
@@ -127,6 +148,13 @@ const serve = Command.make(
       Layer.provide(AppClusterLive(settings.dbPath, settings.hearTimeoutSeconds)),
       Layer.provide(BunHttpServer.layer({ port: settings.port, hostname: process.env.SWA_HOST ?? "127.0.0.1" })),
       Layer.provide(TracingLive(settings.trace, settings.otlpEndpoint)),
+      // Keep the access token out of traces (`/rpc?token=...`).
+      Layer.provide(Layer.succeed(UrlParams.CurrentRedactedNames, [...UrlParams.CurrentRedactedNames.defaultValue(), "token"])),
+      Layer.tap(() =>
+        Effect.logInfo(
+          `[gateway] listening on port ${settings.port}${settings.dryRunActions ? " (dry run: only smoke threads and the Host are acted on)" : ""}`
+        )
+      ),
       Layer.launch
     )
   }
@@ -168,9 +196,23 @@ const setupHex = Command.make("setup-hex", {}, () =>
   })
 ).pipe(Command.withDescription("Download the standalone Linux Hex binary for embedded STT"))
 
+const publicUrlFlag = Flag.String("public-url").pipe(
+  Flag.withDescription("The gateway's public WebSocket URL as the app reaches it, e.g. wss://<host>:<port>/rpc")
+)
+
+const pair = Command.make("pair", { publicUrl: publicUrlFlag }, ({ publicUrl }) =>
+  Effect.try({
+    try: () => {
+      const token = ensureGatewayToken(expandHome(process.env.SWA_TOKEN_FILE ?? DEFAULT_TOKEN_FILE))
+      console.log(pairingUrl(publicUrl, token))
+    },
+    catch: (e) => (e instanceof Error ? e : new Error(String(e)))
+  })
+).pipe(Command.withDescription("Print the URL (with access token) to paste into the app"))
+
 const cli = Command.make("swa-gateway").pipe(
   Command.withDescription("SpeakWithAgents Effect v4 voice gateway"),
-  Command.withSubcommands([serve, doctor, setupHex])
+  Command.withSubcommands([serve, pair, doctor, setupHex])
 )
 
 cli.pipe(Command.run({ version: "0.1.0" }), Effect.provide(BunServices.layer), BunRuntime.runMain)

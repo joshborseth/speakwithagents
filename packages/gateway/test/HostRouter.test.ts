@@ -1,15 +1,13 @@
 import { describe, expect, it } from "@effect/vitest"
 import { AgentId } from "@swa/protocol"
 import { Effect, Layer } from "effect"
-import { HostRouter, HostRouterLive, sanitizeForSpeech } from "../src/t3/HostRouter.ts"
-import { FakeT3ClientLayer, T3Client } from "../src/t3/T3Client.ts"
+import { HOST_THREAD_TITLE, HostRouter, parseDirective, sanitizeForSpeech } from "../src/t3/HostRouter.ts"
+import { DryRunT3ClientLayer, FakeT3ClientLayer, T3Client } from "../src/t3/T3Client.ts"
+import { agentsFor, hostOptions, Recorder, recordingT3Layer, routerLayer } from "./helpers.ts"
 
-const workLayer = HostRouterLive({
-  environment: "work",
-  hostProjectId: undefined,
-  hostThreadId: undefined,
-  demoMode: true
-}).pipe(Layer.provideMerge(FakeT3ClientLayer("work")))
+const demoLayer = routerLayer(hostOptions())
+
+const liveLayer = (recorder: Recorder) => routerLayer(hostOptions({ demoMode: false }), recordingT3Layer(recorder))
 
 describe("sanitizeForSpeech", () => {
   it("strips code diffs and file paths into attachments while keeping 1-2 short spoken sentences", () => {
@@ -34,69 +32,151 @@ describe("sanitizeForSpeech", () => {
   })
 })
 
-describe("HostRouter", () => {
+describe("parseDirective", () => {
+  it("reads the JSON object out of the Host's reply", () => {
+    expect(parseDirective('{"action":"route","agentId":"t1","message":"hi","spoken":"Sending."}')?.action).toBe("route")
+    expect(parseDirective("Sure! {\"action\":\"host_reply\",\"spoken\":\"Hi\"}")?.spoken).toBe("Hi")
+    expect(parseDirective("no json here")).toBeNull()
+    expect(parseDirective('{"action":"delete_everything"}')).toBeNull()
+  })
+})
+
+describe("HostRouter (deterministic)", () => {
   it.effect("executes zero-confirmation approval and returns an ActionReceipt", () =>
     Effect.gen(function*() {
-      const t3 = yield* T3Client
       const router = yield* HostRouter
-      const threads = yield* t3.listThreads()
-      const agents = threads.map((t) => router.toAgentView(t, "work"))
-
+      const agents = yield* agentsFor("work")
       const result = yield* router.routeUtterance({
         heardText: "Approve George's migration",
         focusAgentId: null,
         agents
       })
-
-      expect(result.receipt).not.toBeNull()
       expect(result.receipt?.kind).toBe("approved")
       expect(result.receipt?.agentName).toBe("George")
       expect(result.receipt?.heardText).toBe("Approve George's migration")
-    }).pipe(Effect.provide(workLayer))
+    }).pipe(Effect.provide(demoLayer))
   )
 
-  it.effect("interrupts a busy agent immediately when speaking to it and emits an interrupted receipt", () =>
+  it.effect("expands the last agent update when user says More", () =>
     Effect.gen(function*() {
-      const t3 = yield* T3Client
       const router = yield* HostRouter
-      const threads = yield* t3.listThreads()
-      const agents = threads.map((t) => router.toAgentView(t, "work"))
+      const agents = yield* agentsFor("work")
+      const first = yield* router.routeUtterance({ heardText: "What's George up to?", focusAgentId: null, agents })
+      expect(first.speaker).toBe("agent")
+      expect(first.narration.canExpandMore).toBe(true)
 
+      const expanded = yield* router.routeUtterance({ heardText: "More.", focusAgentId: null, agents })
+      expect(expanded.speaker).toBe("agent")
+      expect(expanded.narration.canExpandMore).toBe(false)
+      expect(expanded.narration.shortSpoken.length).toBeGreaterThan(first.narration.shortSpoken.length)
+    }).pipe(Effect.provide(demoLayer))
+  )
+})
+
+describe("HostRouter (focused agent)", () => {
+  it.effect("sends straight to a focused busy agent with mode restart and never consults the Host", () => {
+    const recorder = new Recorder()
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
       const result = yield* router.routeUtterance({
         heardText: "Check the webhook idempotency headers first",
         focusAgentId: AgentId.make("thread-michael"),
         agents
       })
-
-      expect(result.speaker).toBe("agent")
       expect(result.agent?.persona.name).toBe("Michael")
       expect(result.receipt?.kind).toBe("interrupted")
-    }).pipe(Effect.provide(workLayer))
-  )
+      expect(result.awaitReply?.threadId).toBe("thread-michael")
+      expect(recorder.sent).toEqual([
+        { threadId: "thread-michael", message: "Check the webhook idempotency headers first", mode: "restart" }
+      ])
+      expect(recorder.launched).not.toContain(HOST_THREAD_TITLE)
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
 
-  it.effect("expands the last agent update when user says More", () =>
+  it.effect("approves a focused agent's pending approval without the Host", () => {
+    const recorder = new Recorder()
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
+      const result = yield* router.routeUtterance({
+        heardText: "Yes, go ahead.",
+        focusAgentId: AgentId.make("thread-george"),
+        agents
+      })
+      expect(result.receipt?.kind).toBe("approved")
+      expect(result.receipt?.agentName).toBe("George")
+      expect(recorder.sent).toEqual([])
+      expect(recorder.launched).toEqual([])
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
+
+  it.effect("stops only the focused agent", () => {
+    const recorder = new Recorder()
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
+      const result = yield* router.routeUtterance({
+        heardText: "Stop.",
+        focusAgentId: AgentId.make("thread-emma"),
+        agents
+      })
+      expect(result.receipt?.kind).toBe("interrupted")
+      expect(result.receipt?.agentId).toBe("thread-emma")
+      expect(recorder.sent).toEqual([])
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
+})
+
+describe("HostRouter (Host thread)", () => {
+  it.effect("creates the Host once, waits for its run, and acts on that run's directive", () => {
+    const recorder = new Recorder()
+    recorder.hostReply =
+      '{"action":"route","agentId":"thread-emma","message":"Retry the SSO redirect","spoken":"Passing that to Emma."}'
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
+      const first = yield* router.routeUtterance({ heardText: "Tell Emma to retry", focusAgentId: null, agents })
+      expect(first.receipt?.agentId).toBe("thread-emma")
+      expect(recorder.sent.at(-1)).toEqual({ threadId: "thread-emma", message: "Retry the SSO redirect", mode: "restart" })
+
+      recorder.hostReply = '{"action":"host_reply","agentId":null,"message":"","spoken":"Emma is on it."}'
+      const second = yield* router.routeUtterance({ heardText: "What is everyone doing?", focusAgentId: null, agents })
+      expect(second.narration.shortSpoken).toBe("Emma is on it.")
+      expect(recorder.launched.filter((t) => t === HOST_THREAD_TITLE)).toHaveLength(1)
+      const hostSends = recorder.sent.filter((s) => s.message.includes("Never use tools"))
+      expect(hostSends).toHaveLength(2)
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
+
+  it.effect("falls back and says the Host was slow when its run does not finish in time", () => {
+    const recorder = new Recorder()
+    recorder.hostTimesOut = true
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
+      const result = yield* router.routeUtterance({ heardText: "What is everyone working on?", focusAgentId: null, agents })
+      expect(result.speaker).toBe("host")
+      expect(result.narration.shortSpoken).toMatch(/^The Host was slow/)
+      expect(result.narration.shortSpoken).toContain("George")
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
+})
+
+describe("DryRunT3ClientLayer", () => {
+  it.effect("skips actions on real threads but allows smoke threads", () =>
     Effect.gen(function*() {
       const t3 = yield* T3Client
-      const router = yield* HostRouter
-      const threads = yield* t3.listThreads()
-      const agents = threads.map((t) => router.toAgentView(t, "work"))
+      const skipped = yield* t3.sendMessage({ threadId: AgentId.make("thread-michael"), message: "hi", mode: "restart" })
+      expect(skipped.runId).toBe("")
+      expect((yield* t3.readThreadMessages(AgentId.make("thread-michael"))).length).toBe(0)
 
-      const first = yield* router.routeUtterance({
-        heardText: "What's George up to?",
-        focusAgentId: null,
-        agents
-      })
-      expect(first.speaker).toBe("agent")
-      expect(first.narration.canExpandMore).toBe(true)
+      const smoke = yield* t3.launchThread({ projectId: "proj-work", title: "SWA smoke dry run", message: "hello" })
+      const sent = yield* t3.sendMessage({ threadId: smoke, message: "again", mode: "restart" })
+      expect(sent.runId).not.toBe("")
 
-      const expanded = yield* router.routeUtterance({
-        heardText: "More.",
-        focusAgentId: null,
-        agents
-      })
-      expect(expanded.speaker).toBe("agent")
-      expect(expanded.narration.canExpandMore).toBe(false)
-      expect(expanded.narration.shortSpoken.length).toBeGreaterThan(first.narration.shortSpoken.length)
-    }).pipe(Effect.provide(workLayer))
+      const fake = yield* t3.launchThread({ projectId: "proj-work", title: "Real work", message: "hello" })
+      expect(fake.startsWith("dry-run-")).toBe(true)
+    }).pipe(Effect.provide(DryRunT3ClientLayer.pipe(Layer.provide(FakeT3ClientLayer("work")))))
   )
 })
