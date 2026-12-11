@@ -103,6 +103,29 @@ AltStore works the same way with AltServer running on a computer on the same net
 The app talks to a SpeakWithAgents gateway running next to your T3 Code server. Until you
 connect one, it offers demo agents so you can try the interface.
 
+Before the steps below, sign the gateway in to T3 Code (next section) and start it with `serve`.
+
+### Sign the gateway in to T3 Code
+
+The gateway acts in T3 Code as an outside agent. Run this once, as the same user that runs T3 Code,
+on the machine where both run:
+
+```bash
+cd packages/gateway
+bun src/main.ts connect-t3            # add --access read-only or approval-required to limit it
+```
+
+It signs in to the T3 server at `T3_ORIGIN` (default `http://127.0.0.1:3773`), approving the
+sign-in with a one-time pairing code from the `t3` CLI (`T3_BIN`, default `t3` on your PATH), and
+writes the two credentials to `T3_MCP_TOKEN_FILE` and `T3_WS_BEARER_FILE` (readable only by you).
+T3's access list shows them as "SpeakWithAgents gateway". It prints only when they expire, about
+30 days out. While `serve` runs, the gateway checks daily and signs itself in again 7 days before
+either expires, so you do not have to; `bun src/main.ts doctor` shows both expiry dates. For a
+second gateway on another T3 server, set `T3_ORIGIN` (and `T3_BASE_DIR` if that T3 keeps its data
+elsewhere) and different token file paths before running `connect-t3`.
+
+### Make the gateway reachable and pair the app
+
 1. Make the gateway reachable from your devices over HTTPS. With Tailscale, on the gateway
    machine:
 

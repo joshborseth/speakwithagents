@@ -6,6 +6,7 @@ import { BunServices } from "@effect/platform-bun"
 import { describe, expect, it } from "@effect/vitest"
 import { AgentId, type GatewayEvent } from "@swa/protocol"
 import { Clock, Effect, Fiber, FileSystem, Layer, Stream } from "effect"
+import { SqlClient } from "effect/sql"
 import { TestClock } from "effect/testing"
 import { AgentThreadState, offerTurn, PendingDelivery, resolveTurn } from "../src/cluster/AgentThread.ts"
 import { DeliveriesLive } from "../src/cluster/ClusterLayer.ts"
@@ -234,6 +235,38 @@ describe("durable deliveries through the hub", () => {
       expect((yield* deliveries.pending(george))?.turnId).toBe("run:2")
       expect(yield* deliveries.offer(offer("run:1"))).toBe("duplicate")
     }).pipe(Effect.provide(DeliveriesLive(60).pipe(Layer.provide(NodeSqliteLive(":memory:"))))))
+})
+
+describe("AgentThread message retention", () => {
+  it.live("finished AgentThread requests are deleted from message storage after the retention", () =>
+    Effect.gen(function*() {
+      const deliveries = yield* TurnDeliveries
+      const sql = yield* SqlClient.SqlClient
+      const offer = (turnId: string): TurnOffer => ({
+        agentId: george,
+        turnId,
+        kind: "run_settled",
+        spokenText: turnId,
+        canExpandMore: false,
+        attachments: [],
+        offeredAtMs: 0
+      })
+      const agentThreadRows = sql<{ readonly n: number }>`
+        SELECT COUNT(*) AS n FROM cluster_messages WHERE entity_type = 'AgentThread'`.pipe(
+        Effect.map((rows) => Number(rows[0]?.n ?? 0))
+      )
+      expect(yield* deliveries.offer(offer("run:1"))).toBe("offered")
+      expect(yield* deliveries.offer(offer("run:2"))).toBe("offered")
+      expect(yield* agentThreadRows).toBeGreaterThan(0)
+      // Without a retention these rows stay forever; with one they are pruned once finished.
+      yield* eventually(agentThreadRows.pipe(Effect.map((n) => n === 0)))
+      // The entity state itself is untouched.
+      expect((yield* deliveries.pending(george))?.turnId).toBe("run:2")
+    }).pipe(Effect.provide(
+      DeliveriesLive(60, { retention: "1 millis", interval: "50 millis" }).pipe(
+        Layer.provideMerge(NodeSqliteLive(":memory:"))
+      )
+    )), 30_000)
 })
 
 /** An `AgentUpdated` for `agentId` that carries no unheard text: apps drop the banner on it. */

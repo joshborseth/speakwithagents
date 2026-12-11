@@ -19,7 +19,8 @@
 #
 # Note for a developer Mac: the first-run launch reuses this user's preferences, so if you
 # saved gateway URLs before it opens the main screen instead of settings.
-# The LivingTangle os_log lines of each launch are copied into summary.md.
+# Also fails when the title bar strip of either window capture is near white. The
+# LivingTangle and Window os_log lines of each launch are copied into summary.md.
 # Environment: SWA_SMOKE_WAIT_SECONDS (15), SWA_SMOKE_MIN_CHANGE (0.002),
 # SWA_SMOKE_MIN_DOCK_WHITE (0.05).
 set -euo pipefail
@@ -38,6 +39,9 @@ EXECUTABLE="$(smoke_plist_get "$APP/Contents/Info.plist" CFBundleExecutable)"
 BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 # The window's title bar is system chrome.
 CROP_TOP=0.06
+# Top strip checked for a white title bar: 24 pt of the runner's 681 pt window (about 0.035),
+# a little less in taller windows. The traffic lights (left 12%) are left out.
+TITLEBAR_Y1=0.035
 CROP_BOTTOM=0.0
 # Band around the bottom dock's hold-to-talk button, as fractions of the window capture. The
 # dock sits 26 pt above the bottom (design/mockups/nocturne-d-synapse.html), centered in the
@@ -128,6 +132,7 @@ launch() {
     smoke_record pass "$name: window" "window $wid"
     screencapture -x -o -l "$wid" "$dir/$name.png" >/dev/null 2>&1 || true
     smoke_check_screenshot "$name" "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"
+    smoke_check_titlebar "$name" "$dir/$name.png" "$TITLEBAR_Y1"
     if [[ "$mode" == "demo" ]]; then
       smoke_check_dock "$name" "$dir/$name.png" "$DOCK_X0" "$DOCK_X1" "$DOCK_Y0" "$DOCK_Y1" "$DOCK_SEVERITY"
       sleep 2
@@ -157,7 +162,8 @@ launch() {
   smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt"
   local none=pass
   if [[ "$mode" == "demo" ]]; then none=warn; fi
-  smoke_tangle_lines "$name" "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
+  smoke_category_lines "$name" LivingTangle "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
+  smoke_category_lines "$name" Window warn "$dir/os-log-show.txt" "$dir/os-log.txt"
 }
 
 launch first-run plain

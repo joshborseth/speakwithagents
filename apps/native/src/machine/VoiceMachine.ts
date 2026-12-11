@@ -472,14 +472,12 @@ const rest = Effect.gen(function*() {
   const ctx = yield* getStore
   const waiting = ctx.agents.filter(needsYou)
   if (waiting.length === 0) return VoiceState.Idle
-  if (!waiting.some((a) => a.id === ctx.waitingBannerAgentId)) {
-    yield* updateStore((s) => ({
-      ...s,
-      waitingBannerAgentId: waiting[0]!.id,
-      // The idle hint would sit under the banner; Waiting has its own.
-      caption: s.caption === IDLE_CAPTION ? "" : s.caption
-    }))
-  }
+  yield* updateStore((s) => ({
+    ...s,
+    waitingBannerAgentId: waiting.some((a) => a.id === s.waitingBannerAgentId) ? s.waitingBannerAgentId : waiting[0]!.id,
+    // The idle hint ("Hold to talk…") would sit under the banner; Waiting has its own.
+    caption: s.caption === IDLE_CAPTION ? "" : s.caption
+  }))
   return VoiceState.Waiting
 })
 

@@ -46,6 +46,13 @@ export const bannerChoices = (agent: Agent): ReadonlyArray<BannerChoice> => {
   }))
 }
 
+/** The banner's headline, from what the agent wants: an approval, an answer, or to be heard. */
+export const bannerTitle = (agent: Agent): string => {
+  const name = agent.persona.name
+  if (agent.status !== "waiting" || agent.pending === null) return `${name} has an update`
+  return agent.pending.kind === "approval" ? `${name} needs your approval` : `${name} has a question`
+}
+
 /**
  * Floating Nocturne glass banner shown when an agent needs user input or approval.
  * Tapping immediately routes the waiting agent to speak its question.
@@ -57,8 +64,7 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
   const env = envTheme(agent.environment)
 
   const choices = bannerChoices(agent)
-  const asks = agent.status === "waiting" && agent.pending !== null
-  const title = asks ? `${agent.persona.name} has a question` : `${agent.persona.name} has an update`
+  const title = bannerTitle(agent)
   // The exact words HearWaiting will play, when the gateway sent them.
   const summary = agent.unheardSummary ?? null
   const choiceRow = choices.length === 0 ? null : h.view

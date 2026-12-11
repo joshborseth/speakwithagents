@@ -10,6 +10,7 @@ import { TurnDeliveries } from "../src/cluster/TurnDeliveries.ts"
 import { EventLogRouteLive, EventLogStoreLive } from "../src/eventlog/EventLogServerLayer.ts"
 import { clampHistoryLimit, SpeechHistory, SpeechHistoryLive } from "../src/eventlog/SpeechHistory.ts"
 import { SpeechJournal, SpeechJournalLive } from "../src/eventlog/SpeechJournal.ts"
+import { pruneSpeechLog } from "../src/eventlog/SpeechLogRetention.ts"
 import { SqlGatewayStoreLive } from "../src/store/GatewayStore.ts"
 import { NodeSqliteLive } from "./NodeSqlite.ts"
 
@@ -184,4 +185,46 @@ describe("ListSpeechHistory (speech history read back from the event log)", () =
       expect(capped[0]?.payload.id).toBe("said-5")
       expect(clampHistoryLimit(undefined)).toBe(200)
     }).pipe(Effect.provide(layer)), 30_000)
+})
+
+describe("speech-log retention", () => {
+  it.live("prunes old entries but keeps the newest spoken lines that ListSpeechHistory returns", () =>
+    Effect.gen(function*() {
+      const journal = yield* SpeechJournal
+      const history = yield* SpeechHistory
+      const sql = yield* SqlClient.SqlClient
+      const count = sql<{ readonly n: number }>`SELECT COUNT(*) AS n FROM effect_events`.pipe(
+        Effect.map((rows) => Number(rows[0]?.n ?? 0))
+      )
+      // 30 spoken lines, then 40 action receipts after them.
+      for (let i = 0; i < 30; i++) {
+        yield* journal.record({
+          event: "HostReplied",
+          payload: { id: `h-${i}`, environment: "work", text: `reply ${i}`, at: i }
+        })
+      }
+      for (let i = 0; i < 40; i++) {
+        yield* journal.record({ event: "ActionExecuted", payload: { receipt: receipt(i) } })
+      }
+      expect(yield* count).toBe(70)
+      const before = yield* history.recent(10)
+
+      // Keep 20 entries overall, but never fewer than the newest 10 spoken lines.
+      const deleted = yield* pruneSpeechLog({ keepEntries: 20, keepSpeech: 10 })
+      expect(deleted).toBe(20)
+      expect(yield* count).toBe(50)
+      expect(yield* history.recent(10)).toEqual(before)
+
+      // New writes keep counting up after a prune, and the history sees them.
+      yield* journal.record({ event: "HostReplied", payload: { id: "h-new", environment: "work", text: "new", at: 99 } })
+      const latest = yield* history.recent(1)
+      expect(latest.map((e) => e._tag === "HostReplied" ? e.payload.text : "")).toEqual(["new"])
+      // Nothing to prune twice in a row with the same limits.
+      expect(yield* pruneSpeechLog({ keepEntries: 1000, keepSpeech: 10 })).toBe(0)
+    }).pipe(Effect.provide(
+      Layer.mergeAll(SpeechJournalLive, SpeechHistoryLive).pipe(
+        Layer.provideMerge(EventLogStoreLive),
+        Layer.provideMerge(NodeSqliteLive(":memory:"))
+      )
+    )))
 })

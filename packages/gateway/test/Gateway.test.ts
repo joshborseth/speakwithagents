@@ -6,6 +6,7 @@ import { assignPersonas } from "../src/agents/PersonaRegistry.ts"
 import { selectAgentThreads } from "../src/agents/AgentView.ts"
 import { GatewayAuthMiddleware, pairingUrl, tokenFromRequest, tokenMatches } from "../src/auth/GatewayToken.ts"
 import { TurnDeliveries } from "../src/cluster/TurnDeliveries.ts"
+import { GatewayStore } from "../src/store/GatewayStore.ts"
 import { GatewayHub } from "../src/rpc/GatewayHub.ts"
 import { pcm16ToWav, Stt } from "../src/speech/Stt.ts"
 import { Tts } from "../src/speech/Tts.ts"
@@ -441,16 +442,56 @@ describe("persona assignment", () => {
     expect(new Set(names).size).toBe(names.length)
   })
 
-  it("resolves a clash inside one listing in favour of the older assignment", () => {
+  it("a clash goes to the most recently seen holder; the other thread gets a fresh name and its row goes", () => {
     const pool = ALL_AGENT_PERSONAS
     const existing = [
       { threadId: "a", personaId: "puck", assignedAtMs: 1, lastSeenAtMs: 1 },
       { threadId: "b", personaId: "puck", assignedAtMs: 5, lastSeenAtMs: 5 }
     ]
-    const { personas } = assignPersonas({ threadIds: ["b", "a"], existing, pool, nowMs: 10 })
-    expect(personas.get("a")?.id).toBe("puck")
-    expect(personas.get("b")?.id).not.toBe("puck")
+    const { personas, renamed, rows } = assignPersonas({ threadIds: ["a", "b"], existing, pool, nowMs: 10 })
+    // b is the one the app showed as Puck most recently: it keeps the name.
+    expect(personas.get("b")?.id).toBe("puck")
+    expect(personas.get("a")?.id).not.toBe("puck")
+    expect(renamed).toEqual(["a"])
+    expect(rows.find((r) => r.threadId === "a")?.personaId).toBe(personas.get("a")?.id)
   })
+
+  it("never takes a name from a thread seen in the last 30 minutes; a stale holder loses it and its row", () => {
+    const pool = ALL_AGENT_PERSONAS.slice(0, 2)
+    const nowMs = 10 * 60 * 60 * 1000
+    const [p0, p1] = [pool[0]!.id, pool[1]!.id]
+    const existing = [
+      // Not listed right now, but seen a minute ago: its name is protected.
+      { threadId: "recent", personaId: p0, assignedAtMs: 0, lastSeenAtMs: nowMs - 60_000 },
+      // Not seen for two hours: its name may move.
+      { threadId: "stale", personaId: p1, assignedAtMs: 0, lastSeenAtMs: nowMs - 2 * 60 * 60 * 1000 }
+    ]
+    const { deleted, personas } = assignPersonas({ threadIds: ["new"], existing, pool, nowMs })
+    expect(personas.get("new")?.id).toBe(p1)
+    expect(deleted).toEqual(["stale"])
+  })
+})
+
+describe("persona changes reach the app", () => {
+  it.live("a listing that renames a shown thread publishes a fresh AgentsSnapshot", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const store = yield* GatewayStore
+      const events: Array<GatewayEvent> = []
+      yield* recordAll(hub, events)
+      yield* hub.listAgents()
+      expect(events.filter((e) => e._tag === "AgentsSnapshot")).toEqual([])
+      // Another listed thread now holds George's name and was seen more recently.
+      const rows = yield* store.loadPersonaAssignments()
+      const george = rows.find((r) => r.threadId === "thread-george")!
+      const michael = rows.find((r) => r.threadId === "thread-michael")!
+      yield* store.savePersonaAssignments([{ ...michael, personaId: george.personaId, lastSeenAtMs: george.lastSeenAtMs + 1 }])
+      const agents = yield* hub.listAgents()
+      expect(agents.find((a) => a.id === "thread-michael")?.persona.id).toBe(george.personaId)
+      expect(agents.find((a) => a.id === "thread-george")?.persona.id).not.toBe(george.personaId)
+      yield* eventually(Effect.sync(() => events.some((e) => e._tag === "AgentsSnapshot")))
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
+  )
 })
 
 describe("agent listing", () => {

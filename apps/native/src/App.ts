@@ -798,53 +798,68 @@ export const Home = Native.component({
           expandedAttachments: model.expandedAttachments,
           onClose: Message.ClosedTranscript(),
           onToggleAttachment: (key) => Message.ToggledAttachment({ key })
-        }),
-        settingsVisible(model) &&
-          GatewaySettingsPanel(h, {
-            isMac,
-            settings: model.settings,
-            drafts: { personal: model.draftPersonal, work: model.draftWork },
-            editing: model.editingEnv,
-            notice: model.settingsNotice,
-            dismissable: model.settings.mode !== "unconfigured",
-            onEditDraft: (env, value) => Message.EditedDraft({ env, value }),
-            onStartEditing: (env) => Message.StartedEditingDraft({ env }),
-            onFinishEditing: Message.FinishedEditingDraft(),
-            onPaste: (env) => Message.PressedPaste({ env }),
-            onClearDraft: (env) => Message.ClearedDraft({ env }),
-            onSave: Message.PressedSaveSettings(),
-            onClear: Message.PressedClearSettings(),
-            onUseDemo: Message.PressedUseDemo(),
-            onClose: Message.ClosedSettings()
-          })
+        })
       )
 
-    if (isMac) {
-      return h.view
-        .prop("testID", "app-root-mac")
+    // The settings sheet sits over the whole window (sidebar and title row
+    // included), above everything else, so its scrim dims all of it.
+    const settingsSheet = settingsVisible(model) &&
+      GatewaySettingsPanel(h, {
+        isMac,
+        settings: model.settings,
+        drafts: { personal: model.draftPersonal, work: model.draftWork },
+        editing: model.editingEnv,
+        notice: model.settingsNotice,
+        dismissable: model.settings.mode !== "unconfigured",
+        onEditDraft: (env, value) => Message.EditedDraft({ env, value }),
+        onStartEditing: (env) => Message.StartedEditingDraft({ env }),
+        onFinishEditing: Message.FinishedEditingDraft(),
+        onPaste: (env) => Message.PressedPaste({ env }),
+        onClearDraft: (env) => Message.ClearedDraft({ env }),
+        onSave: Message.PressedSaveSettings(),
+        onClear: Message.PressedClearSettings(),
+        onUseDemo: Message.PressedUseDemo(),
+        onClose: Message.ClosedSettings()
+      })
+
+    // The outermost view is full-bleed and dark, so wherever the native root
+    // view reaches (under the Mac's title bar, the iPhone's status bar and home
+    // indicator) is never the default white. The safe-area inset applies inside it.
+    const root = (testID: string, content: typeof stage) =>
+      h.view
+        .prop("testID", testID)
         .style({ flex: 1, backgroundColor: Nocturne.colors.void })
         .children(
-          renderMacTitlebar(h, model.activeSpeaker.environment, {
-            onOpen: Message.OpenedSettings(),
-            attention: model.phase === "Offline"
-          }),
-          h.view
-            .style({ flex: 1, flexDirection: "row" })
-            .children(
-              MacSidebar(h, {
-                agents: model.agents,
-                focusedAgentId: model.focusedAgentId,
-                activeSpeakerAgentId: model.activeSpeaker.agentId,
-                onFocusAgent: (agentId) => Message.SelectedAgent({ agentId })
-              }),
-              stage
-            )
+          SafeArea(h).style({ flex: 1 }).children(
+            h.view.style({ flex: 1, position: "relative" }).children(content, settingsSheet)
+          )
         )
+
+    if (isMac) {
+      return root(
+        "app-root-mac",
+        h.view
+          .style({ flex: 1 })
+          .children(
+            renderMacTitlebar(h, model.activeSpeaker.environment, {
+              onOpen: Message.OpenedSettings(),
+              attention: model.phase === "Offline"
+            }),
+            h.view
+              .style({ flex: 1, flexDirection: "row" })
+              .children(
+                MacSidebar(h, {
+                  agents: model.agents,
+                  focusedAgentId: model.focusedAgentId,
+                  activeSpeakerAgentId: model.activeSpeaker.agentId,
+                  onFocusAgent: (agentId) => Message.SelectedAgent({ agentId })
+                }),
+                stage
+              )
+          )
+      )
     }
 
-    return SafeArea(h)
-      .prop("testID", "app-root-ios")
-      .style({ flex: 1, backgroundColor: Nocturne.colors.void })
-      .children(stage)
+    return root("app-root-ios", stage)
   }
 })

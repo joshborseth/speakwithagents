@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import {
+  CODE_ONLY_FALLBACK,
   firstMessageFor,
   parseDirective,
   sanitizeForSpeech,
@@ -56,7 +57,7 @@ describe("sanitizeForSpeech", () => {
       "Here is the change:\ndiff --git a/x b/x\n@@ -1 +1 @@\n-old line\n+new line\nThat fixes the bug."
     )
     expect(out.attachments[0]?.kind).toBe("diff")
-    expect(out.fullSpoken).toBe("Here is the change: That fixes the bug.")
+    expect(out.fullSpoken).toBe("Here is the change. That fixes the bug.")
   })
 
   it("never reads file paths: rooted, relative, home, nested, or bare file names", () => {
@@ -109,10 +110,10 @@ describe("sanitizeForSpeech", () => {
     expect(out.attachments.map((a) => a.label)).toEqual(["table"])
   })
 
-  it("never reads code in inline spans, but speaks plain words in them", () => {
-    const out = sanitizeForSpeech("I renamed `issueSession(user)` and set `staging` as the target. Run `bun test` later.")
-    expect(out.fullSpoken).toBe("I renamed that code and set staging as the target. Run bun test later.")
-    expect(out.attachments.map((a) => a.body)).toEqual(["issueSession(user)"])
+  it("never reads code in inline spans (the clause goes), but speaks a plain word in one", () => {
+    const out = sanitizeForSpeech("I set `staging` as the target, then renamed `issueSession(user)`. Run `bun test` later.")
+    expect(out.fullSpoken).toBe("I set staging as the target.")
+    expect(out.attachments.find((a) => a.label === "inline code")?.body).toBe("issueSession(user)\nbun test")
   })
 
   it("drops commit hashes and uuids", () => {
@@ -142,6 +143,59 @@ describe("sanitizeForSpeech", () => {
     expect(sentences(out.shortSpoken).length).toBeGreaterThanOrEqual(1)
     expect(sentences(out.shortSpoken).length).toBeLessThanOrEqual(3)
     expect(out.shortSpoken).toContain("I fixed the flaky test in that file by awaiting the fiber.")
+  })
+})
+
+/**
+ * Real-looking agent replies and exactly what is spoken. Code, commands, flags, versions, paths,
+ * host:port, identifiers and machine output never reach the voice; the prose around them does.
+ */
+const SPOKEN_TABLE: ReadonlyArray<readonly [string, string]> = [
+  ["Set const x = await foo(bar); in the handler.", CODE_ONLY_FALLBACK],
+  ["The function getUserById() now returns null.", CODE_ONLY_FALLBACK],
+  ["The env var SWA_DRY_RUN_ACTIONS=1 controls it.", CODE_ONLY_FALLBACK],
+  ["I ran npm install express@4.18.2 --save.", CODE_ONLY_FALLBACK],
+  ["$ git push origin main", CODE_ONLY_FALLBACK],
+  ["Use the --force flag carefully.", CODE_ONLY_FALLBACK],
+  ["I updated the config in C:\\Users\\dev\\app\\main.ts and it works.", "I updated the config in that file and it works."],
+  ["Call localhost:8787/health to check.", CODE_ONLY_FALLBACK],
+  ["Branch feature/foo-bar was merged into main.", CODE_ONLY_FALLBACK],
+  ["Changed foo_bar_baz to qux_quux in api.v2.handlers.", CODE_ONLY_FALLBACK],
+  ["Use React.useEffect and Effect.gen here.", CODE_ONLY_FALLBACK],
+  [
+    "The tests failed.\n    at Object.<anonymous> (/app/index.js:3:5)\n    at Module._compile (node:internal/modules:1:2)",
+    "The tests failed."
+  ],
+  ["It is at line 42 of HostRouter.ts:120.", "It is at line 42 of that file."],
+  ["I think so.\n    const x = await load(id)\nThat was it.", "I think so. That was it."],
+  ["Run `bun run test` to check.", CODE_ONLY_FALLBACK],
+  ["Fixed it. Added `if (x) { return y }` to the handler.", "Fixed it."],
+  ["Fixed the flaky test, then ran `bun run test` twice.", "Fixed the flaky test."],
+  ["**Summary**\nAll tests pass.", "Summary. All tests pass."],
+  ["See https://example.com/a_(b) for details.", "See a link for details."],
+  ["2 * 3 is 6.", "2 times 3 is 6."],
+  ["Mr. Smith fixed it. Then e.g. the tests pass. Third sentence here.", "Mr. Smith fixed it. Then e.g. the tests pass."],
+  // Ordinary prose stays exactly as written.
+  ["George needs an approval; Michael is still working.", "George needs an approval; Michael is still working."],
+  ["Make sure the tests pass before merging.", "Make sure the tests pass before merging."],
+  ["Git history shows the bug came in last week.", "Git history shows the bug came in last week."],
+  ["The value is 3.14 and 2.5x faster. Great.", "The value is 3.14 and 2.5x faster. Great."],
+  ["Updated the Dockerfile and Makefile.", "Updated the Dockerfile and Makefile."]
+]
+
+describe("sanitizeForSpeech on real-looking replies", () => {
+  for (const [raw, spoken] of SPOKEN_TABLE) {
+    it(`speaks ${JSON.stringify(raw.slice(0, 60))} as ${JSON.stringify(spoken.slice(0, 40))}`, () => {
+      const out = sanitizeForSpeech(raw)
+      expect(out.shortSpoken).toBe(spoken)
+      expectClean(out.fullSpoken)
+    })
+  }
+
+  it("keeps what it took out in an attachment, so nothing is lost", () => {
+    const out = sanitizeForSpeech("Fixed it, and set SWA_DRY_RUN_ACTIONS=1 for the smoke run.")
+    expect(out.shortSpoken).toBe("Fixed it.")
+    expect(out.attachments.find((a) => a.label === "code in the reply")?.body).toContain("SWA_DRY_RUN_ACTIONS=1")
   })
 })
 

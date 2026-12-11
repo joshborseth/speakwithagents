@@ -440,6 +440,47 @@ describe("live T3 client: tool calls", () => {
     }).pipe(Effect.provide(liveLayer(server)))
   })
 
+  it.effect("a request with several questions is never answered with one spoken answer", () => {
+    const server = new FakeT3Server()
+    const q = (id: string, question: string) => ({
+      id,
+      header: id,
+      question,
+      options: [{ label: "Yes", description: "y" }, { label: "No", description: "n" }]
+    })
+    server.tools.t3_pending_request = (args) =>
+      args.action === "read"
+        ? { structured: { requestId: "req-2q", questions: [q("q1", "Ship it?"), q("q2", "Delete the old table?")] } }
+        : { structured: { sequence: 1 } }
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const exit = yield* Effect.exit(t3.answerQuestion({ threadId: AgentId.make(THREAD), requestId: "req-2q", answer: "yes" }))
+      expect(failureReason(exit)).toContain("multiple_questions")
+      expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([])
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
+  it.effect("an answer that names no option (or negates it) is not sent", () => {
+    const server = new FakeT3Server()
+    server.tools.t3_pending_request = (args) =>
+      args.action === "read"
+        ? {
+          structured: {
+            requestId: "req-c",
+            questions: [{ id: "q", header: "Color", question: "Red or blue?", options: [{ label: "Red", description: "r" }, { label: "Blue", description: "b" }] }]
+          }
+        }
+        : { structured: { sequence: 1 } }
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      for (const answer of ["green", "not red"]) {
+        const exit = yield* Effect.exit(t3.answerQuestion({ threadId: AgentId.make(THREAD), requestId: "req-c", answer }))
+        expect(failureReason(exit)).toContain("no_matching_option")
+      }
+      expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([])
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
   it.effect("reads a pending request from JSON text when T3 sends no structured content", () => {
     const server = new FakeT3Server()
     server.tools.t3_thread_read = () => ({
@@ -649,13 +690,14 @@ describe("live T3 client: milestones", () => {
         { _tag: "RunSettled", threadId: THREAD, runId: "run-b", outcome: "completed" }
       ])
       const requests = server.streamRequests.filter((r) => r.name === "thread.run_settled")
-      expect(requests[0]?.params.cursor).toBeNull()
+      // The first connect replays what T3 kept while the gateway was down (settled runs: 6 h).
+      expect(requests[0]?.params).toMatchObject({ cursor: "swa-bootstrap.0", maxAgeMs: 21_600_000 })
       expect(requests[1]?.params.cursor).toBe("e1.2")
-      expect(requests[0]?.params).not.toHaveProperty("maxAgeMs")
+      expect(requests[1]?.params).not.toHaveProperty("maxAgeMs")
     }).pipe(Effect.provide(liveLayer(server)))
   })
 
-  it.effect("bootstraps pending requests from T3's kept milestones without re-announcing them", () => {
+  it.effect("bootstraps pending requests from T3's kept milestones and marks them as replays", () => {
     const server = new FakeT3Server()
     const REQ = "runtime-request:provider:claudeAgent:approval-1"
     server.streams["thread.needs_input"] = [{
@@ -691,14 +733,22 @@ describe("live T3 client: milestones", () => {
       const needs = server.streamRequests.find((r) => r.name === "thread.needs_input")
       expect(needs?.params).toMatchObject({ cursor: "swa-bootstrap.0", maxAgeMs: 43_200_000, heartbeatMs: 15_000 })
       expect(server.streamRequests.find((r) => r.name === "thread.input_resolved")?.params.cursor).toBe("swa-bootstrap.0")
-      expect(announced).toEqual([])
+      // Raised before this gateway started: published (so the hub can banner it), marked a replay.
+      expect(announced).toEqual([{ _tag: "NeedsInput", threadId: THREAD, requestId: REQ, kind: "approval", replay: true }])
 
       const [thread] = yield* t3.listThreads()
       expect(thread?.status).toBe("waiting")
       expect(thread?.pending).toMatchObject({ requestId: REQ, kind: "approval" })
 
-      // Approving with the placeholder id uses the id the milestone named, over the WebSocket RPC.
-      yield* t3.respondApproval({ threadId: AgentId.make(THREAD), requestId: UNKNOWN_REQUEST_ID, decision: "accept" })
+      // The placeholder id is never swapped for a cached request the user may not have heard.
+      const stale = yield* Effect.exit(
+        t3.respondApproval({ threadId: AgentId.make(THREAD), requestId: UNKNOWN_REQUEST_ID, decision: "accept" })
+      )
+      expect(failureReason(stale)).toContain("stale_request")
+      expect(server.wsFrames).toEqual([])
+
+      // Approving with the id the milestone named goes over the WebSocket RPC.
+      yield* t3.respondApproval({ threadId: AgentId.make(THREAD), requestId: REQ, decision: "accept" })
       expect(server.wsUrls[0]).toBe("ws://t3.test:3773/ws?orchestrationProtocol=2&wsTicket=ticket-1")
       expect(server.wsFrames).toHaveLength(1)
       expect(server.wsFrames[0]).toMatchObject({
@@ -740,7 +790,21 @@ describe("answerForQuestion", () => {
   })
   it("sends the option value when it has one, and free text otherwise", () => {
     expect(answerForQuestion(q([{ label: "Blue", value: "b" }]), "Blue.")).toBe("b")
-    expect(answerForQuestion(q([{ label: "Red" }, { label: "Blue" }]), "Something green")).toBe("Something green")
+    expect(answerForQuestion(q([{ label: "Red" }, { label: "Blue" }], { allowCustomAnswer: true }), "Something green")).toBe(
+      "Something green"
+    )
+    expect(answerForQuestion(q([]), "Something green")).toBe("Something green")
+  })
+  it("never guesses: no match among fixed options is no answer", () => {
+    expect(answerForQuestion(q([{ label: "Red" }, { label: "Blue" }]), "Something green")).toBeNull()
+  })
+  it("a negated option is not a match", () => {
+    const colors = q([{ label: "Red" }, { label: "Blue" }])
+    expect(answerForQuestion(colors, "not red")).toBeNull()
+    expect(answerForQuestion(colors, "don't use red, use blue")).toBe("Blue")
+    expect(answerForQuestion(colors, "anything but blue")).toBeNull()
+    expect(answerForQuestion(colors, "red please")).toBe("Red")
+    expect(answerForQuestion(colors, "red or blue")).toBeNull()
   })
   it("answers a multi-select with a list", () => {
     expect(answerForQuestion(q([{ label: "Red" }, { label: "Blue" }], { multiSelect: true }), "red and blue")).toEqual([
@@ -809,12 +873,21 @@ describe("DryRunT3ClientLayer", () => {
   it.effect("allows the Host thread only by its exact title, and only the Host project", () =>
     Effect.gen(function*() {
       const t3 = yield* T3Client
-      const host = yield* t3.launchThread({ projectId: "proj-host", title: HOST_THREAD_TITLE, message: "hi" })
+      const hostProject = yield* t3.createProject({
+        title: HOST_PROJECT_TITLE,
+        workspaceRoot: "/h",
+        defaultModelSelection: { instanceId: "a", model: "b" }
+      })
+      expect(hostProject).toBe("proj-speakwithagents-host")
+      const host = yield* t3.launchThread({ projectId: hostProject, title: HOST_THREAD_TITLE, message: "hi" })
+      expect(host.startsWith("dry-run-")).toBe(false)
       expect((yield* t3.sendMessage({ threadId: host, message: "x", mode: "restart" })).runId).not.toBe("")
-      const lookalike = yield* t3.launchThread({ projectId: "p", title: `${HOST_THREAD_TITLE} copy`, message: "hi" })
+      // The Host title in a real project (a voice-started thread, or a crafted title) is skipped.
+      const inRealProject = yield* t3.launchThread({ projectId: "proj-work", title: HOST_THREAD_TITLE, message: "hi" })
+      expect(inRealProject.startsWith("dry-run-")).toBe(true)
+      expect((yield* t3.sendMessage({ threadId: inRealProject, message: "x", mode: "restart" })).runId).toBe("")
+      const lookalike = yield* t3.launchThread({ projectId: hostProject, title: `${HOST_THREAD_TITLE} copy`, message: "hi" })
       expect(lookalike.startsWith("dry-run-")).toBe(true)
-      expect(yield* t3.createProject({ title: HOST_PROJECT_TITLE, workspaceRoot: "/h", defaultModelSelection: { instanceId: "a", model: "b" } }))
-        .toBe("proj-speakwithagents-host")
       const other = yield* Effect.exit(
         t3.createProject({ title: "Other", workspaceRoot: "/o", defaultModelSelection: { instanceId: "a", model: "b" } })
       )

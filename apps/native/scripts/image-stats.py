@@ -11,11 +11,12 @@
       images (to see whether an animation moved). Exits 3 when that share is below
       --min-change (default 0: never), else 0.
 
-  image-stats.py region <png> --x0 F --x1 F --y0 F --y1 F [--min-share F]
+  image-stats.py region <png> --x0 F --x1 F --y0 F --y1 F [--min-share F] [--max-share F]
       Prints a JSON line with the share of near-white pixels (every channel at least
       NEAR_WHITE_MIN, channels within NEAR_WHITE_SPREAD of each other) inside the box
       x0..x1, y0..y1 (fractions of the width and height, from the top left). Exits 3 when
-      the share is below --min-share, else 0. Used to see that a light button is drawn.
+      the share is below --min-share or above --max-share, else 0. Used to see that a light
+      button is drawn, or that a dark strip is not white.
 
 --crop-top / --crop-bottom drop that fraction of the image height first (the iOS status
 bar and home indicator, the macOS title bar), so system chrome alone cannot pass the
@@ -235,10 +236,11 @@ def region(args: argparse.Namespace, workdir: str) -> int:
                 "sampledPixels": len(pix),
                 "nearWhiteShare": round(share, 4),
                 "minShare": args.min_share,
+                "maxShare": args.max_share,
             }
         )
     )
-    return 3 if share < args.min_share or not pix else 0
+    return 3 if share < args.min_share or share > args.max_share or not pix else 0
 
 
 def main() -> int:
@@ -257,6 +259,7 @@ def main() -> int:
     for name in ("--x0", "--x1", "--y0", "--y1"):
         p.add_argument(name, type=float, required=True)
     p.add_argument("--min-share", type=float, default=0.0)
+    p.add_argument("--max-share", type=float, default=1.0)
     args = parser.parse_args()
     commands = {"blank": blank, "diff": diff, "region": region}
     with tempfile.TemporaryDirectory(prefix="swa-image-") as workdir:

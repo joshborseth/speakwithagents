@@ -17,6 +17,8 @@ import {
   Clock,
   Context,
   Effect,
+  Exit,
+  Fiber,
   FiberHandle,
   HashMap,
   Layer,
@@ -24,6 +26,8 @@ import {
   PubSub,
   Queue,
   Ref,
+  Schedule,
+  Semaphore,
   Stream
 } from "effect"
 import { selectAgentThreads, toAgentView } from "../agents/AgentView.ts"
@@ -66,6 +70,8 @@ interface EarlySession {
   readonly byteLength: number
   readonly sampleRate: number
   readonly closeRequested: boolean
+  /** More audio arrived than one capture may hold; the session fails as soon as it opens. */
+  readonly tooLong: boolean
   readonly atMs: number
 }
 
@@ -74,6 +80,7 @@ const emptyEarly = (atMs: number): EarlySession => ({
   byteLength: 0,
   sampleRate: 16_000,
   closeRequested: false,
+  tooLong: false,
   atMs
 })
 
@@ -95,12 +102,18 @@ const updateEarly = (
 interface AwaitedReply {
   readonly runId: string
   readonly sinceMs: number
+  /** The voice epoch of the utterance; after a later barge-in the reply is offered, not spoken. */
+  readonly epoch: number
   /**
    * Set while the utterance to this thread is still being routed (the run id is not known
    * yet). Milestones of the thread that arrive meanwhile (T3 settling the busy run it
    * interrupted, or a very fast reply) wait here and are applied once routing settles the await.
    */
   readonly routing?: ReadonlyArray<T3MilestoneEvent>
+  /** How many utterances to this thread are being routed right now (the slot is shared). */
+  readonly routers?: number
+  /** The run an utterance that already finished routing started, while another still routes. */
+  readonly resolvedRunId?: string
 }
 
 const AWAIT_REPLY_MS = 30 * 60 * 1000
@@ -113,6 +126,12 @@ const EARLY_SESSION_MS = 60_000
 const EARLY_SESSION_MEMORY = 32
 /** Below this much audio (50 ms at 16 kHz) there is nothing to transcribe. */
 const MIN_PCM_BYTES = 1_600
+/** One capture holds at most 5 minutes of 16 kHz PCM16 (9.6 MB); more fails the session. */
+export const MAX_SESSION_BYTES = 5 * 60 * 16_000 * 2
+/** Events buffered for one subscriber. A subscriber this far behind on control events is dropped. */
+export const SUBSCRIBER_QUEUE_CAPACITY = 1_024
+/** Above this many queued events, a slow subscriber's audio chunks are dropped (control events are not). */
+export const SUBSCRIBER_AUDIO_LIMIT = 768
 /** `OpenMic` from apps that do not send a `clientId`. */
 const LEGACY_CLIENT = "(open-mic)"
 const HOST_TITLE = "Routes you to the right agent"
@@ -201,6 +220,8 @@ export const GatewayHubLive: Layer.Layer<
     const pubsub = yield* PubSub.unbounded<GatewayEvent>()
     /** The utterance being spoken; replacing or clearing it interrupts the previous one. */
     const playback = yield* FiberHandle.make<void, never>()
+    /** Serializes starting an utterance, so the previous one has ended before the next starts. */
+    const playbackLock = yield* Semaphore.make(1)
     /** Bumped on every barge-in; a reply computed before the latest barge-in is not spoken. */
     const voiceEpochRef = yield* Ref.make(0)
     const sessionsRef = yield* Ref.make(HashMap.empty<SessionId, MicSession>())
@@ -260,7 +281,18 @@ export const GatewayHubLive: Layer.Layer<
           nowMs: yield* now,
           max: personas.poolSize
         })
-        const assigned = yield* personas.assign(selected.map((t) => t.threadId))
+        const { personas: assigned, renamed } = yield* personas.assignReporting(selected.map((t) => t.threadId))
+        if (renamed.length > 0) {
+          // A name the app shows changed hands: never silently, the app gets a fresh snapshot.
+          yield* Effect.logInfo(`[hub] persona changed for ${renamed.length} thread(s); sending a snapshot`)
+          yield* Effect.forkIn(
+            snapshotAgents().pipe(
+              Effect.flatMap((agents) => publish({ _tag: "AgentsSnapshot", environment: config.environment, agents })),
+              Effect.catch((e) => Effect.logWarning(`[hub] snapshot after a rename failed: ${e.reason}`))
+            ),
+            scope
+          )
+        }
         return selected.flatMap((t) => {
           const persona = assigned.get(t.threadId)
           return persona ? [toAgentView(t, config.environment, persona)] : []
@@ -338,14 +370,21 @@ export const GatewayHubLive: Layer.Layer<
         Effect.withSpan("GatewayHub.playback", { attributes: { utteranceId, voice: persona.kokoroVoice } })
       )
 
-      yield* FiberHandle.run(
-        playback,
-        Effect.uninterruptibleMask((restore) =>
-          publish(started).pipe(
-            Effect.andThen(restore(audio)),
-            Effect.ensuring(publish({ _tag: "UtteranceEnded", utteranceId }))
+      yield* playbackLock.withPermits(1)(
+        Effect.gen(function*() {
+          // Stop the previous utterance and wait for its UtteranceEnded before this one starts.
+          const previous = yield* FiberHandle.get(playback)
+          if (Option.isSome(previous)) yield* Fiber.interrupt(previous.value)
+          yield* FiberHandle.run(
+            playback,
+            Effect.uninterruptibleMask((restore) =>
+              publish(started).pipe(
+                Effect.andThen(restore(audio)),
+                Effect.ensuring(publish({ _tag: "UtteranceEnded", utteranceId }))
+              )
+            )
           )
-        )
+        })
       )
 
       yield* recordLater(
@@ -380,23 +419,45 @@ export const GatewayHubLive: Layer.Layer<
       )
     })
 
-    /** Speaks a reply to something the user did, unless they barged in again since `epoch`. */
+    /**
+     * Speaks a reply to something the user did, unless they barged in again since `epoch`.
+     * True if it was spoken.
+     */
     const speakIfCurrent = (epoch: number, utterance: Utterance) =>
       Effect.gen(function*() {
         if ((yield* Ref.get(voiceEpochRef)) !== epoch) {
           yield* Effect.logDebug("[hub] reply not spoken: the user barged in after asking")
-          return
+          return false
         }
         yield* speak(utterance)
+        return true
       })
 
-    const awaitReply = (threadId: AgentId, runId: string) =>
+    const micOpen = Effect.map(Ref.get(sessionsRef), (m) => HashMap.size(m) > 0)
+    const isPlaying = Effect.map(FiberHandle.get(playback), Option.isSome)
+
+    /**
+     * May an agent update be spoken right now, without the user asking for it this moment?
+     * Never while a capture is open (the user is talking), never after a barge-in since the
+     * milestone began (`startEpoch`). An awaited reply also needs the epoch of the utterance
+     * that asked for it; a hands-free update never talks over something already playing.
+     */
+    const maySpeakMilestone = (startEpoch: number, awaitedEpoch: number | null) =>
+      Effect.gen(function*() {
+        if (yield* micOpen) return false
+        const epoch = yield* Ref.get(voiceEpochRef)
+        if (epoch !== startEpoch) return false
+        if (awaitedEpoch !== null) return awaitedEpoch === epoch
+        return !(yield* isPlaying)
+      })
+
+    const awaitReply = (threadId: AgentId, runId: string, epoch: number) =>
       Effect.gen(function*() {
         const sinceMs = yield* now
         const settled = HashMap.get(yield* Ref.get(settledRunsRef), runId)
         // It already settled and was spoken as the awaited reply: nothing left to wait for.
         if (Option.exists(settled, (s) => s.handled)) return
-        yield* Ref.update(awaitingRef, HashMap.set(threadId, { runId, sinceMs }))
+        yield* Ref.update(awaitingRef, HashMap.set(threadId, { runId, sinceMs, epoch }))
         // A very fast run can settle before we got here: replay it.
         if (Option.isSome(settled)) {
           yield* Effect.forkIn(
@@ -406,26 +467,45 @@ export const GatewayHubLive: Layer.Layer<
         }
       })
 
-    /** Before routing to a focused thread: hold its milestones until routing knows the run. */
-    const beginRouting = (threadId: AgentId) =>
-      Effect.flatMap(now, (sinceMs) => {
-        const slot: AwaitedReply = { runId: "", sinceMs, routing: [] }
-        return Ref.update(awaitingRef, HashMap.set(threadId, slot))
-      })
+    /**
+     * Before routing to a focused thread: hold its milestones until routing knows the run. A
+     * second utterance to the same thread while the first is still routing joins the slot.
+     */
+    const beginRouting = (threadId: AgentId, epoch: number) =>
+      Effect.flatMap(now, (sinceMs) =>
+        Ref.update(awaitingRef, (awaiting) => {
+          const slot = HashMap.get(awaiting, threadId)
+          if (Option.isSome(slot) && slot.value.routing !== undefined) {
+            return HashMap.set(awaiting, threadId, { ...slot.value, epoch, routers: (slot.value.routers ?? 1) + 1 })
+          }
+          return HashMap.set(awaiting, threadId, { runId: "", sinceMs, epoch, routing: [], routers: 1 })
+        }))
 
     /**
-     * Routing to `threadId` finished: await `runId` (or nothing), then apply the milestones held
-     * meanwhile, in order, against that await.
+     * One utterance's routing to `threadId` finished (successfully with `runId`, or not at all
+     * with null). When the last one finishes: await the run (the latest one started, if any),
+     * then apply the milestones held meanwhile, in order, against that await.
      */
     const endRouting = (threadId: AgentId, runId: string | null) =>
       Effect.gen(function*() {
         const sinceMs = yield* now
-        const held = yield* Ref.modify(awaitingRef, (awaiting) => {
+        const held = yield* Ref.modify(awaitingRef, (awaiting): [ReadonlyArray<T3MilestoneEvent>, HashMap.HashMap<AgentId, AwaitedReply>] => {
           const slot = HashMap.get(awaiting, threadId)
           if (Option.isNone(slot) || slot.value.routing === undefined) return [[], awaiting]
+          const routers = (slot.value.routers ?? 1) - 1
+          const resolved = runId ?? slot.value.resolvedRunId
+          if (routers > 0) {
+            return [[], HashMap.set(awaiting, threadId, {
+              ...slot.value,
+              routers,
+              ...(resolved !== undefined ? { resolvedRunId: resolved } : {})
+            })]
+          }
           return [
             slot.value.routing,
-            runId === null ? HashMap.remove(awaiting, threadId) : HashMap.set(awaiting, threadId, { runId, sinceMs })
+            resolved === undefined
+              ? HashMap.remove(awaiting, threadId)
+              : HashMap.set(awaiting, threadId, { runId: resolved, sinceMs, epoch: slot.value.epoch })
           ]
         })
         if (held.length > 0) {
@@ -464,18 +544,27 @@ export const GatewayHubLive: Layer.Layer<
           }
         })
         const agents = yield* listAgents(focusAgentId ? { include: [focusAgentId] } : undefined)
-        if (focusAgentId) yield* beginRouting(focusAgentId)
-        const routed = yield* host.routeUtterance({ heardText: text, focusAgentId, agents }).pipe(
-          Effect.withSpan("GatewayHub.route", { attributes: { focused: focusAgentId !== null } }),
-          Effect.tapError(() => (focusAgentId ? endRouting(focusAgentId, null) : Effect.void))
+        const route = host.routeUtterance({ heardText: text, focusAgentId, agents }).pipe(
+          Effect.withSpan("GatewayHub.route", { attributes: { focused: focusAgentId !== null } })
+        )
+        // A focused utterance holds the thread's milestones while it routes. Every way out
+        // (success, failure, defect, the client dropping the request) releases that slot and
+        // applies what was held; otherwise the thread would never be announced again.
+        const routed = focusAgentId === null ? yield* route : yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function*() {
+            yield* beginRouting(focusAgentId, epoch)
+            const exit = yield* Effect.exit(restore(route))
+            yield* endRouting(
+              focusAgentId,
+              Exit.isSuccess(exit) && exit.value.awaitReply?.threadId === focusAgentId ? exit.value.awaitReply.runId : null
+            )
+            return yield* exit
+          })
         )
         yield* Effect.annotateCurrentSpan({ action: routed.receipt?.kind ?? "reply", speaker: routed.speaker })
         if (routed.receipt) yield* publishReceipt(routed.receipt)
-        if (focusAgentId) {
-          yield* endRouting(focusAgentId, routed.awaitReply?.threadId === focusAgentId ? routed.awaitReply.runId : null)
-        }
         if (routed.awaitReply && routed.awaitReply.threadId !== focusAgentId) {
-          yield* awaitReply(routed.awaitReply.threadId, routed.awaitReply.runId)
+          yield* awaitReply(routed.awaitReply.threadId, routed.awaitReply.runId, epoch)
         }
         yield* speakIfCurrent(epoch, routed)
         // The fresh listing (status changes from the action) is not on the voice path.
@@ -514,7 +603,8 @@ export const GatewayHubLive: Layer.Layer<
           // runId "" awaits any run (a provisional await, or T3 gave no run id).
           const matches = fresh &&
             (runId === null || awaited.value.runId === "" || awaited.value.runId === runId)
-          return [{ awaited: fresh, matches }, matches ? HashMap.remove(awaiting, threadId) : awaiting]
+          const epoch = Option.isSome(awaited) ? awaited.value.epoch : null
+          return [{ awaited: fresh, matches, epoch }, matches ? HashMap.remove(awaiting, threadId) : awaiting]
         })
       })
 
@@ -537,12 +627,16 @@ export const GatewayHubLive: Layer.Layer<
       Effect.gen(function*() {
         // The user is talking to this thread right now: apply it once routing knows the run.
         if (yield* holdWhileRouting(milestone)) return
+        const startEpoch = yield* Ref.get(voiceEpochRef)
+        // Raised while the gateway was down (T3 replays it on connect): banner only, never spoken.
+        const replay = milestone.replay === true
         const awaitedBefore = HashMap.has(yield* Ref.get(awaitingRef), milestone.threadId)
         const include = awaitedBefore || milestone._tag === "NeedsInput" ? [milestone.threadId] : []
         const agents = yield* listAgents({ include })
         const agent = agents.find((a) => a.id === milestone.threadId)
         if (!agent) return
         const handsFree = yield* isHandsFree
+        yield* Effect.annotateCurrentSpan({ replay })
 
         if (milestone._tag === "RunSettled" && isStoppedOutcome(milestone.outcome)) {
           // An interrupted or cancelled run (typically the busy run T3 stopped because the user
@@ -562,11 +656,15 @@ export const GatewayHubLive: Layer.Layer<
         if (milestone._tag === "RunSettled") {
           // Another run of a thread we await (not the stopped one, handled above) is a real
           // reply too; it is offered or spoken like any unawaited turn and the await stays.
-          const { matches } = yield* takeAwaited(agent.id, milestone.runId)
+          const { epoch: awaitedEpoch, matches } = replay
+            ? { epoch: null, matches: false }
+            : yield* takeAwaited(agent.id, milestone.runId)
           yield* rememberSettledRun(milestone.runId, milestone.outcome, matches)
           const turnId = yield* turnKey("run", milestone.runId, agent.id)
-          const immediate = matches || handsFree
-          yield* Effect.annotateCurrentSpan({ turnId, immediate })
+          const gateEpoch = matches ? awaitedEpoch : null
+          const wantsNow = !replay && (matches || handsFree)
+          const immediate = wantsNow && (yield* maySpeakMilestone(startEpoch, gateEpoch))
+          yield* Effect.annotateCurrentSpan({ turnId, immediate, wantsNow })
           if (!immediate && (yield* deliveries.isKnown(agent.id, turnId))) {
             // Replayed after a restart, or already offered: refresh status, no new banner.
             return yield* publish({ _tag: "AgentUpdated", agent })
@@ -582,11 +680,13 @@ export const GatewayHubLive: Layer.Layer<
             return yield* publish({ _tag: "AgentUpdated", agent, reason: "run_settled" })
           }
           const spoken = narration.value
-          if (immediate) {
+          // Summarizing takes a moment: the user may have opened the mic or barged in meanwhile.
+          if (immediate && (yield* maySpeakMilestone(startEpoch, gateEpoch))) {
             yield* publish({ _tag: "AgentUpdated", agent, reason: "run_settled", spokenSummary: spoken.shortSpoken })
             yield* speak({ speaker: "agent", agent, narration: spoken, receipt: null })
             return yield* background("recordSpoken", deliveries.recordSpoken(agent.id, turnId))
           }
+          if (wantsNow) yield* Effect.logInfo(`[milestone] ${agent.id}: not speaking over the user; offered instead`)
           const offered = yield* deliveries.offer({
             agentId: agent.id,
             turnId,
@@ -609,9 +709,17 @@ export const GatewayHubLive: Layer.Layer<
         }
 
         if (milestone._tag === "NeedsInput") {
-          const { matches } = yield* takeAwaited(agent.id, null)
+          if (replay && agent.pending === null) {
+            // A question from before the restart that is no longer open: status only.
+            return yield* publish({ _tag: "AgentUpdated", agent })
+          }
+          const { epoch: awaitedEpoch, matches } = replay
+            ? { epoch: null, matches: false }
+            : yield* takeAwaited(agent.id, null)
           const turnId = yield* turnKey("input", milestone.requestId, agent.id)
-          const immediate = matches || handsFree
+          const gateEpoch = matches ? awaitedEpoch : null
+          const wantsNow = !replay && (matches || handsFree)
+          const immediate = wantsNow && (yield* maySpeakMilestone(startEpoch, gateEpoch))
           const summary = agent.pending?.summary
           const spokenPrompt = summary && summary !== PLACEHOLDER_SUMMARY
             ? `${agent.persona.name} asks: ${summary}`
@@ -619,7 +727,7 @@ export const GatewayHubLive: Layer.Layer<
             ? `${agent.persona.name} needs your approval on ${agent.title}.`
             : `${agent.persona.name} has a question on ${agent.title}.`
           const narration = sanitizeForSpeech(spokenPrompt)
-          yield* Effect.annotateCurrentSpan({ turnId, immediate })
+          yield* Effect.annotateCurrentSpan({ turnId, immediate, wantsNow })
           if (immediate) {
             yield* publish({ _tag: "AgentUpdated", agent, reason: "needs_input" })
             yield* publish({ _tag: "AgentWaiting", agent, chime: config.environment, spokenPrompt })
@@ -650,21 +758,40 @@ export const GatewayHubLive: Layer.Layer<
         }
       }).pipe(
         Effect.catch((e) => Effect.logWarning(`[milestone] ${milestone._tag} ${milestone.threadId}: ${e.reason}`)),
+        // A defect in one milestone (a bug, a bad payload) is logged; the next one still runs.
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.failCause(cause)
+            : Effect.logError(`[milestone] ${milestone._tag} ${milestone.threadId} failed`, cause)
+        ),
         Effect.withSpan("GatewayHub.milestone", {
           attributes: { milestone: milestone._tag, threadId: milestone.threadId }
         })
       )
 
-    // Forward T3 live milestones into GatewayEvents (waiting chimes, banners, spoken replies).
-    yield* Effect.forkScoped(
-      t3.milestones.pipe(
-        Stream.runForEach(handleMilestone),
-        Effect.catch((e) => Effect.logError(`[hub] T3 milestone stream ended: ${e.reason}`))
+    /**
+     * Runs a forever-loop of the hub in the hub's scope. If it ends or dies it is logged and
+     * started again with a backoff (0.5 s doubling, at most 30 s), so the hub never goes deaf.
+     */
+    const supervise = <E>(label: string, loop: Effect.Effect<void, E>) =>
+      Effect.forkScoped(
+        loop.pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.failCause(cause)
+              : Effect.logError(`[hub] ${label} stopped; restarting`, cause)
+          ),
+          Effect.andThen(Effect.logWarning(`[hub] ${label} ended; restarting`)),
+          Effect.repeat(Schedule.min([Schedule.exponential("500 millis"), Schedule.spaced("30 seconds")]))
+        )
       )
-    )
+
+    // Forward T3 live milestones into GatewayEvents (waiting chimes, banners, spoken replies).
+    yield* supervise("T3 milestone stream", Stream.runForEach(t3.milestones, handleMilestone))
 
     // A delivery that timed out, or was heard on another device: every app drops its banner.
-    yield* Effect.forkScoped(
+    yield* supervise(
+      "delivery notices",
       notices.notices.pipe(
         Stream.runForEach((notice) =>
           listAgents({ include: [notice.agentId] }).pipe(
@@ -673,6 +800,9 @@ export const GatewayHubLive: Layer.Layer<
               return agent ? publish({ _tag: "AgentUpdated", agent }) : Effect.void
             }),
             Effect.catch((e) => Effect.logWarning(`[hub] delivery ${notice.outcome} update for ${notice.agentId} failed: ${e.reason}`)),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.logError("[hub] delivery notice failed", cause)
+            ),
             Effect.withSpan("GatewayHub.deliveryResolved", { attributes: { outcome: notice.outcome } })
           )
         )
@@ -694,17 +824,47 @@ export const GatewayHubLive: Layer.Layer<
                 })
                 // A client that went away no longer keeps hands-free on.
                 if (remaining <= 0) yield* Ref.update(handsFreeRef, HashMap.remove(clientId))
+                // Nobody is connected: an OpenMic without a clientId cannot keep it on either.
+                if (HashMap.size(yield* Ref.get(subscribersRef)) === 0) {
+                  yield* Ref.update(handsFreeRef, HashMap.remove(LEGACY_CLIENT))
+                }
               })
+          )
+          // Each subscriber gets its own bounded buffer, fed from the hub's feed at once. A slow
+          // client loses audio chunks first (the utterance still starts and ends); one so far
+          // behind that even control events do not fit is disconnected, and reconnects to a
+          // fresh snapshot.
+          const buffer = yield* Queue.bounded<GatewayEvent, GatewayUnavailable | Cause.Done>(SUBSCRIBER_QUEUE_CAPACITY)
+          yield* Effect.forkScoped(
+            Stream.fromSubscription(subscription).pipe(
+              Stream.runForEach((event) =>
+                Effect.gen(function*() {
+                  if (event._tag === "UtteranceAudio") {
+                    if (Queue.sizeUnsafe(buffer) < SUBSCRIBER_AUDIO_LIMIT) Queue.offerUnsafe(buffer, event)
+                    return
+                  }
+                  if (Queue.offerUnsafe(buffer, event)) return
+                  yield* Effect.logWarning(`[hub] a subscriber fell ${SUBSCRIBER_QUEUE_CAPACITY} events behind; disconnecting it`)
+                  yield* Queue.fail(buffer, new GatewayUnavailable({ reason: "Event subscriber too slow" }))
+                  return yield* Effect.interrupt
+                })
+              )
+            )
           )
           const agents = yield* snapshotAgents().pipe(
             Effect.mapError((e) => new GatewayUnavailable({ reason: e.reason }))
           )
           return Stream.concat(
             Stream.succeed<GatewayEvent>({ _tag: "AgentsSnapshot", environment: config.environment, agents }),
-            Stream.fromSubscription(subscription)
+            Stream.fromQueue(buffer)
           )
         })
       )
+
+    const tooLongError = new SpeechError({
+      stage: "stt",
+      reason: `Recording too long (over ${MAX_SESSION_BYTES / 32_000 / 60} minutes); nothing was sent`
+    })
 
     const failSession = (session: MicSession, error: SpeechError) =>
       Queue.fail(session.results, error).pipe(Effect.andThen(Effect.fail(error)))
@@ -773,6 +933,12 @@ export const GatewayHubLive: Layer.Layer<
             epoch
           }
           // Opening, or adopting audio that arrived first, happens in one step so no frame is lost.
+          if (seed.tooLong) {
+            // Audio that overtook this OpenMic was already over the cap: fail the capture.
+            yield* Ref.update(closedSessionsRef, (ids) => [sessionId, ...ids].slice(0, CLOSED_SESSION_MEMORY))
+            yield* Queue.fail(results, tooLongError)
+            return Stream.fromQueue(results)
+          }
           const replaced = yield* Ref.modify(sessionsRef, (m) => [HashMap.get(m, sessionId), HashMap.set(m, sessionId, session)])
           // Re-opening a session id ends the earlier capture's result stream.
           if (Option.isSome(replaced)) yield* Queue.end(replaced.value.results)
@@ -795,10 +961,12 @@ export const GatewayHubLive: Layer.Layer<
 
       pushAudio: (sessionId, chunk) =>
         Effect.gen(function*() {
-          const appended = yield* Ref.modify(sessionsRef, (m) => {
+          const appended = yield* Ref.modify(sessionsRef, (m): [boolean | MicSession, HashMap.HashMap<SessionId, MicSession>] => {
             const session = HashMap.get(m, sessionId)
             if (Option.isNone(session)) return [false, m]
             const s = session.value
+            // Over the cap: the session is taken out here and failed below.
+            if (s.byteLength + chunk.pcm16.byteLength > MAX_SESSION_BYTES) return [s, HashMap.remove(m, sessionId)]
             return [
               true,
               HashMap.set(m, sessionId, {
@@ -809,7 +977,12 @@ export const GatewayHubLive: Layer.Layer<
               })
             ]
           })
-          if (appended) return
+          if (appended === true) return
+          if (appended !== false) {
+            yield* Ref.update(closedSessionsRef, (ids) => [sessionId, ...ids].slice(0, CLOSED_SESSION_MEMORY))
+            yield* Effect.logWarning(`[hub] mic session ${sessionId} passed ${MAX_SESSION_BYTES} bytes; failing it`)
+            return yield* failSession(appended, tooLongError)
+          }
           if ((yield* Ref.get(closedSessionsRef)).includes(sessionId)) {
             // A frame that raced CloseMic: the capture is already being transcribed.
             return yield* Effect.logDebug(`[hub] dropped a late audio frame for closed session ${sessionId}`)
@@ -817,12 +990,15 @@ export const GatewayHubLive: Layer.Layer<
           // A frame that overtook its OpenMic: keep it for that session (bounded, expires).
           const nowMs = yield* now
           yield* Ref.update(earlySessionsRef, (early) =>
-            updateEarly(early, sessionId, nowMs, (s) => ({
-              ...s,
-              chunks: Chunk.append(s.chunks, chunk.pcm16),
-              byteLength: s.byteLength + chunk.pcm16.byteLength,
-              sampleRate: s.byteLength === 0 ? chunk.sampleRate : s.sampleRate
-            })))
+            updateEarly(early, sessionId, nowMs, (s) =>
+              s.tooLong || s.byteLength + chunk.pcm16.byteLength > MAX_SESSION_BYTES
+                ? { ...s, chunks: Chunk.empty(), byteLength: 0, tooLong: true }
+                : {
+                  ...s,
+                  chunks: Chunk.append(s.chunks, chunk.pcm16),
+                  byteLength: s.byteLength + chunk.pcm16.byteLength,
+                  sampleRate: s.byteLength === 0 ? chunk.sampleRate : s.sampleRate
+                }))
         }),
 
       requestMore: (agentId) =>
@@ -860,7 +1036,9 @@ export const GatewayHubLive: Layer.Layer<
               canExpandMore: pending.canExpandMore,
               attachments: pending.attachments
             }
-            yield* speakIfCurrent(epoch, { speaker: "agent", agent, narration, receipt: null })
+            const spoken = yield* speakIfCurrent(epoch, { speaker: "agent", agent, narration, receipt: null })
+            // A barge-in since the tap stopped it from playing: it stays unheard.
+            if (!spoken) return false
             yield* Effect.forkIn(deliveries.markHeard(pending), scope)
             // Now that it was heard, a following unfocused "more" expands this agent's turn.
             const runId = pending.turnId.startsWith("run:") ? pending.turnId.slice(4) : undefined
@@ -871,8 +1049,7 @@ export const GatewayHubLive: Layer.Layer<
             return true
           }
           const narration = yield* host.summarizeAgent(agent)
-          yield* speakIfCurrent(epoch, { speaker: "agent", agent, narration, receipt: null })
-          return true
+          return yield* speakIfCurrent(epoch, { speaker: "agent", agent, narration, receipt: null })
         }).pipe(Effect.withSpan("GatewayHub.hearWaiting", { attributes: { agentId } })),
 
       interruptActive: ({ agentId, interruptThread }) =>

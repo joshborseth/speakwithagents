@@ -47,13 +47,13 @@ describe("HostRouter (deterministic)", () => {
       const router = yield* HostRouter
       const agents = yield* agentsFor("work")
       const result = yield* router.routeUtterance({
-        heardText: "Approve George's migration",
+        heardText: "Okay, approve George, please.",
         focusAgentId: null,
         agents
       })
       expect(result.receipt?.kind).toBe("approved")
       expect(result.receipt?.agentName).toBe("George")
-      expect(result.receipt?.heardText).toBe("Approve George's migration")
+      expect(result.receipt?.heardText).toBe("Okay, approve George, please.")
     }).pipe(Effect.provide(demoLayer))
   )
 
@@ -136,9 +136,10 @@ describe("HostRouter (Host thread)", () => {
     return Effect.gen(function*() {
       const router = yield* HostRouter
       const agents = yield* agentsFor("work")
-      const first = yield* router.routeUtterance({ heardText: "Tell Emma to retry", focusAgentId: null, agents })
+      const first = yield* router.routeUtterance({ heardText: "Tell Emma to retry the redirect", focusAgentId: null, agents })
       expect(first.receipt?.agentId).toBe("thread-emma")
-      expect(recorder.sent.at(-1)).toEqual({ threadId: "thread-emma", message: "Retry the SSO redirect", mode: "restart" })
+      // The agent gets what the user said, not the Host model's rewording.
+      expect(recorder.sent.at(-1)).toEqual({ threadId: "thread-emma", message: "retry the redirect", mode: "restart" })
 
       recorder.hostReply = '{"action":"host_reply","agentId":null,"message":"","spoken":"Emma is on it."}'
       const second = yield* router.routeUtterance({ heardText: "What is everyone doing?", focusAgentId: null, agents })

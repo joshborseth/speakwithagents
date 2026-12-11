@@ -394,6 +394,37 @@ const scenarios: ReadonlyArray<Scenario> = [
       })
   },
   {
+    name: "do-nothing",
+    description: "ordinary phrasing (no explicit command) gets a spoken Host reply and acts on nothing",
+    // Marked as acting: if this ever regressed it could act, so it is refused on a live gateway.
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const utterances = [
+          "Is everyone done?",
+          "I don't know",
+          "Okay stop",
+          "Remind me why we said we would start a new thread for the docs."
+        ]
+        for (const text of utterances) {
+          const from = ctx.mark()
+          log(`  you: "${text}"`)
+          const res = yield* ctx.client.SendSpokenText({ text, focusAgentId: null })
+          yield* check(res.receipt === null, `"${text}" executed an action (${res.receipt?.kind}: ${res.receipt?.summary})`)
+          yield* ctx.waitUtterance(`the Host's reply to "${text}"`, from, (e) => e.speaker === "host")
+          // Give a late action (a stray launch, interrupt or approval) a moment to show up.
+          yield* Effect.sleep("2 seconds")
+          const acted = yield* ctx.waitEvent(
+            "no action",
+            from,
+            (e): e is Extract<GatewayEvent, { _tag: "ActionExecuted" }> => e._tag === "ActionExecuted",
+            10
+          ).pipe(Effect.option)
+          yield* check(acted._tag === "None", `"${text}" led to an action: ${acted._tag === "Some" ? acted.value.receipt.summary : ""}`)
+        }
+      })
+  },
+  {
     name: "start",
     description: "\"start a new thread\" by voice launches a titled smoke thread and confirms it",
     acts: true,

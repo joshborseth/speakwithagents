@@ -145,6 +145,8 @@ export interface HubLayerOptions {
   readonly settings?: Partial<GatewaySettings>
   readonly stt?: Layer.Layer<Stt>
   readonly tts?: Layer.Layer<Tts>
+  /** A T3 client to use instead of the plain fake (ignored when `recorder` is given). */
+  readonly t3?: Layer.Layer<T3Client>
 }
 
 /**
@@ -157,7 +159,7 @@ export const hubLayer = (options: HubLayerOptions = {}) => {
     Layer.provideMerge(
       routerLayer(
         hostOptions({ demoMode: options.recorder === undefined }),
-        options.recorder ? recordingT3Layer(options.recorder) : undefined
+        options.recorder ? recordingT3Layer(options.recorder) : options.t3
       )
     ),
     Layer.provideMerge(options.stt ?? FakeSttLive(() => options.transcript ?? "What's George up to?")),

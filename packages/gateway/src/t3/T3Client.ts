@@ -65,23 +65,31 @@ export interface T3ModelSelection {
 
 export type T3RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access"
 
+/**
+ * A T3 milestone. `replay: true` marks one that happened before this gateway started (replayed by
+ * T3 on the first connection): the hub offers it as a banner, never speaks it, and its durable
+ * deliveries drop the ones already offered.
+ */
 export type T3MilestoneEvent =
   | {
     readonly _tag: "RunSettled"
     readonly threadId: AgentId
     readonly runId: string
     readonly outcome: string
+    readonly replay?: boolean
   }
   | {
     readonly _tag: "NeedsInput"
     readonly threadId: AgentId
     readonly requestId: string
     readonly kind: "approval" | "user_input"
+    readonly replay?: boolean
   }
   | {
     readonly _tag: "InputResolved"
     readonly threadId: AgentId
     readonly requestId: string
+    readonly replay?: boolean
   }
 
 export interface T3RunWaitResult {
@@ -357,6 +365,8 @@ const STREAM_IDLE_TIMEOUT = "45 seconds"
 /** A cursor from no T3 boot: T3 then replays the milestones it still keeps (bounded by maxAgeMs). */
 const BOOTSTRAP_CURSOR = "swa-bootstrap.0"
 const BOOTSTRAP_MAX_AGE_MS = 12 * 60 * 60 * 1000
+/** Replies that settled while the gateway was down are offered for this long after the fact. */
+const RUN_SETTLED_BOOTSTRAP_MAX_AGE_MS = 6 * 60 * 60 * 1000
 const PROJECT_CACHE_MS = 60_000
 const SEEN_EVENT_IDS = 1_000
 
@@ -400,29 +410,43 @@ export const randomUuid: Effect.Effect<string> = Effect.map(
   }
 )
 
-const normalizeAnswer = (s: string) => s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim()
+const normalizeAnswer = (s: string) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim()
 
 type Question = typeof UserInputQuestion.Type
 
+/** A negation just before an option's words ("not the weekly one", "no compact", "anything but red"). */
+const NEGATED_BEFORE_RE = /(?:^| )(?:not|no|don't|dont|never|without|except|but)(?: \w+){0,2} $/
+
 /**
  * T3 answers are keyed by question id; a choice answer is the option's `value` (or its label when
- * it has none), a multi-select answer is a list. A spoken answer that names an option picks it;
- * anything else is sent as the user's own words.
+ * it has none), a multi-select answer is a list. A spoken answer picks the options it names (an
+ * option preceded by a negation does not count). With options and no match, `null` (unless the
+ * question takes free text): the caller says the options again instead of guessing.
  */
-export const answerForQuestion = (question: Question, spoken: string): string | ReadonlyArray<string> => {
+export const answerForQuestion = (question: Question, spoken: string): string | ReadonlyArray<string> | null => {
   const said = normalizeAnswer(spoken)
   const matches = question.options.filter((o) => {
     const label = normalizeAnswer(o.label)
-    return label.length > 0 && (said === label || new RegExp(`\\b${label.replace(/ /g, "\\s+")}\\b`).test(said))
+    if (label.length === 0) return false
+    const re = new RegExp(`(?:^| )${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+")}(?:$| )`, "g")
+    for (const m of said.matchAll(re)) {
+      const before = said.slice(0, m.index + (m[0].startsWith(" ") ? 1 : 0))
+      if (!NEGATED_BEFORE_RE.test(before)) return true
+    }
+    return false
   })
   const pick = (o: (typeof matches)[number]) => o.value ?? o.label.trim()
-  if (question.multiSelect) return matches.length > 0 ? matches.map(pick) : [spoken.trim()]
+  const freeText = question.options.length === 0 || question.allowCustomAnswer === true
+  if (question.multiSelect) return matches.length > 0 ? matches.map(pick) : freeText ? [spoken.trim()] : null
   if (matches.length === 1) return pick(matches[0]!)
-  // The longest matching label wins ("weekly forecast" over "weekly").
+  // A label inside a longer matching one does not count ("weekly forecast" over "weekly");
+  // two separate options named ("red or blue") is no answer rather than a guess.
   if (matches.length > 1) {
-    return pick([...matches].sort((a, b) => b.label.length - a.label.length)[0]!)
+    const labels = matches.map((o) => normalizeAnswer(o.label))
+    const outer = matches.filter((_, i) => !labels.some((l, j) => j !== i && l !== labels[i] && l.includes(labels[i]!)))
+    return outer.length === 1 ? pick(outer[0]!) : null
   }
-  return spoken.trim()
+  return freeText ? spoken.trim() : null
 }
 
 const questionToPending = (requestId: string, questions: ReadonlyArray<Question>): PendingQuestion | null => {
@@ -806,25 +830,27 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
     Effect.gen(function*() {
       if (data.threadId === null) return
       const threadId = AgentId.make(data.threadId)
-      // Replayed on the first connection (bootstrap): it happened before this gateway started,
-      // so it only refreshes the pending cache and is not announced again.
-      const catchUp = data.occurredAt !== undefined && parseTime(data.occurredAt, startedAtMs) < startedAtMs
+      // Replayed on the first connection (bootstrap): it happened while this gateway was down.
+      // It is published marked as a replay, so the hub offers it as a banner and never speaks it.
+      const replay = data.occurredAt !== undefined && parseTime(data.occurredAt, startedAtMs) < startedAtMs
+      const mark = replay ? { replay: true } : {}
       if (eventName === "thread.needs_input") {
         const requestId = data.requestId ?? ""
         const kind = data.kind === "approval" ? "approval" : "user_input"
         if ((yield* Ref.get(pendingRef)).resolved.includes(requestId)) return
         yield* rememberPending(threadId, new PendingQuestion({ requestId, kind, summary: PLACEHOLDER_SUMMARY, options: [] }))
-        if (!catchUp) yield* PubSub.publish(milestonePubSub, { _tag: "NeedsInput", threadId, requestId, kind })
+        yield* PubSub.publish(milestonePubSub, { _tag: "NeedsInput", threadId, requestId, kind, ...mark })
       } else if (eventName === "thread.input_resolved") {
         const requestId = data.requestId ?? ""
         yield* forgetPending(threadId, requestId)
-        if (!catchUp) yield* PubSub.publish(milestonePubSub, { _tag: "InputResolved", threadId, requestId })
-      } else if (eventName === "thread.run_settled" && !catchUp) {
+        yield* PubSub.publish(milestonePubSub, { _tag: "InputResolved", threadId, requestId, ...mark })
+      } else if (eventName === "thread.run_settled") {
         yield* PubSub.publish(milestonePubSub, {
           _tag: "RunSettled",
           threadId,
           runId: data.runId ?? "",
-          outcome: data.outcome ?? "completed"
+          outcome: data.outcome ?? "completed",
+          ...mark
         })
       }
     })
@@ -889,9 +915,13 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
               }
               if (msg.method !== "notifications/events/event") return
               if (params.eventId !== undefined) {
-                const seen = yield* Ref.get(seenEventIdsRef)
-                if (seen.includes(params.eventId)) return
-                yield* Ref.set(seenEventIdsRef, [...seen, params.eventId].slice(-SEEN_EVENT_IDS))
+                const eventId = params.eventId
+                // One atomic check-and-add: three streams share this set.
+                const fresh = yield* Ref.modify(seenEventIdsRef, (seen) =>
+                  seen.includes(eventId)
+                    ? [false, seen]
+                    : [true, [...seen, eventId].slice(-SEEN_EVENT_IDS)])
+                if (!fresh) return
               }
               const data = yield* Schema.decodeUnknownEffect(MilestoneData)(params.data).pipe(Effect.option)
               if (Option.isNone(data)) {
@@ -917,14 +947,14 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
 
   const reconnectBackoff = Schedule.min([Schedule.exponential("500 millis", 2), Schedule.spaced("20 seconds")])
 
-  const runEventStream = (eventName: string, bootstrap: boolean) =>
+  const runEventStream = (eventName: string, bootstrapMaxAgeMs: number) =>
     Effect.gen(function*() {
-      const cursorRef = yield* Ref.make<string | null>(bootstrap ? BOOTSTRAP_CURSOR : null)
+      const cursorRef = yield* Ref.make<string | null>(BOOTSTRAP_CURSOR)
       const firstRef = yield* Ref.make(true)
       const connect = Effect.gen(function*() {
         // Only the first bootstrap connection asks for history; reconnects resume from the cursor.
         const first = yield* Ref.getAndSet(firstRef, false)
-        yield* streamOnce(eventName, cursorRef, bootstrap && first ? BOOTSTRAP_MAX_AGE_MS : undefined)
+        yield* streamOnce(eventName, cursorRef, first ? bootstrapMaxAgeMs : undefined)
       })
       yield* connect.pipe(
         Effect.tapError((e) => Effect.logDebug(`[t3] ${eventName} connect failed: ${t3ErrorReason(e)}`)),
@@ -934,9 +964,10 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
       )
     }).pipe(Effect.forkScoped)
 
-  yield* runEventStream("thread.run_settled", false)
-  yield* runEventStream("thread.needs_input", true)
-  yield* runEventStream("thread.input_resolved", true)
+  // All three replay what T3 kept from while the gateway was down (bounded by age).
+  yield* runEventStream("thread.run_settled", RUN_SETTLED_BOOTSTRAP_MAX_AGE_MS)
+  yield* runEventStream("thread.needs_input", BOOTSTRAP_MAX_AGE_MS)
+  yield* runEventStream("thread.input_resolved", BOOTSTRAP_MAX_AGE_MS)
 
   // ----- approvals over WebSocket RPC -----
 
@@ -1160,24 +1191,52 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
     answerQuestion: ({ threadId, requestId, answer }) =>
       Effect.gen(function*() {
         const read = yield* callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut)
-        const answers = Object.fromEntries(read.questions.map((q) => [q.id, answerForQuestion(q, answer)]))
+        // The user heard only the first question: one spoken answer is never sent to several.
+        if (read.questions.length > 1) {
+          return yield* new T3ToolError({
+            tool: "t3_pending_request",
+            code: "multiple_questions",
+            message: `This request has ${read.questions.length} questions; answer them in T3.`
+          })
+        }
+        const answers: Record<string, string | ReadonlyArray<string>> = {}
+        for (const q of read.questions) {
+          const value = answerForQuestion(q, answer)
+          if (value === null) {
+            return yield* new T3ToolError({
+              tool: "t3_pending_request",
+              code: "no_matching_option",
+              message: `"${answer.slice(0, 80)}" matches none of the options.`
+            })
+          }
+          answers[q.id] = value
+        }
         yield* callTool("t3_pending_request", { action: "respond", threadId, requestId, answers }, Ignored)
         yield* forgetPending(threadId, requestId)
       }).pipe(Effect.mapError(toUnavailable)),
 
     respondApproval: ({ threadId, requestId, decision }) =>
       Effect.gen(function*() {
-        // The app may only have the placeholder; the needs_input milestone may have named it since.
+        // The placeholder is never swapped for a cached id: the approval T3 has now may be a newer
+        // one than the user heard. The caller says the current one again instead.
         const known = (yield* Ref.get(pendingRef)).byThread.get(threadId)
-        const id = requestId === UNKNOWN_REQUEST_ID && known?.kind === "approval" ? known.requestId : requestId
-        if (id === UNKNOWN_REQUEST_ID) {
-          return yield* new T3ToolError({
-            tool: "runtime-request.respond",
-            code: "unknown_request",
-            message:
-              "This approval started before the gateway was watching, so its request id is unknown. Approve it in T3."
-          })
+        if (requestId === UNKNOWN_REQUEST_ID) {
+          return yield* new T3ToolError(
+            known?.kind === "approval"
+              ? {
+                tool: "runtime-request.respond",
+                code: "stale_request",
+                message: "The approval waiting now is not the one that was announced; listen to it again."
+              }
+              : {
+                tool: "runtime-request.respond",
+                code: "unknown_request",
+                message:
+                  "This approval started before the gateway was watching, so its request id is unknown. Approve it in T3."
+              }
+          )
         }
+        const id = requestId
         yield* dispatchApproval(threadId, id, decision)
         yield* forgetPending(threadId, id)
       }).pipe(Effect.mapError(toUnavailable)),
@@ -1261,7 +1320,19 @@ export const DryRunT3ClientLayerWith = (options: {
             Effect.andThen(Effect.fail(new GatewayUnavailable({ reason: "dry run: project creation skipped" })))
           ),
       launchThread: (args) => {
-        if (args.title === DRY_RUN_HOST_THREAD_TITLE) return inner.launchThread(args)
+        if (args.title === DRY_RUN_HOST_THREAD_TITLE) {
+          // The Host title is only honored in the Host project; anywhere else it is a lookalike.
+          return inner.listProjects().pipe(
+            Effect.flatMap((projects) =>
+              projects.some((p) => p.projectId === args.projectId && p.name === DRY_RUN_HOST_PROJECT_TITLE)
+                ? inner.launchThread(args)
+                : Effect.logWarning(`[dry-run] would launch "${args.title}" outside the Host project; skipped`).pipe(
+                  Effect.andThen(randomUuid),
+                  Effect.map((id) => AgentId.make(`dry-run-${id.slice(0, 8)}`))
+                )
+            )
+          )
+        }
         if (args.title.startsWith(DRY_RUN_SMOKE_PREFIX)) {
           const modelSelection = args.modelSelection ?? options.smokeModel
           return inner.launchThread({
@@ -1453,6 +1524,7 @@ export const FakeT3ClientLayer = (
       )
       /** threadId -> the run that is still open (busy, or waiting on the user). */
       const activeRunRef = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
+      const createdProjectsRef = yield* Ref.make<ReadonlyArray<T3ProjectSummary>>([])
       const pubsub = yield* PubSub.unbounded<T3MilestoneEvent>()
       const shortId = Effect.map(randomUuid, (id) => id.slice(0, 8))
 
@@ -1563,9 +1635,18 @@ export const FakeT3ClientLayer = (
         })
 
       const service: T3Client["Service"] = {
-        listProjects: () => Effect.succeed([{ projectId: projectId0, name: projectName0, path: "/workspace/demo" }]),
+        listProjects: () =>
+          Ref.get(createdProjectsRef).pipe(
+            Effect.map((created) => [{ projectId: projectId0, name: projectName0, path: "/workspace/demo" }, ...created])
+          ),
 
-        createProject: ({ title }) => Effect.succeed(`proj-${title.toLowerCase().replace(/\W+/g, "-")}`),
+        createProject: ({ title, workspaceRoot }) =>
+          Effect.gen(function*() {
+            const projectId = `proj-${title.toLowerCase().replace(/\W+/g, "-")}`
+            yield* Ref.update(createdProjectsRef, (list) =>
+              list.some((p) => p.projectId === projectId) ? list : [...list, { projectId, name: title, path: workspaceRoot }])
+            return projectId
+          }),
 
         listThreads: () => Ref.get(threadsRef),
 
@@ -1612,7 +1693,21 @@ export const FakeT3ClientLayer = (
         interruptThread: (threadId) => Effect.flatMap(findThread(threadId), () => interruptOpenRun(threadId)),
 
         answerQuestion: ({ threadId, requestId, answer }) =>
-          resolvePendingRun(threadId, requestId, `You chose ${answer.slice(0, 60)}.`),
+          Effect.gen(function*() {
+            const pending = (yield* findThread(threadId)).pending
+            if (pending && pending.requestId === requestId && pending.options.length > 0) {
+              // Like the live client: an answer naming none of the options is not guessed at.
+              const value = answerForQuestion(
+                { id: "q", question: pending.summary, options: pending.options.map((label) => ({ label })) },
+                answer
+              )
+              if (value === null) {
+                return yield* new GatewayUnavailable({ reason: `T3 t3_pending_request failed (no_matching_option): "${answer}"` })
+              }
+              return yield* resolvePendingRun(threadId, requestId, `You chose ${String(value).slice(0, 60)}.`)
+            }
+            return yield* resolvePendingRun(threadId, requestId, `You chose ${answer.slice(0, 60)}.`)
+          }),
 
         respondApproval: ({ threadId, requestId, decision }) =>
           resolvePendingRun(

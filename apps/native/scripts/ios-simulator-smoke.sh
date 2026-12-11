@@ -166,7 +166,7 @@ launch() {
   smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt"
   local none=pass
   if [[ "$mode" == "demo" ]]; then none=warn; fi
-  smoke_tangle_lines "$name" "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
+  smoke_category_lines "$name" LivingTangle "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
 }
 
 launch first-run plain

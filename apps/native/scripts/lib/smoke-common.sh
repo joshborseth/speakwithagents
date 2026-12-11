@@ -18,7 +18,9 @@ SMOKE_WAIT_SECONDS="${SWA_SMOKE_WAIT_SECONDS:-15}"
 SMOKE_MIN_CHANGE="${SWA_SMOKE_MIN_CHANGE:-0.002}"
 # Least share of near-white pixels in the dock band of the demo screenshot.
 SMOKE_MIN_DOCK_WHITE="${SWA_SMOKE_MIN_DOCK_WHITE:-0.05}"
-# LivingTangle log lines per launch copied into summary.md.
+# Most share of near-white pixels in the top strip of a macOS window capture.
+SMOKE_MAX_TITLEBAR_WHITE="${SWA_SMOKE_MAX_TITLEBAR_WHITE:-0.2}"
+# Log lines per category and launch copied into summary.md.
 SMOKE_TANGLE_LINES=25
 
 # Log lines that mean the JavaScript app died or never started. In a Release build an uncaught
@@ -163,19 +165,34 @@ smoke_check_dock() { # label png x0 x1 y0 y1 [warn|fail]
   esac
 }
 
-# Copies the Living Tangle's own log lines (os_log category `LivingTangle`) next to the logs
-# and into the summary, under the table.
-smoke_tangle_lines() { # label severity-when-none(pass|warn) file...
-  local label="$1" none="$2"
-  shift 2
-  local out="$SMOKE_OUT/$label/living-tangle-lines.txt"
+# Fails the run when the top strip of a macOS window capture (the title bar, right of the
+# traffic lights) is near white. The app is dark only; a white bar was a real defect.
+smoke_check_titlebar() { # label png y1 (fraction of the height, about 24 pt)
+  local label="$1" png="$2" y1="$3"
+  [[ -s "$png" ]] || return 0
+  local stats status=0
+  stats="$(python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" region "$png" --x0 0.12 --x1 1.0 --y0 0.0 --y1 "$y1" \
+    --max-share "$SMOKE_MAX_TITLEBAR_WHITE")" || status=$?
+  case "$status" in
+    0) smoke_record pass "$label: title bar is dark" "$stats" ;;
+    3) smoke_record fail "$label: title bar is dark" "the title bar strip is near white: $stats" ;;
+    *) smoke_record warn "$label: title bar is dark" "could not analyze screenshot: $stats" ;;
+  esac
+}
+
+# Copies the app's own log lines in one os_log category (`LivingTangle`, `Window`) next to
+# the logs and into the summary, under the table.
+smoke_category_lines() { # label category severity-when-none(pass|warn) file...
+  local label="$1" category="$2" none="$3"
+  shift 3
+  local out="$SMOKE_OUT/$label/$category-lines.txt"
   mkdir -p "$SMOKE_OUT/$label"
   local files=() file
   for file in "$@"; do
     if [[ -s "$file" ]]; then files+=("$file"); fi
   done
   if [[ ${#files[@]} -gt 0 ]]; then
-    grep -h 'LivingTangle' "${files[@]}" 2>/dev/null | awk '!seen[$0]++' >"$out" || true
+    grep -h ":$category\]" "${files[@]}" 2>/dev/null | awk '!seen[$0]++' >"$out" || true
   else
     : >"$out"
   fi
@@ -184,15 +201,15 @@ smoke_tangle_lines() { # label severity-when-none(pass|warn) file...
   if [[ "$count" -eq 0 ]]; then
     rm -f "$out"
     if [[ "$none" == "warn" ]]; then
-      smoke_record warn "$label: LivingTangle log" "no lines in category LivingTangle"
+      smoke_record warn "$label: $category log" "no lines in category $category"
     else
-      smoke_record pass "$label: LivingTangle log" "none"
+      smoke_record pass "$label: $category log" "none"
     fi
     return 0
   fi
-  smoke_record pass "$label: LivingTangle log" "$count line(s), below the table"
+  smoke_record pass "$label: $category log" "$count line(s), below the table"
   {
-    printf '\n**%s: LivingTangle log** (%s line(s)' "$label" "$count"
+    printf '\n**%s: %s log** (%s line(s)' "$label" "$category" "$count"
     if [[ "$count" -gt "$SMOKE_TANGLE_LINES" ]]; then
       printf ', first %s; all in %s/%s' "$SMOKE_TANGLE_LINES" "$label" "$(basename "$out")"
     fi

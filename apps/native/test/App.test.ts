@@ -152,7 +152,13 @@ describe("Home App (iOS + macOS Play)", () => {
 
         // The demo's waiting agents show their banner from launch.
         yield* play.expect(Locator.testId("phase-raw")).toHaveText("Waiting")
-        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("George has a question")
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("George needs your approval")
+        // George's demo request is an approval: Approve / Decline, not his options.
+        yield* play.expect(Locator.testId("waiting-banner-accept")).toHaveText("Approve")
+        yield* play.expect(Locator.testId("waiting-banner-decline")).toHaveText("Decline")
+        yield* play.expect(Locator.testId("waiting-banner-option-0")).toBeAbsent()
+        // The idle hint does not sit under the banner.
+        yield* play.expect(Locator.testId("live-caption")).toHaveText("Tap the banner above to hear George.")
 
         // Silent-tap "More" chip does NOT open mic, and in demo answers without a gateway.
         yield* play.expect(Locator.testId("more-chip")).toExist()
@@ -192,7 +198,7 @@ describe("Home App (iOS + macOS Play)", () => {
 
         yield* play.expect(Locator.testId("waiting-banner")).toExist()
         yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText(
-          "George has a question"
+          "George needs your approval"
         )
         expect(
           (yield* env.feedback.cues).some(
@@ -416,5 +422,57 @@ describe("glass surfaces", () => {
         check()
         expect([...seen]).toEqual(expect.arrayContaining(["control-dock", "agent-capsule", "agent-switcher-popover"]))
       }).pipe(Effect.provide(env.layer), Effect.scoped)
+    }))
+
+  it.effect("banner chips follow the pending kind: approval, question with options, free-form question", () =>
+    Effect.gen(function*() {
+      const env = yield* makeAppEnv("live")
+      const puckPersona = personaById("puck")!
+      const asking = (requestId: string, kind: "approval" | "user_input", options: ReadonlyArray<string>) =>
+        new Agent({
+          id: AgentId.make("agent-puck"),
+          projectId: "proj-home",
+          projectName: "Home",
+          title: "Dashboard tiles",
+          environment: "personal",
+          persona: puckPersona,
+          status: "waiting",
+          pending: new PendingQuestion({ requestId, kind, summary: "Which layout?", options: [...options] }),
+          hasMoreDetail: false,
+          updatedAtMs: 1
+        })
+
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        const show = (agent: Agent) =>
+          Effect.gen(function*() {
+            yield* env.gateway.emitEvent({ _tag: "AgentWaiting", agent, chime: "personal", spokenPrompt: "Puck." })
+            yield* TestClock.adjust("1 millis")
+            yield* TestHost.settle
+          })
+
+        // A question with options: its options, never Approve / Decline.
+        yield* show(asking("req-1", "user_input", ["Compact", "5-day strip"]))
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("Puck has a question")
+        yield* play.expect(Locator.testId("waiting-banner-option-0")).toHaveText("Compact")
+        yield* play.expect(Locator.testId("waiting-banner-option-1")).toHaveText("5-day strip")
+        yield* play.expect(Locator.testId("waiting-banner-accept")).toBeAbsent()
+        yield* play.expect(Locator.testId("waiting-banner-decline")).toBeAbsent()
+
+        // A free-form question: no chips; tap to listen and hold to talk remain.
+        yield* show(asking("req-2", "user_input", []))
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("Puck has a question")
+        yield* play.expect(Locator.testId("waiting-banner-choices")).toBeAbsent()
+        yield* play.expect(Locator.testId("waiting-banner")).toExist()
+        yield* play.expect(Locator.testId("talk-button")).toExist()
+
+        // An approval: Approve / Decline, whatever options came with it.
+        yield* show(asking("req-3", "approval", ["Approve", "Review diff"]))
+        yield* play.expect(Locator.testId("waiting-banner-title")).toHaveText("Puck needs your approval")
+        yield* play.expect(Locator.testId("waiting-banner-accept")).toHaveText("Approve")
+        yield* play.expect(Locator.testId("waiting-banner-decline")).toHaveText("Decline")
+        yield* play.expect(Locator.testId("waiting-banner-option-0")).toBeAbsent()
+      }).pipe(Effect.provide(env.layer))
     }))
 })

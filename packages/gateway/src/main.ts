@@ -1,9 +1,18 @@
 import { BunHttpServer, BunRuntime, BunServices } from "@effect/platform-bun"
-import { Config, Console, Effect, FileSystem, Layer, Path } from "effect"
+import { Clock, Config, Console, DateTime, Effect, FileSystem, Layer, Path } from "effect"
 import { Command, Flag } from "effect/cli"
 import { FetchHttpClient, HttpClient, HttpRouter, UrlParams } from "effect/http"
 import { PersonaRegistryLive } from "./agents/PersonaRegistry.ts"
 import { ensureGatewayToken, GatewayAuthMiddleware, pairingUrl } from "./auth/GatewayToken.ts"
+import {
+  credentialStatus,
+  describeStatus,
+  renewT3SignInForever,
+  signInToT3,
+  T3_ACCESS_LEVELS,
+  type T3Access,
+  T3CliConfig
+} from "./auth/T3SignIn.ts"
 import { DeliveriesLive } from "./cluster/ClusterLayer.ts"
 import {
   DEFAULT_DB,
@@ -15,6 +24,7 @@ import {
 import { EventLogRouteLive, EventLogStoreLive } from "./eventlog/EventLogServerLayer.ts"
 import { SpeechHistoryLive } from "./eventlog/SpeechHistory.ts"
 import { SpeechJournalLive } from "./eventlog/SpeechJournal.ts"
+import { SpeechLogRetentionLive } from "./eventlog/SpeechLogRetention.ts"
 import { TracingLive } from "./observability/Tracing.ts"
 import { GatewayHubLive } from "./rpc/GatewayHub.ts"
 import { GatewayRpcRoute, HealthRoute, StatusRoute } from "./rpc/RpcServerLayer.ts"
@@ -56,6 +66,22 @@ const demoFlag = Flag.Boolean("demo").pipe(
   Flag.withDescription("Run with in-memory demo T3 agents and fake speech engines (no tokens/models required)"),
   Flag.withDefault(false)
 )
+
+/** What `connect-t3` and the renewal fiber need: the T3 origin, token files and the `t3` CLI. */
+const t3SignInOptions = Effect.fn("t3SignInOptions")(function*(settings: GatewaySettings, access: T3Access) {
+  const path = yield* Path.Path
+  const cli = yield* T3CliConfig
+  // A bare name is looked up on PATH; anything with a slash is a path.
+  const resolve = (p: string) => (p.includes("/") ? path.resolve(p) : p)
+  return {
+    origin: settings.t3Origin,
+    access,
+    t3Bin: resolve(cli.t3Bin),
+    t3BaseDir: cli.t3BaseDir ? resolve(cli.t3BaseDir) : undefined,
+    mcpTokenFile: settings.t3McpTokenFile,
+    wsBearerFile: settings.t3WsBearerFile
+  }
+})
 
 /** The whole gateway as one layer, for a given configuration. */
 const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettings) {
@@ -114,6 +140,7 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
     Layer.provideMerge(ttsLayer),
     Layer.provideMerge(SpeechJournalLive),
     Layer.provideMerge(SpeechHistoryLive),
+    Layer.provideMerge(SpeechLogRetentionLive()),
     Layer.provideMerge(storage),
     Layer.provideMerge(GatewayConfig.layer(settings))
   )
@@ -126,7 +153,16 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
     GatewayAuthMiddleware(token)
   )
 
+  // Keeps the T3 sign-in from expiring: checks at startup and daily, renews within 7 days, with
+  // the access level recorded by the last `connect-t3` (full-access if none was recorded).
+  const t3Renewal = settings.demoMode
+    ? Layer.empty
+    : Layer.effectDiscard(
+      Effect.forkScoped(renewT3SignInForever(yield* t3SignInOptions(settings, "full-access")))
+    ).pipe(Layer.provide(FetchHttpClient.layer))
+
   return HttpRouter.serve(routes).pipe(
+    Layer.merge(t3Renewal),
     Layer.provide(appServices),
     Layer.provide(BunHttpServer.layer({ port: settings.port, hostname: settings.bindHost })),
     Layer.provide(TracingLive(settings.trace, settings.otlpEndpoint)),
@@ -171,6 +207,11 @@ const doctor = Command.make("doctor", {}, () =>
       const ok = yield* fs.exists(file)
       yield* Console.log(`${ok ? "✓" : "✗"} ${label}: ${file}`)
     }
+    const nowMs = yield* Clock.currentTimeMillis
+    for (const [label, file] of [["T3 MCP token", settings.t3McpTokenFile], ["T3 WebSocket bearer", settings.t3WsBearerFile]] as const) {
+      const { line, ok } = describeStatus(label, yield* credentialStatus(file), nowMs)
+      yield* Console.log(`${ok ? "✓" : "⚠"} ${line}`)
+    }
     yield* Console.log(`  environment=${settings.environment} port=${settings.port} db=${settings.dbPath}`)
   })
 ).pipe(Command.withDescription("Verify Hex, Kokoro, and T3 prerequisites on this host"))
@@ -204,9 +245,27 @@ const pair = Command.make("pair", { publicUrl: publicUrlFlag }, ({ publicUrl }) 
   })
 ).pipe(Command.withDescription("Print the URL (with access token) to paste into the app"))
 
+const accessFlag = Flag.Literals("access", T3_ACCESS_LEVELS).pipe(
+  Flag.withDescription("What the gateway may do in T3: read-only, approval-required or full-access"),
+  Flag.withDefault("full-access" as const)
+)
+
+const connectT3 = Command.make("connect-t3", { access: accessFlag }, ({ access }) =>
+  Effect.gen(function*() {
+    const settings = yield* loadGatewaySettings()
+    const result = yield* signInToT3(yield* t3SignInOptions(settings, access))
+    const day = (d: DateTime.Utc) => DateTime.formatIso(d).slice(0, 10)
+    yield* Console.log(
+      `Signed in to T3 Code at ${settings.t3Origin} (${access}). MCP token expires ${day(result.mcpExpiresAt)}, WebSocket bearer expires ${
+        day(result.wsExpiresAt)
+      }; the running gateway renews both 7 days before.`
+    )
+  }).pipe(Effect.provide(FetchHttpClient.layer))
+).pipe(Command.withDescription("Sign the gateway in to the local T3 Code server (writes both T3 credential files)"))
+
 const cli = Command.make("swa-gateway").pipe(
   Command.withDescription("SpeakWithAgents Effect v4 voice gateway"),
-  Command.withSubcommands([serve, pair, doctor, setupHex])
+  Command.withSubcommands([serve, pair, doctor, setupHex, connectT3])
 )
 
 cli.pipe(Command.run({ version: VERSION }), Effect.provide(BunServices.layer), BunRuntime.runMain)
