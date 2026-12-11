@@ -1068,13 +1068,13 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
 
     createProject: ({ title, workspaceRoot, defaultModelSelection }) =>
       Effect.gen(function*() {
+        // T3 rejects a default model on create ("set defaultModelSelection afterwards with
+        // t3_project_update"), so the project is created first and given its model second.
         const out = yield* callTool("t3_project_create", {
           title,
           workspaceRoot,
-          createWorkspaceRootIfMissing: true,
-          defaultModelSelection
+          createWorkspaceRootIfMissing: true
         }, ProjectCreateOut)
-        // Older T3 builds ignored a default model on create; setting it again is harmless.
         yield* callTool("t3_project_update", { projectId: out.id, defaultModelSelection }, Ignored)
         yield* Ref.set(projectCacheRef, { atMs: 0, projects: [] })
         return out.id

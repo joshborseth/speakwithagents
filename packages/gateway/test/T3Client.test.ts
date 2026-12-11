@@ -364,9 +364,12 @@ describe("live T3 client: tool calls", () => {
     }).pipe(Effect.provide(liveLayer(server)))
   })
 
-  it.effect("creates a project with its default model", () => {
+  it.effect("creates a project, then sets its default model (T3 rejects a model on create)", () => {
     const server = new FakeT3Server()
-    server.tools.t3_project_create = () => ({ structured: { id: "p-host", title: "SpeakWithAgents Host", workspaceRoot: "/h" } })
+    server.tools.t3_project_create = (args) =>
+      "defaultModelSelection" in args
+        ? { error: { code: "invalid_request", message: "Creating a project does not set its default model; set defaultModelSelection afterwards with t3_project_update." } }
+        : { structured: { id: "p-host", title: "SpeakWithAgents Host", workspaceRoot: "/h" } }
     return Effect.gen(function*() {
       const t3 = yield* T3Client
       const id = yield* t3.createProject({
@@ -378,8 +381,7 @@ describe("live T3 client: tool calls", () => {
       expect(server.callsOf("t3_project_create")).toEqual([{
         title: "SpeakWithAgents Host",
         workspaceRoot: "/h",
-        createWorkspaceRootIfMissing: true,
-        defaultModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" }
+        createWorkspaceRootIfMissing: true
       }])
       expect(server.callsOf("t3_project_update")).toEqual([
         { projectId: "p-host", defaultModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" } }
