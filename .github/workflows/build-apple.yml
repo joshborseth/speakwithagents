@@ -213,7 +213,7 @@ jobs:
           } > "$REPORT"
           cat "$REPORT"
 
-          (cd build/macos && ditto -c -k --sequential --keepParent "$APP_NAME.app" "../release/$APP_NAME-macOS.zip")
+          (cd build/macos && ditto -c -k --keepParent "$APP_NAME.app" "../release/$APP_NAME-macOS.zip")
 
           # Round-trip check: the zip must unpack to a bundle whose signature still verifies.
           mkdir -p build/unzip-check
