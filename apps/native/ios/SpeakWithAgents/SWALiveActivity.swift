@@ -4,47 +4,8 @@ import React
 import ActivityKit
 #endif
 
-#if canImport(ActivityKit)
-/// Shared ActivityKit attributes for local Dynamic Island & Lock Screen Live Activities.
-/// Uses local updates (`pushType: nil`) so it works on free Apple ID 7-day sideloads
-/// with zero remote APNs push certificates required.
-@available(iOS 16.2, *)
-public struct SWAVoiceActivityAttributes: ActivityAttributes {
-  public struct ContentState: Codable, Hashable {
-    public var phase: String
-    public var agentName: String
-    public var environment: String
-    public var colorHex: String
-    public var waitingCount: Int
-    public var caption: String
-    public var level: Double
-
-    public init(
-      phase: String,
-      agentName: String,
-      environment: String,
-      colorHex: String,
-      waitingCount: Int,
-      caption: String,
-      level: Double
-    ) {
-      self.phase = phase
-      self.agentName = agentName
-      self.environment = environment
-      self.colorHex = colorHex
-      self.waitingCount = waitingCount
-      self.caption = caption
-      self.level = level
-    }
-  }
-
-  public var sessionId: String
-
-  public init(sessionId: String) {
-    self.sessionId = sessionId
-  }
-}
-#endif
+// `SWAVoiceActivityAttributes` lives in `SWAWidgetExtension/SWAVoiceActivityAttributes.swift`,
+// which is compiled into both this app and the widget extension.
 
 /// React Native bridge managing local ActivityKit Live Activities on iPhone.
 @objc(SWALiveActivityBridge)
@@ -68,6 +29,12 @@ open class SWALiveActivityBridge: NSObject {
     resolve(false)
   }
 
+  /// Starts the Live Activity, or updates the running one, from a `toNativeLiveActivity`
+  /// payload: `phase`, `speakerName`/`agentName`, `threadTitle`, `caption`, `environment`,
+  /// `colorHex`, `waitingCount` (number) and `waitingAgentName` (string or null). Resolves with
+  /// `{ supported: false, reason? }` when Live Activities are unavailable, else
+  /// `{ activityId, created }`, or `{ superseded: true }` when a newer `startOrUpdate` or
+  /// `endAll` was applied first. The TypeScript only calls `sync`, which ignores the result.
   @objc(startOrUpdate:resolver:rejecter:)
   public func startOrUpdate(
     _ payload: NSDictionary,
@@ -84,46 +51,53 @@ open class SWALiveActivityBridge: NSObject {
       return
     }
 
-    let sessionId = (payload["sessionId"] as? String) ?? "default"
-    let agentName = (payload["agentName"] as? String)
-      ?? (payload["speakerName"] as? String)
-      ?? "Host"
-    let caption = (payload["caption"] as? String)
-      ?? (payload["threadTitle"] as? String)
-      ?? "Ready to talk"
+    let sessionId = Self.string(payload, "sessionId") ?? "default"
+    let agentName = Self.string(payload, "agentName") ?? Self.string(payload, "speakerName") ?? "Host"
+    let caption = Self.string(payload, "caption") ?? Self.string(payload, "threadTitle") ?? "Ready to talk"
     let state = SWAVoiceActivityAttributes.ContentState(
-      phase: (payload["phase"] as? String) ?? "idle",
+      phase: Self.string(payload, "phase") ?? "idle",
       agentName: agentName,
-      environment: (payload["environment"] as? String) ?? "both",
-      colorHex: (payload["colorHex"] as? String) ?? "#B0BCEC",
+      environment: Self.string(payload, "environment") ?? "both",
+      colorHex: Self.string(payload, "colorHex") ?? "#B0BCEC",
       waitingCount: (payload["waitingCount"] as? NSNumber)?.intValue ?? 0,
+      // JS `null` arrives as NSNull, which the cast turns into nil.
+      waitingAgentName: Self.string(payload, "waitingAgentName"),
       caption: caption,
       level: (payload["level"] as? NSNumber)?.doubleValue ?? 0.0
     )
 
+    // React Native calls this module's methods on one serial queue, so `sequence` grows in
+    // call order. Each call runs in its own Task and Tasks may start in any order, so the store
+    // drops an update or an end-all that arrives after a newer call.
+    let order = nextOrder()
     Task {
-      let existing = Activity<SWAVoiceActivityAttributes>.activities.first
-      let content = ActivityContent(state: state, staleDate: nil)
-      if let active = existing {
-        await active.update(content)
-        resolve(["activityId": active.id, "updated": true])
-      } else {
-        do {
-          let attributes = SWAVoiceActivityAttributes(sessionId: sessionId)
-          let created = try Activity<SWAVoiceActivityAttributes>.request(
-            attributes: attributes,
-            content: content,
-            pushType: nil
-          )
-          resolve(["activityId": created.id, "created": true])
-        } catch {
-          reject("LIVE_ACTIVITY_ERROR", "Failed to start Live Activity: \(error.localizedDescription)", error)
+      do {
+        guard let outcome = try await SWALiveActivityStore.shared.apply(state, sessionId: sessionId, order: order) else {
+          resolve(["superseded": true])
+          return
         }
+        resolve(["activityId": outcome.activityId, "created": outcome.created])
+      } catch {
+        reject("LIVE_ACTIVITY_ERROR", "Failed to start Live Activity: \(error.localizedDescription)", error)
       }
     }
     #else
     resolve(["supported": false])
     #endif
+  }
+
+  /// Shared by `startOrUpdate` and `endAll`; only touched on the module's method queue.
+  private var sequence: UInt64 = 0
+
+  private func nextOrder() -> UInt64 {
+    sequence += 1
+    return sequence
+  }
+
+  /// A non-empty string value, or nil (missing, NSNull, other types, or "").
+  private static func string(_ payload: NSDictionary, _ key: String) -> String? {
+    guard let value = payload[key] as? String, !value.isEmpty else { return nil }
+    return value
   }
 
   @objc(endAll:rejecter:)
@@ -136,10 +110,10 @@ open class SWALiveActivityBridge: NSObject {
       resolve(nil)
       return
     }
+    // Ordered with `startOrUpdate`: an end-all never ends an activity a later update made.
+    let order = nextOrder()
     Task {
-      for activity in Activity<SWAVoiceActivityAttributes>.activities {
-        await activity.end(nil, dismissalPolicy: .immediate)
-      }
+      await SWALiveActivityStore.shared.endAll(order: order)
       resolve(nil)
     }
     #else
@@ -157,3 +131,85 @@ open class SWALiveActivityBridge: NSObject {
 /// Alias module name matching `Native.Device.module("SWALiveActivity")`.
 @objc(SWALiveActivity)
 public final class SWALiveActivity: SWALiveActivityBridge {}
+
+#if canImport(ActivityKit)
+/// Owns the one Live Activity. An actor, so two quick updates cannot both see "no activity"
+/// and each start one; `Activity.request` is synchronous, so the new activity is recorded
+/// before any other call runs.
+///
+/// Every call carries the bridge's `order` (call order). A call older than the newest one
+/// already applied is dropped, so an end-all cannot undo a later update and a late update
+/// cannot bring back an activity a later end-all ended. Activities an end-all is still ending
+/// (it awaits between them) are never reused by an update that runs meanwhile.
+@available(iOS 16.2, *)
+private actor SWALiveActivityStore {
+  static let shared = SWALiveActivityStore()
+
+  struct Outcome: Sendable {
+    let activityId: String
+    let created: Bool
+  }
+
+  private var current: Activity<SWAVoiceActivityAttributes>?
+  private var lastOrder: UInt64 = 0
+  private var ending: Set<String> = []
+
+  /// Nil when a newer call has already been applied.
+  func apply(
+    _ state: SWAVoiceActivityAttributes.ContentState,
+    sessionId: String,
+    order: UInt64
+  ) async throws -> Outcome? {
+    guard order > lastOrder else { return nil }
+    lastOrder = order
+    let content = ActivityContent(state: state, staleDate: nil)
+    var running: Activity<SWAVoiceActivityAttributes>? = nil
+    if let known = current, isUsable(known) {
+      running = known
+    } else {
+      running = Activity<SWAVoiceActivityAttributes>.activities.first(where: { isUsable($0) })
+    }
+    if let running = running {
+      current = running
+      await running.update(content)
+      return Outcome(activityId: running.id, created: false)
+    }
+    let created = try Activity<SWAVoiceActivityAttributes>.request(
+      attributes: SWAVoiceActivityAttributes(sessionId: sessionId),
+      content: content,
+      pushType: nil
+    )
+    current = created
+    return Outcome(activityId: created.id, created: true)
+  }
+
+  /// Ends every activity of this app, unless a newer update has already been applied.
+  func endAll(order: UInt64) async {
+    guard order > lastOrder else { return }
+    lastOrder = order
+    current = nil
+    let activities = Activity<SWAVoiceActivityAttributes>.activities
+    for activity in activities {
+      ending.insert(activity.id)
+    }
+    for activity in activities {
+      await activity.end(nil, dismissalPolicy: .immediate)
+      ending.remove(activity.id)
+    }
+  }
+
+  private func isUsable(_ activity: Activity<SWAVoiceActivityAttributes>) -> Bool {
+    !ending.contains(activity.id) && Self.isLive(activity)
+  }
+
+  /// Still on screen and updatable (`.stale` only means the system shows it as out of date).
+  private static func isLive(_ activity: Activity<SWAVoiceActivityAttributes>) -> Bool {
+    switch activity.activityState {
+    case .active, .stale:
+      return true
+    default:
+      return false
+    }
+  }
+}
+#endif

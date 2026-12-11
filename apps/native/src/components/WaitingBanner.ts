@@ -1,13 +1,56 @@
-import { Glass, Pressable } from "@effect/ui-native/kit"
+import { Pressable } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { Agent, AgentId } from "@swa/protocol"
 import { envTheme, hexWithAlpha, Nocturne } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface WaitingBannerProps<Msg> {
   readonly agent: Agent | null
   readonly visible: boolean
   readonly isMac: boolean
   readonly onListen: (agentId: AgentId) => Msg
+  /** Approve / decline, or pick one of a question's answers, without speaking. */
+  readonly onRespond: (
+    agentId: AgentId,
+    decision: "accept" | "decline",
+    answer: string | null
+  ) => Msg
+}
+
+export interface BannerChoice {
+  readonly key: string
+  readonly label: string
+  readonly decision: "accept" | "decline"
+  readonly answer: string | null
+}
+
+/**
+ * The quick answers the banner offers for an agent's pending request. None
+ * for the gateway's placeholder (`requestId: "pending"`), which has no
+ * request to answer yet.
+ */
+export const bannerChoices = (agent: Agent): ReadonlyArray<BannerChoice> => {
+  const pending = agent.pending
+  if (pending === null || pending.requestId === "pending") return []
+  if (pending.kind === "approval") {
+    return [
+      { key: "accept", label: "Approve", decision: "accept", answer: null },
+      { key: "decline", label: "Decline", decision: "decline", answer: null }
+    ]
+  }
+  return pending.options.slice(0, 3).map((option, i) => ({
+    key: `option-${i}`,
+    label: option,
+    decision: "accept" as const,
+    answer: option
+  }))
+}
+
+/** The banner's headline, from what the agent wants: an approval, an answer, or to be heard. */
+export const bannerTitle = (agent: Agent): string => {
+  const name = agent.persona.name
+  if (agent.status !== "waiting" || agent.pending === null) return `${name} has an update`
+  return agent.pending.kind === "approval" ? `${name} needs your approval` : `${name} has a question`
 }
 
 /**
@@ -20,13 +63,46 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
   const { agent, isMac } = props
   const env = envTheme(agent.environment)
 
-  return Pressable(h, {
-    onPress: props.onListen(agent.id),
-    props: { pressedStyle: { opacity: 0.9 } }
-  })
-    .prop("testID", "waiting-banner")
-    .prop("role", "button")
-    .prop("accessibilityLabel", `${agent.persona.name} has a question. Tap to listen.`)
+  const choices = bannerChoices(agent)
+  const title = bannerTitle(agent)
+  // The exact words HearWaiting will play, when the gateway sent them.
+  const summary = agent.unheardSummary ?? null
+  const choiceRow = choices.length === 0 ? null : h.view
+    .prop("testID", "waiting-banner-choices")
+    .style({ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8, paddingHorizontal: 4 })
+    .children(
+      ...choices.map((choice) =>
+        Pressable(h, {
+          onPress: props.onRespond(agent.id, choice.decision, choice.answer),
+          props: { pressedStyle: { opacity: 0.8 } }
+        })
+          .key(choice.key)
+          .prop("testID", `waiting-banner-${choice.key}`)
+          .prop("role", "button")
+          .prop("accessibilityLabel", `${choice.label}, for ${agent.persona.name}`)
+          .style({
+            paddingHorizontal: 12,
+            paddingVertical: 6,
+            borderRadius: Nocturne.radii.pill,
+            borderWidth: 1,
+            borderColor: choice.decision === "decline"
+              ? Nocturne.colors.hairStrong
+              : hexWithAlpha(agent.persona.colorHex, 0.6),
+            backgroundColor: choice.decision === "decline"
+              ? Nocturne.colors.surfaceElevated
+              : hexWithAlpha(agent.persona.colorHex, 0.2)
+          })
+          .children(
+            h.text
+              .prop("numberOfLines", 1)
+              .style({ color: Nocturne.colors.ink, fontSize: 12, fontWeight: "600", maxWidth: 160 })
+              .children(choice.label)
+          )
+      )
+    )
+
+  return h.view
+    .prop("testID", "waiting-banner-container")
     .style({
       position: "absolute",
       top: isMac ? 14 : 10,
@@ -36,7 +112,15 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
       zIndex: 25
     })
     .children(
-      Glass(h, { props: { cornerRadius: Nocturne.radii.banner, material: "hudWindow" } })
+      Pressable(h, {
+        onPress: props.onListen(agent.id),
+        props: { pressedStyle: { opacity: 0.9 } }
+      })
+        .prop("testID", "waiting-banner")
+        .prop("role", "button")
+        .prop("accessibilityLabel", `${title}${summary === null ? "" : `: ${summary}`}. Tap to listen.`)
+        .children(
+      h.view
         .style({
           flexDirection: "row",
           alignItems: "center",
@@ -46,9 +130,11 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
           borderRadius: Nocturne.radii.banner,
           backgroundColor: Nocturne.colors.surfaceElevated,
           borderWidth: 1,
-          borderColor: hexWithAlpha(agent.persona.colorHex, 0.45)
+          borderColor: hexWithAlpha(agent.persona.colorHex, 0.45),
+          overflow: "hidden"
         })
         .children(
+          GlassBackdrop(h, "hudWindow"),
           h.view
             .style({
               width: 34,
@@ -80,7 +166,13 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
                   fontSize: 13.5,
                   fontWeight: "600"
                 })
-                .children(`${agent.persona.name} has a question`),
+                .children(title),
+              summary !== null &&
+                h.text
+                  .prop("testID", "waiting-banner-summary")
+                  .prop("numberOfLines", 2)
+                  .style({ color: Nocturne.colors.ink2, fontSize: 12.5, lineHeight: 16 })
+                  .children(summary),
               h.view
                 .style({ flexDirection: "row", alignItems: "center", gap: 6 })
                 .children(
@@ -131,5 +223,7 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
                 .children("Listen")
             )
         )
+        ),
+      choiceRow
     )
 }

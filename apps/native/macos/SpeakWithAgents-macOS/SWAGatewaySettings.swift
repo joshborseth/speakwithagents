@@ -14,11 +14,22 @@ import AppKit
 /// keychain entitlement (an ad-hoc or freshly re-signed sideload) can have Keychain writes
 /// refused; then the URLs fall back to app preferences and `storage` says so, so the
 /// settings screen can tell the user. The same file is compiled into the iOS and macOS apps.
+///
+/// macOS uses only the data-protection Keychain (the iOS-style one). The file-based login
+/// keychain ties each item to the code signature of the app that wrote it, and an ad-hoc
+/// signature changes with every build, so every update would show a "wants to use your
+/// confidential information" password prompt. An ad-hoc signed build has no keychain
+/// entitlement, so the data-protection Keychain refuses it (errSecMissingEntitlement) and the
+/// URLs go to preferences without any prompt; a properly signed build gets the Keychain.
+///
+/// `load` also returns `demo`: true when the app was launched with `-swa.demo YES` (the
+/// argument lands in UserDefaults' argument domain), which CI uses to open the demo agents.
 @objc(SWAGatewaySettings)
 public final class SWAGatewaySettings: NSObject {
   private static let service = "SpeakWithAgents.gateway"
   private static let keys = ["personalUrl", "workUrl"]
   private static let defaultsPrefix = "swa.gateway."
+  private static let demoKey = "swa.demo"
 
   @objc public static func requiresMainQueueSetup() -> Bool { false }
 
@@ -35,6 +46,7 @@ public final class SWAGatewaySettings: NSObject {
       }
     }
     if usedPreferences { result["storage"] = "preferences" }
+    result["demo"] = UserDefaults.standard.bool(forKey: Self.demoKey)
     resolve(result)
   }
 
@@ -55,6 +67,8 @@ public final class SWAGatewaySettings: NSObject {
       if Self.keychainWrite(key, value) {
         UserDefaults.standard.removeObject(forKey: Self.defaultsPrefix + key)
       } else {
+        // Drop any older Keychain copy, or `load` would keep returning it over this value.
+        Self.keychainDelete(key)
         UserDefaults.standard.set(value, forKey: Self.defaultsPrefix + key)
         storage = "preferences"
       }
@@ -88,11 +102,15 @@ public final class SWAGatewaySettings: NSObject {
   // MARK: Keychain
 
   private static func baseQuery(_ key: String) -> [String: Any] {
-    [
+    var query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: key,
     ]
+    #if os(macOS)
+    query[kSecUseDataProtectionKeychain as String] = true
+    #endif
+    return query
   }
 
   private static func keychainRead(_ key: String) -> String? {

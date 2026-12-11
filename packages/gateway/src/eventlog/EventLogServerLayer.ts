@@ -1,7 +1,6 @@
 import { Events } from "@swa/protocol"
 import { Effect, Layer } from "effect"
 import {
-  EventLog,
   EventLogMessage,
   EventLogServerUnencrypted,
   SqlEventLogServerUnencrypted
@@ -10,37 +9,45 @@ import { RpcSerialization, RpcServer } from "effect/rpc"
 
 export const storeId = EventLogMessage.StoreId.make("default")
 
-const ServerHandlers = EventLog.group(Events.SpeechEvents, (h) =>
-  h
-    .handle("UserSaid", ({ payload }) =>
-      Effect.logDebug(`[eventlog] UserSaid(${payload.environment}): ${payload.text}`)
-    )
-    .handle("HostReplied", ({ payload }) =>
-      Effect.logDebug(`[eventlog] HostReplied(${payload.environment}): ${payload.text}`)
-    )
-    .handle("AgentSpoke", ({ payload }) =>
-      Effect.logDebug(`[eventlog] AgentSpoke(${payload.agentName}): ${payload.text}`)
-    )
-    .handle("ActionExecuted", ({ payload }) =>
-      Effect.logInfo(`[eventlog] ActionExecuted: ${payload.receipt.summary}`)
-    )
+/**
+ * The event-log store (SQLite, in the gateway's database) and the server-side writer.
+ * Shared by the `/eventlog` route and `SpeechJournal`.
+ */
+export const EventLogStoreLive = EventLogServerUnencrypted.layerServer.pipe(
+  Layer.provideMerge(SqlEventLogServerUnencrypted.layerStorage())
 )
 
-const AllowLocal = Layer.succeed(EventLogServerUnencrypted.EventLogServerAuthorization, {
-  authorizeWrite: () => Effect.void,
+/**
+ * `/eventlog` is read-only for clients: the gateway is the only writer (through
+ * `SpeechJournal`, which does not pass through this check). Reads and identities are allowed
+ * because the route sits behind `GatewayAuthMiddleware`, which already required the token.
+ */
+const ReadOnlyForClients = Layer.succeed(EventLogServerUnencrypted.EventLogServerAuthorization, {
+  authorizeWrite: ({ publicKey, storeId }) =>
+    Effect.fail(
+      new EventLogServerUnencrypted.EventLogServerAuthError({
+        reason: "Forbidden",
+        publicKey,
+        storeId,
+        message: "The speech log is written by the gateway only"
+      })
+    ),
   authorizeRead: () => Effect.void,
   authorizeIdentity: () => Effect.void
 })
 
-export const EventLogServerLive = RpcServer.layer(EventLogMessage.EventLogRemoteRpcs).pipe(
+/**
+ * The `/eventlog` WebSocket route serving `Events.SpeechLog`. It uses SchemaBinary framing, not
+ * NDJSON: the event-log protocol carries `Transferable.Uint8Array` fields (the auth challenge,
+ * signatures, entry data) that do not survive JSON. Clients must use
+ * `RpcSerialization.layerSchemaBinary()`.
+ */
+export const EventLogRouteLive = RpcServer.layer(EventLogMessage.EventLogRemoteRpcs).pipe(
   Layer.provide(EventLogServerUnencrypted.layerRpcHandlers),
-  Layer.provideMerge(ServerHandlers),
-  Layer.provideMerge(EventLogServerUnencrypted.layerServer),
   Layer.provide(RpcServer.layerProtocolWebsocket({ path: "/eventlog" })),
-  Layer.provide(RpcSerialization.layerNdjson),
-  Layer.provide(AllowLocal),
-  Layer.provide(EventLogServerUnencrypted.layerStoreMappingStatic({ storeId })),
-  Layer.provide(SqlEventLogServerUnencrypted.layerStorage())
+  Layer.provide(RpcSerialization.layerSchemaBinary()),
+  Layer.provide(ReadOnlyForClients),
+  Layer.provide(EventLogServerUnencrypted.layerStoreMappingStatic({ storeId }))
 )
 
 export const writeSpeech = EventLogServerUnencrypted.makeWrite(Events.SpeechLog)

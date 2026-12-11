@@ -21,6 +21,7 @@ import { LivingTangle } from "./components/LivingTangle.ts"
 import { MacSidebar } from "./components/MacSidebar.ts"
 import { TranscriptPanel } from "./components/TranscriptPanel.ts"
 import { WaitingBanner } from "./components/WaitingBanner.ts"
+import { needsYou } from "./machine/Attention.ts"
 import { VoiceEvent, VoiceSession } from "./machine/VoiceMachine.ts"
 import { AudioBridge } from "./services/AudioBridge.ts"
 import { GatewaySettings, GatewaySettingsState, INITIAL_SETTINGS_STATE } from "./services/GatewaySettings.ts"
@@ -65,7 +66,13 @@ const VoiceActionSchema = Schema.Union([
   Schema.TaggedStruct("ToggledHandsFree", {}),
   Schema.TaggedStruct("FocusedAgent", { agentId: Schema.NullOr(AgentId) }),
   Schema.TaggedStruct("RequestedMore", { agentId: Schema.NullOr(AgentId) }),
-  Schema.TaggedStruct("TappedWaitingBanner", { agentId: AgentId })
+  Schema.TaggedStruct("TappedWaitingBanner", { agentId: AgentId }),
+  Schema.TaggedStruct("RespondedPending", {
+    agentId: AgentId,
+    decision: Schema.Literals(["accept", "decline"]),
+    answer: Schema.NullOr(Schema.String)
+  }),
+  Schema.TaggedStruct("ChangedForeground", { active: Schema.Boolean })
 ])
 
 const Message = UiSchema.TaggedEnum({
@@ -75,6 +82,11 @@ const Message = UiSchema.TaggedEnum({
   SelectedAgent: { agentId: Schema.NullOr(AgentId) },
   RequestedMore: {},
   TappedWaitingBanner: { agentId: AgentId },
+  RespondedPending: {
+    agentId: AgentId,
+    decision: Schema.Literals(["accept", "decline"]),
+    answer: Schema.NullOr(Schema.String)
+  },
   ToggledAgentsMenu: {},
   ClosedAgentsMenu: {},
   ToggledTranscript: {},
@@ -173,6 +185,14 @@ export class DispatchVoiceAction extends Command.Service<DispatchVoiceAction>()(
             return session.send(VoiceEvent.RequestedMore({ agentId: action.agentId }))
           case "TappedWaitingBanner":
             return session.send(VoiceEvent.TappedWaitingBanner({ agentId: action.agentId }))
+          case "RespondedPending":
+            return session.send(VoiceEvent.RespondedPending({
+              agentId: action.agentId,
+              decision: action.decision,
+              answer: action.answer
+            }))
+          case "ChangedForeground":
+            return session.send(VoiceEvent.ForegroundChanged({ active: action.active }))
         }
       }
     })
@@ -452,6 +472,12 @@ export const Home = Native.component({
           action: { _tag: "TappedWaitingBanner", agentId }
         })
       ),
+    RespondedPending: ($, { agentId, decision, answer }) =>
+      $.run(
+        DispatchVoiceAction.make({
+          action: { _tag: "RespondedPending", agentId, decision, answer }
+        })
+      ),
     ToggledAgentsMenu: ($) => $.evolve({ agentsMenuOpen: (v) => !v }),
     ClosedAgentsMenu: ($) => $.evolve({ agentsMenuOpen: false }),
     ToggledTranscript: ($) => $.evolve({ transcriptOpen: (v) => !v }),
@@ -477,7 +503,18 @@ export const Home = Native.component({
         connected: snapshot.connected
       }),
     MeasuredLevel: ($, { level }) => $.evolve({ level }),
-    ChangedAppState: ($, { state }) => $.evolve({ appState: state }),
+    // Only "background" leaves the foreground: macOS reports "inactive" while
+    // another app is in front, where the global hotkey still talks.
+    ChangedAppState: ($, { state }) =>
+      state === "background" && $.model.appState !== "background"
+        ? $.evolve({ appState: state }).run(
+          DispatchVoiceAction.make({ action: { _tag: "ChangedForeground", active: false } })
+        )
+        : state === "active" && $.model.appState === "background"
+        ? $.evolve({ appState: state }).run(
+          DispatchVoiceAction.make({ action: { _tag: "ChangedForeground", active: true } })
+        )
+        : $.evolve({ appState: state }),
     ResizedWindow: ($, { height, width }) =>
       $.evolve({
         windowWidth: width > 0 ? width : $.model.windowWidth,
@@ -581,7 +618,7 @@ export const Home = Native.component({
     Subscription.make(
       "menu-open-settings",
       Stream.unwrap(Effect.map(Effect.service(GlobalHotkeyService), (hotkey) => hotkey.hotkeyEvents)).pipe(
-        Stream.filter((event) => event === "openSettings"),
+        Stream.filter((event) => event._tag === "OpenSettings"),
         Stream.map(() => Message.OpenedSettings())
       )
     ),
@@ -596,7 +633,7 @@ export const Home = Native.component({
       (model.waitingBannerAgentId
         ? model.agents.find((a) => a.id === model.waitingBannerAgentId)
         : undefined) ??
-      model.agents.find((a) => a.status === "waiting") ??
+      model.agents.find(needsYou) ??
       null
     const showWaitingBanner = model.phase === "Waiting" && waitingAgent !== null
     const tangleSize = isMac ? Nocturne.layout.macTangleSize : Nocturne.layout.phoneTangleSize
@@ -611,7 +648,9 @@ export const Home = Native.component({
         alignItems: "center",
         justifyContent: "space-between",
         paddingTop: isMac ? 12 : 10,
-        paddingBottom: isMac ? 24 : 20,
+        // iPhone: SafeArea already keeps the home indicator's inset; the mockup's
+        // dock sits 38 pt above the screen edge, about 4 pt over that inset.
+        paddingBottom: isMac ? 24 : 10,
         overflow: "hidden"
       })
       .children(
@@ -620,7 +659,8 @@ export const Home = Native.component({
             agent: waitingAgent,
             visible: true,
             isMac,
-            onListen: (agentId) => Message.TappedWaitingBanner({ agentId })
+            onListen: (agentId) => Message.TappedWaitingBanner({ agentId }),
+            onRespond: (agentId, decision, answer) => Message.RespondedPending({ agentId, decision, answer })
           }),
         model.phase === "Offline" &&
           renderOfflineBanner(h, isMac, offlineMessage(model.settings), Message.OpenedSettings()),
@@ -661,7 +701,7 @@ export const Home = Native.component({
               sparkRate: movement.sparkRate,
               twitchiness: movement.twitchiness,
               writheSpeed: movement.writheSpeed,
-              waiting: model.agents.some((a) => a.status === "waiting"),
+              waiting: model.agents.some(needsYou),
               size: tangleSize
             }),
             h.view
@@ -758,53 +798,68 @@ export const Home = Native.component({
           expandedAttachments: model.expandedAttachments,
           onClose: Message.ClosedTranscript(),
           onToggleAttachment: (key) => Message.ToggledAttachment({ key })
-        }),
-        settingsVisible(model) &&
-          GatewaySettingsPanel(h, {
-            isMac,
-            settings: model.settings,
-            drafts: { personal: model.draftPersonal, work: model.draftWork },
-            editing: model.editingEnv,
-            notice: model.settingsNotice,
-            dismissable: model.settings.mode !== "unconfigured",
-            onEditDraft: (env, value) => Message.EditedDraft({ env, value }),
-            onStartEditing: (env) => Message.StartedEditingDraft({ env }),
-            onFinishEditing: Message.FinishedEditingDraft(),
-            onPaste: (env) => Message.PressedPaste({ env }),
-            onClearDraft: (env) => Message.ClearedDraft({ env }),
-            onSave: Message.PressedSaveSettings(),
-            onClear: Message.PressedClearSettings(),
-            onUseDemo: Message.PressedUseDemo(),
-            onClose: Message.ClosedSettings()
-          })
+        })
       )
 
-    if (isMac) {
-      return h.view
-        .prop("testID", "app-root-mac")
+    // The settings sheet sits over the whole window (sidebar and title row
+    // included), above everything else, so its scrim dims all of it.
+    const settingsSheet = settingsVisible(model) &&
+      GatewaySettingsPanel(h, {
+        isMac,
+        settings: model.settings,
+        drafts: { personal: model.draftPersonal, work: model.draftWork },
+        editing: model.editingEnv,
+        notice: model.settingsNotice,
+        dismissable: model.settings.mode !== "unconfigured",
+        onEditDraft: (env, value) => Message.EditedDraft({ env, value }),
+        onStartEditing: (env) => Message.StartedEditingDraft({ env }),
+        onFinishEditing: Message.FinishedEditingDraft(),
+        onPaste: (env) => Message.PressedPaste({ env }),
+        onClearDraft: (env) => Message.ClearedDraft({ env }),
+        onSave: Message.PressedSaveSettings(),
+        onClear: Message.PressedClearSettings(),
+        onUseDemo: Message.PressedUseDemo(),
+        onClose: Message.ClosedSettings()
+      })
+
+    // The outermost view is full-bleed and dark, so wherever the native root
+    // view reaches (under the Mac's title bar, the iPhone's status bar and home
+    // indicator) is never the default white. The safe-area inset applies inside it.
+    const root = (testID: string, content: typeof stage) =>
+      h.view
+        .prop("testID", testID)
         .style({ flex: 1, backgroundColor: Nocturne.colors.void })
         .children(
-          renderMacTitlebar(h, model.activeSpeaker.environment, {
-            onOpen: Message.OpenedSettings(),
-            attention: model.phase === "Offline"
-          }),
-          h.view
-            .style({ flex: 1, flexDirection: "row" })
-            .children(
-              MacSidebar(h, {
-                agents: model.agents,
-                focusedAgentId: model.focusedAgentId,
-                activeSpeakerAgentId: model.activeSpeaker.agentId,
-                onFocusAgent: (agentId) => Message.SelectedAgent({ agentId })
-              }),
-              stage
-            )
+          SafeArea(h).style({ flex: 1 }).children(
+            h.view.style({ flex: 1, position: "relative" }).children(content, settingsSheet)
+          )
         )
+
+    if (isMac) {
+      return root(
+        "app-root-mac",
+        h.view
+          .style({ flex: 1 })
+          .children(
+            renderMacTitlebar(h, model.activeSpeaker.environment, {
+              onOpen: Message.OpenedSettings(),
+              attention: model.phase === "Offline"
+            }),
+            h.view
+              .style({ flex: 1, flexDirection: "row" })
+              .children(
+                MacSidebar(h, {
+                  agents: model.agents,
+                  focusedAgentId: model.focusedAgentId,
+                  activeSpeakerAgentId: model.activeSpeaker.agentId,
+                  onFocusAgent: (agentId) => Message.SelectedAgent({ agentId })
+                }),
+                stage
+              )
+          )
+      )
     }
 
-    return SafeArea(h)
-      .prop("testID", "app-root-ios")
-      .style({ flex: 1, backgroundColor: Nocturne.colors.void })
-      .children(stage)
+    return root("app-root-ios", stage)
   }
 })

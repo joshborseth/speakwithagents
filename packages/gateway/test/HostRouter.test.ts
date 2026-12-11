@@ -47,13 +47,13 @@ describe("HostRouter (deterministic)", () => {
       const router = yield* HostRouter
       const agents = yield* agentsFor("work")
       const result = yield* router.routeUtterance({
-        heardText: "Approve George's migration",
+        heardText: "Okay, approve George, please.",
         focusAgentId: null,
         agents
       })
       expect(result.receipt?.kind).toBe("approved")
       expect(result.receipt?.agentName).toBe("George")
-      expect(result.receipt?.heardText).toBe("Approve George's migration")
+      expect(result.receipt?.heardText).toBe("Okay, approve George, please.")
     }).pipe(Effect.provide(demoLayer))
   )
 
@@ -118,31 +118,46 @@ describe("HostRouter (focused agent)", () => {
       const agents = yield* agentsFor("work")
       const result = yield* router.routeUtterance({
         heardText: "Stop.",
-        focusAgentId: AgentId.make("thread-emma"),
+        focusAgentId: AgentId.make("thread-michael"),
         agents
       })
       expect(result.receipt?.kind).toBe("interrupted")
-      expect(result.receipt?.agentId).toBe("thread-emma")
+      expect(result.receipt?.agentId).toBe("thread-michael")
+      expect(result.narration.shortSpoken).toBe("Stopped Michael.")
       expect(recorder.sent).toEqual([])
+    }).pipe(Effect.provide(liveLayer(recorder)))
+  })
+
+  it.effect("stopping an agent T3 says is not running claims nothing: no receipt, no 'Stopped'", () => {
+    const recorder = new Recorder()
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const agents = yield* agentsFor("work")
+      // Emma's thread is in error: T3 reports no active run.
+      const result = yield* router.routeUtterance({ heardText: "Stop.", focusAgentId: AgentId.make("thread-emma"), agents })
+      expect(result.receipt).toBeNull()
+      expect(result.narration.shortSpoken).toBe("Emma wasn't running anything.")
     }).pipe(Effect.provide(liveLayer(recorder)))
   })
 })
 
 describe("HostRouter (Host thread)", () => {
-  it.effect("creates the Host once, waits for its run, and acts on that run's directive", () => {
+  it.effect("creates the Host once, waits for its run, and speaks its answer; explicit commands skip it", () => {
     const recorder = new Recorder()
     recorder.hostReply =
       '{"action":"route","agentId":"thread-emma","message":"Retry the SSO redirect","spoken":"Passing that to Emma."}'
     return Effect.gen(function*() {
       const router = yield* HostRouter
       const agents = yield* agentsFor("work")
-      const first = yield* router.routeUtterance({ heardText: "Tell Emma to retry", focusAgentId: null, agents })
+      const first = yield* router.routeUtterance({ heardText: "Tell Emma to retry the redirect", focusAgentId: null, agents })
       expect(first.receipt?.agentId).toBe("thread-emma")
-      expect(recorder.sent.at(-1)).toEqual({ threadId: "thread-emma", message: "Retry the SSO redirect", mode: "restart" })
+      // The agent gets what the user said, not the Host model's rewording, and the Host is not asked.
+      expect(recorder.sent).toEqual([{ threadId: "thread-emma", message: "retry the redirect", mode: "restart" }])
 
       recorder.hostReply = '{"action":"host_reply","agentId":null,"message":"","spoken":"Emma is on it."}'
       const second = yield* router.routeUtterance({ heardText: "What is everyone doing?", focusAgentId: null, agents })
       expect(second.narration.shortSpoken).toBe("Emma is on it.")
+      yield* router.routeUtterance({ heardText: "How is it going?", focusAgentId: null, agents })
       expect(recorder.launched.filter((t) => t === HOST_THREAD_TITLE)).toHaveLength(1)
       const hostSends = recorder.sent.filter((s) => s.message.includes("Never use tools"))
       expect(hostSends).toHaveLength(2)

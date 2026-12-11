@@ -139,6 +139,22 @@ export const statusBadge = (status: AgentStatus) => {
   }
 }
 
+/**
+ * The phase as the Live Activity widget reads it: lower case, with both
+ * speaking phases as `speaking` (it shows the token and checks `idle`).
+ */
+export const nativePhase = (phase: VoicePhase): string => {
+  switch (phase) {
+    case "HostSpeaking":
+    case "AgentSpeaking":
+      return "speaking"
+    case "HandsFree":
+      return "handsfree"
+    default:
+      return phase.toLowerCase()
+  }
+}
+
 export const phaseLabel = (phase: VoicePhase): string => {
   switch (phase) {
     case "Idle":

@@ -37,6 +37,15 @@ Requires macOS 14 or later.
 4. When asked, allow microphone access. If you dismissed the prompt, turn it on in
    **System Settings → Privacy & Security → Microphone**.
 
+The app asks for the microphone the first time you talk, not at launch. Closing its window keeps
+it running in the menu bar, so **Option-Space** (hold to talk) keeps working; reopen the window
+from the menu-bar icon, the Dock icon or **⌘O**, and quit with **⌘Q**. If another app already
+uses Option-Space, the hotkey is unavailable and the rest of the app works normally.
+
+The downloaded Mac app is signed ad hoc, which gives it no Keychain entitlement, so it saves the
+gateway URLs (and the tokens in them) in its preferences file in your home folder instead of the
+Keychain, without the password prompts an ad-hoc signed app would trigger after every update.
+
 ### Updating the Mac app
 
 Quit the app, then replace `/Applications/SpeakWithAgents.app` with the new download and repeat
@@ -53,7 +62,8 @@ Requires iOS 17 or later. Apple limits free Apple IDs as follows:
 
 - an installed app stops opening **7 days** after it was signed, until you refresh (re-sign) it;
 - at most 3 sideloaded apps can be active at once, and at most 10 app IDs can be registered per
-  7 days.
+  7 days. SpeakWithAgents needs **two** of those app IDs (the app and its Live Activity widget
+  extension), so it counts double toward the limit; refreshing the installed app reuses them.
 
 Use a secondary Apple ID if you prefer: the sideloading tools sign in to Apple with it.
 
@@ -92,6 +102,33 @@ AltStore works the same way with AltServer running on a computer on the same net
 
 The app talks to a SpeakWithAgents gateway running next to your T3 Code server. Until you
 connect one, it offers demo agents so you can try the interface.
+
+Before the steps below, sign the gateway in to T3 Code (next section) and start it with `serve`.
+
+### Sign the gateway in to T3 Code
+
+The gateway acts in T3 Code as an outside agent. Run this once, as the same user that runs T3 Code,
+on the machine where both run:
+
+```bash
+cd packages/gateway
+bun src/main.ts connect-t3            # add --access read-only or approval-required to limit it
+```
+
+It signs in to the T3 server at `T3_ORIGIN` (default `http://127.0.0.1:3773`), approving the
+sign-in with a one-time pairing code from the `t3` CLI (`T3_BIN`, default `t3` on your PATH), and
+writes the two credentials to `T3_MCP_TOKEN_FILE` and `T3_WS_BEARER_FILE` (readable only by you).
+T3's access list shows them as "SpeakWithAgents gateway". It prints only when they expire, about
+30 days out. While `serve` runs, the gateway checks daily and signs itself in again 7 days before
+either expires, at the access level you chose here, so you do not have to; `bun src/main.ts doctor`
+shows both expiry dates. Only `connect-t3` ever chooses an access level: credentials made any other
+way (or before this command existed) carry no recorded expiry or access level, so the gateway never
+renews them on its own. It leaves them as they are and warns at startup and daily until you run
+`connect-t3` once; `doctor` shows the same warning, and so does a missing credential file. For a
+second gateway on another T3 server, set `T3_ORIGIN` (and `T3_BASE_DIR` if that T3 keeps its data
+elsewhere) and different token file paths before running `connect-t3`.
+
+### Make the gateway reachable and pair the app
 
 1. Make the gateway reachable from your devices over HTTPS. With Tailscale, on the gateway
    machine:

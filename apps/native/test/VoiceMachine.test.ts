@@ -14,7 +14,7 @@ import { DEMO_AGENTS, VoiceEvent, VoiceSession } from "../src/machine/VoiceMachi
 import { AudioBridge } from "../src/services/AudioBridge.ts"
 import { FeedbackService } from "../src/services/FeedbackService.ts"
 import { GatewayClient } from "../src/services/GatewayClient.ts"
-import { GlobalHotkeyService } from "../src/services/GlobalHotkeyService.ts"
+import { GlobalHotkeyService, HotkeyEvent } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 
 const flush = Effect.gen(function*() {
@@ -47,15 +47,17 @@ const makeTestHarness = (mode: "live" | "demo") =>
   })
 
 describe("VoiceMachine", () => {
-  it.effect("hold-to-talk -> Listening (pressToTalkTick) -> release -> Thinking (thinkingPulse) -> Speaking -> Idle", () =>
+  it.effect("hold-to-talk -> Listening (pressToTalkTick) -> release -> Thinking (thinkingPulse) -> Speaking -> back to the waiting banner", () =>
     Effect.gen(function*() {
       const h = yield* makeTestHarness("demo")
 
       yield* Effect.gen(function*() {
         const session = yield* VoiceSession
 
+        // The demo seeds agents that are waiting: their banner shows from the start.
         const initial = yield* session.snapshot
-        expect(initial.phase).toBe("Idle")
+        expect(initial.phase).toBe("Waiting")
+        expect(initial.waitingBannerAgentId).toBe(AgentId.make("agent-george"))
         expect(initial.agents.length).toBe(DEMO_AGENTS.length)
 
         yield* session.send(VoiceEvent.PressedTalk)
@@ -78,10 +80,12 @@ describe("VoiceMachine", () => {
         yield* flush
         expect((yield* session.snapshot).phase).toBe("AgentSpeaking")
 
-        // Demo playback completes after 1500ms -> Idle
+        // Demo playback completes after 1500ms. George is still waiting in
+        // the demo, so his banner comes back instead of Idle.
         yield* TestClock.adjust("1500 millis")
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* session.snapshot).phase).toBe("Waiting")
+        expect((yield* session.snapshot).waitingBannerAgentId).toBe(AgentId.make("agent-george"))
       }).pipe(Effect.provide(h.sessionLayer))
     }))
 
@@ -246,7 +250,7 @@ describe("VoiceMachine", () => {
       }).pipe(Effect.provide(h.sessionLayer))
     }))
 
-  it.effect("silent-tap More sends RequestMore RPC without opening the microphone", () =>
+  it.effect("in demo, silent-tap More answers by itself: no microphone, no gateway call", () =>
     Effect.gen(function*() {
       const h = yield* makeTestHarness("demo")
 
@@ -260,12 +264,28 @@ describe("VoiceMachine", () => {
         yield* flush
 
         const snap = yield* session.snapshot
-        expect(snap.phase).toBe("Idle")
+        expect(snap.phase).toBe("Waiting")
         expect((yield* h.audio.state).captureStarted).toBe(0)
         expect(snap.transcript.length).toBe(beforeTranscript + 1)
+        expect(snap.caption).toContain("signed payloads")
 
-        const moreCalls = (yield* h.gateway.calls).filter((c) => c._tag === "RequestMore")
-        expect(moreCalls.length).toBe(1)
+        // The app's demo has no gateway: a call would only fail with "No gateway connected".
+        expect((yield* h.gateway.calls).filter((c) => c._tag === "RequestMore")).toEqual([])
+      }).pipe(Effect.provide(h.sessionLayer))
+    }))
+
+  it.effect("live, silent-tap More sends RequestMore without opening the microphone", () =>
+    Effect.gen(function*() {
+      const h = yield* makeTestHarness("live")
+      yield* Effect.gen(function*() {
+        const session = yield* VoiceSession
+        yield* session.send(VoiceEvent.RequestedMore({ agentId: AgentId.make("agent-george") }))
+        yield* flush
+        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* h.audio.state).captureStarted).toBe(0)
+        expect((yield* h.gateway.calls).filter((c) => c._tag === "RequestMore")).toEqual([
+          { _tag: "RequestMore", agentId: AgentId.make("agent-george") }
+        ])
       }).pipe(Effect.provide(h.sessionLayer))
     }))
 
@@ -315,19 +335,19 @@ describe("VoiceMachine", () => {
       yield* Effect.gen(function*() {
         const session = yield* VoiceSession
 
-        yield* h.hotkey.emit("down")
+        yield* h.hotkey.emit(HotkeyEvent.TalkDown)
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Listening")
 
-        yield* h.hotkey.emit("up")
+        yield* h.hotkey.emit(HotkeyEvent.TalkUp)
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Thinking")
 
-        yield* h.hotkey.emit("toggleHandsFree")
+        yield* h.hotkey.emit(HotkeyEvent.SetHandsFree(null))
         yield* flush
         expect((yield* session.snapshot).phase).toBe("HandsFree")
 
-        yield* h.hotkey.emit("toggleHandsFree")
+        yield* h.hotkey.emit(HotkeyEvent.SetHandsFree(null))
         yield* flush
         expect((yield* session.snapshot).phase).toBe("Idle")
       }).pipe(Effect.provide(h.sessionLayer))

@@ -18,6 +18,8 @@ open class SWAFeedbackBridge: NSObject {
 
   private var cueEngine: AVAudioEngine?
   private var cuePlayer: AVAudioPlayerNode?
+  /// Touched only on `synthQueue`, like the cue engine itself.
+  private var cueIdleToken: UInt64 = 0
 
   @objc
   public static func requiresMainQueueSetup() -> Bool {
@@ -192,11 +194,29 @@ open class SWAFeedbackBridge: NSObject {
 
   // MARK: - Playback & Trackpad Haptics
 
-  private func playSamples(_ samples: [Float]) {
-    guard !samples.isEmpty else { return }
+  private func playSamples(_ rawSamples: [Float]) {
+    guard !rawSamples.isEmpty else { return }
+    let count = rawSamples.count
+    // Short linear fade to exact silence at the end: the chimes are still ringing when their
+    // buffers end, and a hard cut there is an audible click.
+    var samples = rawSamples
+    let fadeLength = max(1, min(count, Int(sampleRate * 0.008)))
+    let fadeStart = count - fadeLength
+    for i in fadeStart..<count {
+      samples[i] *= Float(count - 1 - i) / Float(fadeLength)
+    }
+    // While the microphone is capturing, play through the voice engine: echo cancellation then
+    // removes the cue from what the microphone sends, so it cannot look like speech.
+    if SWAAudioBridge.playCueThroughVoiceEngine(samples, sampleRate: sampleRate) {
+      return
+    }
     do {
       if cueEngine == nil || cuePlayer == nil {
         let engine = AVAudioEngine()
+        // No output device (headless CI runner, Mac with no speakers): connecting to the mixer
+        // would raise an Objective-C exception on a 0 Hz output format. Skip the cue.
+        let hardwareOutput = engine.outputNode.outputFormat(forBus: 0)
+        guard hardwareOutput.sampleRate > 0, hardwareOutput.channelCount > 0 else { return }
         let player = AVAudioPlayerNode()
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: cueFormat)
@@ -209,20 +229,40 @@ open class SWAFeedbackBridge: NSObject {
       }
       guard let buffer = AVAudioPCMBuffer(
         pcmFormat: cueFormat,
-        frameCapacity: AVAudioFrameCount(samples.count)
+        frameCapacity: AVAudioFrameCount(count)
       ),
         let ptr = buffer.floatChannelData?[0]
       else { return }
-      buffer.frameLength = AVAudioFrameCount(samples.count)
-      for i in 0..<samples.count {
+      buffer.frameLength = AVAudioFrameCount(count)
+      for i in 0..<count {
         ptr[i] = samples[i]
       }
       player.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
-      if !player.isPlaying {
-        player.play()
-      }
+      // Always call play(): after the engine stopped (idle stop, or a configuration change when
+      // the voice engine switches devices or turns on voice processing) the node must be started
+      // again, and play() on a node that is already playing has no effect.
+      player.play()
+      scheduleCueIdleStop(after: Double(count) / sampleRate + 1.5)
     } catch {
-      // Cue playback is non-critical; ignore if output device is unavailable.
+      // Cue playback is non-critical. Drop the engine so the next cue builds a fresh one
+      // (needed after the media server resets, which invalidates every audio object).
+      NSLog("[SWAFeedback] cue playback unavailable: %@", error.localizedDescription)
+      cuePlayer?.stop()
+      cueEngine?.stop()
+      cuePlayer = nil
+      cueEngine = nil
+    }
+  }
+
+  /// Stops the cue engine shortly after the last cue, so it does not keep audio I/O running
+  /// (and, on iPhone, the audio session busy) between cues.
+  private func scheduleCueIdleStop(after delay: TimeInterval) {
+    cueIdleToken &+= 1
+    let token = cueIdleToken
+    synthQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+      guard let self, token == self.cueIdleToken else { return }
+      self.cuePlayer?.stop()
+      self.cueEngine?.stop()
     }
   }
 

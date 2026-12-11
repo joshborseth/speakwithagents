@@ -1,7 +1,8 @@
-import { Glass, Pressable, SFSymbol } from "@effect/ui-native/kit"
+import { Pressable, SFSymbol } from "@effect/ui-native/kit"
 import type * as Native from "@effect/ui-native/Native"
 import type { VoicePhase } from "@swa/protocol"
 import { Nocturne, talkButtonLabel } from "../theme/Nocturne.ts"
+import { GlassBackdrop } from "./GlassBackdrop.ts"
 
 export interface ControlDockProps<Msg> {
   readonly phase: VoicePhase
@@ -38,7 +39,7 @@ export const ControlDock = <Msg>(h: Native.H<Msg>, props: ControlDockProps<Msg>)
   return h.view
     .style({ alignItems: "center", zIndex: 10 })
     .children(
-      Glass(h, { props: { cornerRadius: 999, material: "hudWindow" } })
+      h.view
         .prop("testID", "control-dock")
         .style({
           flexDirection: "row",
@@ -48,9 +49,11 @@ export const ControlDock = <Msg>(h: Native.H<Msg>, props: ControlDockProps<Msg>)
           borderRadius: Nocturne.radii.pill,
           backgroundColor: Nocturne.colors.dock,
           borderWidth: 1,
-          borderColor: Nocturne.colors.hair
+          borderColor: Nocturne.colors.hair,
+          overflow: "hidden"
         })
         .children(
+          GlassBackdrop(h, "hudWindow"),
           Pressable(h, {
             onPress: props.onToggleHandsFree,
             props: {

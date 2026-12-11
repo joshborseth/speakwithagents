@@ -34,8 +34,6 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string></string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>SpeakWithAgents uses your microphone for real-time voice conversations with your coding agents.</string>
 	<key>NSSupportsLiveActivities</key>

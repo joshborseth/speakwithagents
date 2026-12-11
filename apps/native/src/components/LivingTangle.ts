@@ -14,12 +14,16 @@ export interface LivingTangleProps {
   readonly waiting: boolean
 }
 
-const SWALivingTangleView = Native.hostedView<LivingTangleProps>("SWALivingTangle")
+/** The props `SWALivingTangleView.registeredProps` lists; `phase` is the native token, not the `VoicePhase`. */
+type NativeTangleProps = Omit<LivingTangleProps, "phase"> & { readonly phase: string }
+
+const SWALivingTangleView = Native.hostedView<NativeTangleProps>("SWALivingTangle")
 
 /**
- * Nocturne Living Tangle native GPU/Metal/CoreAnimation hosted view.
- * Renders the dense writhing nerve-fiber creature that reacts to voice phase,
- * audio level, and per-agent MovementSignature.
+ * The Nocturne Living Tangle: a native hosted view (`SWALivingTangleView`)
+ * that draws with Core Graphics in `draw(_:)`. It renders the writhing
+ * nerve-fiber creature that reacts to voice phase, audio level and the
+ * speaking agent's MovementSignature.
  */
 export const LivingTangle = <Msg>(
   h: Native.H<Msg>,
@@ -31,7 +35,9 @@ export const LivingTangle = <Msg>(
     .prop("testID", "living-tangle")
     .prop("accessibilityLabel", `Living tangle ${props.phase}`)
     .props({
-      phase: props.phase,
+      // The Swift view switches on "listening", "thinking", "speaking", "handsfree", "waiting", "offline".
+      // The view tells Host from agent speech: `hostspeaking`, `agentspeaking`, `idle`, ...
+      phase: props.phase.toLowerCase(),
       colorHex: props.colorHex,
       accentHex: props.accentHex,
       level: props.level,

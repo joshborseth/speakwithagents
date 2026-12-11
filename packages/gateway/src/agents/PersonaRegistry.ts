@@ -1,18 +1,24 @@
 import { ALL_AGENT_PERSONAS, type Persona } from "@swa/protocol"
-import { Context, Effect, Layer, Semaphore } from "effect"
+import { Clock, Context, Effect, Layer, Semaphore } from "effect"
 import { GatewayStore, type PersonaAssignmentRow } from "../store/GatewayStore.ts"
+
+/** A name is never taken from a thread seen this recently, even if it is not listed right now. */
+export const PERSONA_PROTECT_MS = 30 * 60 * 1000
 
 /**
  * Pure persona assignment for one listing.
  *
  * - `threadIds` is the listing, in priority order (most relevant first). It must not be longer
  *   than `pool`; callers cap the listing at the pool size.
- * - A thread keeps its stored persona unless another thread in the same listing holds it with an
- *   older assignment; then it is reassigned.
- * - A new assignment prefers a persona nobody has ever held, then the one whose holders were seen
- *   least recently, and never one already used in this listing.
+ * - A name stays with whoever is currently shown under it: when two stored rows hold the same
+ *   persona, the most recently seen holder keeps it, and the other thread gets a fresh name.
+ * - A new name prefers a persona nobody holds, then one whose holder was seen least recently,
+ *   but never one whose holder was seen in the last `protectMs` (unless nothing else is left),
+ *   and never one already used in this listing. A thread that loses its name to another has its
+ *   row deleted, so it gets a fresh name when it returns.
  *
- * Returns the persona per thread plus the rows to persist (new, changed, or seen again).
+ * Returns the persona per thread, the rows to persist (new, changed, or seen again), the threads
+ * whose rows to delete, and the listed threads whose name changed.
  */
 export const assignPersonas = (args: {
   readonly threadIds: ReadonlyArray<string>
@@ -20,49 +26,73 @@ export const assignPersonas = (args: {
   readonly pool: ReadonlyArray<Persona>
   readonly nowMs: number
   readonly preferred?: (threadId: string) => string | undefined
-}): { readonly personas: ReadonlyMap<string, Persona>; readonly rows: ReadonlyArray<PersonaAssignmentRow> } => {
+  readonly protectMs?: number
+}): {
+  readonly personas: ReadonlyMap<string, Persona>
+  readonly rows: ReadonlyArray<PersonaAssignmentRow>
+  readonly deleted: ReadonlyArray<string>
+  readonly renamed: ReadonlyArray<string>
+} => {
   const { threadIds, existing, pool, nowMs } = args
+  const protectMs = args.protectMs ?? PERSONA_PROTECT_MS
   const poolById = new Map(pool.map((p) => [p.id, p]))
-  const byThread = new Map(existing.map((r) => [r.threadId, r]))
-  const ids = threadIds.slice(0, pool.length)
+  const byThread = new Map(existing.filter((r) => poolById.has(r.personaId)).map((r) => [r.threadId, r]))
+  const ids = [...new Set(threadIds)].slice(0, pool.length)
 
-  const claimed = new Map<string, string>() // personaId -> threadId
+  // The holder of each persona: the most recently seen row (then the most recent assignment).
+  const holder = new Map<string, PersonaAssignmentRow>()
+  for (const r of byThread.values()) {
+    const h = holder.get(r.personaId)
+    if (!h || r.lastSeenAtMs > h.lastSeenAtMs || (r.lastSeenAtMs === h.lastSeenAtMs && r.assignedAtMs > h.assignedAtMs)) {
+      holder.set(r.personaId, r)
+    }
+  }
+
+  const claimed = new Map<string, string>() // personaId -> threadId (this listing)
   const result = new Map<string, Persona>()
   const rows: Array<PersonaAssignmentRow> = []
+  const deleted = new Set<string>()
+  const renamed: Array<string> = []
 
-  // 1. Keep stored assignments; on a clash inside this listing the older assignment wins.
-  const keepers = ids
-    .map((id) => byThread.get(id))
-    .filter((r): r is PersonaAssignmentRow => r !== undefined && poolById.has(r.personaId))
-    .sort((a, b) => a.assignedAtMs - b.assignedAtMs)
-  for (const r of keepers) {
-    if (claimed.has(r.personaId)) continue
-    claimed.set(r.personaId, r.threadId)
-    result.set(r.threadId, poolById.get(r.personaId)!)
+  // 1. Listed threads that hold their stored persona keep it.
+  for (const id of ids) {
+    const r = byThread.get(id)
+    if (!r || holder.get(r.personaId)?.threadId !== id) continue
+    claimed.set(r.personaId, id)
+    result.set(id, poolById.get(r.personaId)!)
     rows.push({ ...r, lastSeenAtMs: nowMs })
   }
 
-  // 2. Assign the rest.
-  const lastSeenByPersona = new Map<string, number>()
-  for (const r of existing) {
-    lastSeenByPersona.set(r.personaId, Math.max(lastSeenByPersona.get(r.personaId) ?? 0, r.lastSeenAtMs))
+  // 2. Everyone else gets a fresh name.
+  const takeable = (p: Persona, allowRecent: boolean) => {
+    if (claimed.has(p.id)) return false
+    const h = holder.get(p.id)
+    if (!h || deleted.has(h.threadId)) return true
+    if (ids.includes(h.threadId) && result.has(h.threadId)) return false
+    return allowRecent || nowMs - h.lastSeenAtMs >= protectMs
   }
   for (const id of ids) {
     if (result.has(id)) continue
-    const free = pool.filter((p) => !claimed.has(p.id))
     const preferredId = args.preferred?.(id)
-    const pick =
-      (preferredId ? free.find((p) => p.id === preferredId) : undefined) ??
-      free.find((p) => !lastSeenByPersona.has(p.id)) ??
-      [...free].sort((a, b) => (lastSeenByPersona.get(a.id) ?? 0) - (lastSeenByPersona.get(b.id) ?? 0))[0]
+    const choose = (allowRecent: boolean) => {
+      const free = pool.filter((p) => takeable(p, allowRecent))
+      return (preferredId ? free.find((p) => p.id === preferredId && !holder.has(p.id)) : undefined) ??
+        free.find((p) => !holder.has(p.id) || deleted.has(holder.get(p.id)!.threadId)) ??
+        [...free].sort((a, b) => (holder.get(a.id)?.lastSeenAtMs ?? 0) - (holder.get(b.id)?.lastSeenAtMs ?? 0))[0]
+    }
+    const pick = choose(false) ?? choose(true)
     if (!pick) break
+    const previousHolder = holder.get(pick.id)
+    if (previousHolder && previousHolder.threadId !== id) deleted.add(previousHolder.threadId)
+    if (byThread.has(id) && byThread.get(id)!.personaId !== pick.id) renamed.push(id)
     claimed.set(pick.id, id)
     result.set(id, pick)
-    lastSeenByPersona.set(pick.id, nowMs)
+    deleted.delete(id)
     rows.push({ threadId: id, personaId: pick.id, assignedAtMs: nowMs, lastSeenAtMs: nowMs })
   }
-
-  return { personas: result, rows }
+  // A listed thread's own row is replaced (upsert), not deleted.
+  for (const id of ids) deleted.delete(id)
+  return { personas: result, rows, deleted: [...deleted], renamed }
 }
 
 /** Demo threads are named after their persona ("thread-george"); keep that mapping. */
@@ -75,6 +105,10 @@ export class PersonaRegistry extends Context.Service<PersonaRegistry, {
   readonly poolSize: number
   /** Personas for one listing: unique within it and stable across restarts. */
   readonly assign: (threadIds: ReadonlyArray<string>) => Effect.Effect<ReadonlyMap<string, Persona>>
+  /** Like `assign`, and also which listed threads changed name (the app must be told). */
+  readonly assignReporting: (
+    threadIds: ReadonlyArray<string>
+  ) => Effect.Effect<{ readonly personas: ReadonlyMap<string, Persona>; readonly renamed: ReadonlyArray<string> }>
 }>()("swa/PersonaRegistry") {}
 
 export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewayStore> = Layer.effect(
@@ -82,23 +116,28 @@ export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewaySto
   Effect.gen(function*() {
     const store = yield* GatewayStore
     const lock = yield* Semaphore.make(1)
+    const assignReporting = (threadIds: ReadonlyArray<string>) =>
+      lock.withPermits(1)(
+        Effect.gen(function*() {
+          // Load, assign and save under one lock, so concurrent listings never hand out the
+          // same persona twice or overwrite each other's rows.
+          const existing = yield* store.loadPersonaAssignments()
+          const { personas, rows, deleted, renamed } = assignPersonas({
+            threadIds,
+            existing,
+            pool: ALL_AGENT_PERSONAS,
+            nowMs: yield* Clock.currentTimeMillis,
+            preferred: demoPreference
+          })
+          yield* store.deletePersonaAssignments(deleted)
+          yield* store.savePersonaAssignments(rows)
+          return { personas, renamed }
+        })
+      )
     return {
       poolSize: ALL_AGENT_PERSONAS.length,
-      assign: (threadIds) =>
-        lock.withPermits(1)(
-          Effect.gen(function*() {
-            const existing = yield* store.loadPersonaAssignments()
-            const { personas, rows } = assignPersonas({
-              threadIds,
-              existing,
-              pool: ALL_AGENT_PERSONAS,
-              nowMs: Date.now(),
-              preferred: demoPreference
-            })
-            yield* store.savePersonaAssignments(rows)
-            return personas
-          })
-        )
+      assignReporting,
+      assign: (threadIds) => Effect.map(assignReporting(threadIds), (r) => r.personas)
     }
   })
 )

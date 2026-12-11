@@ -1,6 +1,8 @@
 import * as Native from "@effect/ui-native/Native"
 import type { Environment, VoicePhase } from "@swa/protocol"
-import { Context, Effect, Layer, Ref } from "effect"
+import { Context, Effect, Equal, Layer, Ref } from "effect"
+import { nativePhase } from "../theme/Nocturne.ts"
+import { callVoid } from "./NativeModule.ts"
 
 export interface LiveActivityPayload {
   readonly phase: VoicePhase
@@ -18,8 +20,24 @@ export interface LiveActivityFakeHandle {
   readonly clear: Effect.Effect<void>
 }
 
+/** What `SWALiveActivity.sync` reads: a lower-case phase (`idle`, `speaking`, ...) and the speaker as `speakerName`. */
+export const toNativeLiveActivity = (payload: LiveActivityPayload) => ({
+  phase: nativePhase(payload.phase),
+  speakerName: payload.speakerName,
+  agentName: payload.speakerName,
+  threadTitle: payload.threadTitle,
+  caption: payload.waitingAgentName !== null && payload.phase === "Waiting"
+    ? `${payload.waitingAgentName} needs you`
+    : payload.threadTitle,
+  environment: payload.environment,
+  colorHex: payload.colorHex,
+  waitingCount: payload.waitingCount,
+  waitingAgentName: payload.waitingAgentName
+})
+
 /**
  * iOS Dynamic Island + Lock Screen Live Activity bridge wrapping Swift `SWALiveActivity`.
+ * Only a changed payload reaches native: ActivityKit rate-limits updates.
  */
 export class LiveActivityService extends Context.Service<LiveActivityService, {
   readonly sync: (payload: LiveActivityPayload) => Effect.Effect<void>
@@ -45,11 +63,16 @@ export class LiveActivityService extends Context.Service<LiveActivityService, {
     LiveActivityService,
     Effect.gen(function*() {
       const device = yield* Native.Device
+      const last = yield* Ref.make<LiveActivityPayload | null>(null)
       return {
         sync: (payload) =>
-          Effect.sync(() => {
-            device.module("SWALiveActivity")?.sync?.(payload)
-          })
+          Ref.getAndSet(last, payload).pipe(
+            Effect.flatMap((previous) =>
+              previous !== null && Equal.equals(previous, payload)
+                ? Effect.void
+                : callVoid(device, "SWALiveActivity", "sync", [toNativeLiveActivity(payload)])
+            )
+          )
       }
     })
   )

@@ -1,6 +1,7 @@
+import type { ModelId } from "@kitlangton/hex"
 import * as Hex from "@kitlangton/hex/effect"
 import { SpeechError, SttResult } from "@swa/protocol"
-import { Context, Effect, Layer, Semaphore } from "effect"
+import { Context, Effect, Layer, ScopedRef, Semaphore } from "effect"
 
 /**
  * Wraps raw 16-bit signed little-endian mono PCM bytes in a 44-byte RIFF/WAV header
@@ -47,58 +48,64 @@ export class Stt extends Context.Service<Stt, {
 
 export interface HexSttOptions {
   readonly hexBin: string
-  readonly model: string
+  readonly model: ModelId
   readonly language: string
 }
 
+const sttError = (reason: string) => new SpeechError({ stage: "stt", reason })
+
 /**
- * Embedded Hex STT via @kitlangton/hex/effect (`hex service --embedded`).
- * Scope owns the native Hex helper lifecycle and keeps the model warm in memory.
+ * Embedded Hex STT via @kitlangton/hex/effect (`hex service --embedded`), one request at a time.
+ * The Hex helper process is a scoped resource held in a `ScopedRef`: if it exits (it crashed,
+ * or an interrupted request closed it), the next request starts a fresh one and retries once.
+ * A transcription runs uninterruptibly, because Hex closes the transcriber when an in-flight
+ * request is cancelled and restarting reloads the model.
  */
 export const HexSttLive = (options: HexSttOptions): Layer.Layer<Stt, SpeechError> =>
   Layer.effect(
     Stt,
     Effect.gen(function*() {
-      const transcriber = yield* Hex.create({
+      // Model download/verify/load progress arrives through a plain callback: log it with the
+      // layer's services (logger, tracer).
+      const runLog = Effect.runForkWith(yield* Effect.context<never>())
+      const start = Hex.create({
         command: [options.hexBin, "service", "--embedded"],
-        model: options.model as Hex.TranscriberOptions["model"],
+        model: options.model,
         language: options.language,
-        onProgress: (p: unknown) => {
-          console.log(`[hex-stt] ${JSON.stringify(p)}`)
-        }
+        onProgress: (progress) => void runLog(Effect.logInfo(`[stt] Hex model ${progress.type}`, progress))
       }).pipe(
-        Effect.mapError((cause) =>
-          new SpeechError({
-            stage: "stt",
-            reason: `Failed to start embedded Hex (${options.hexBin}): ${String(cause)}`
-          })
-        )
+        Effect.tap((t) =>
+          Effect.logInfo(`[stt] embedded Hex ready (model=${options.model}, lang=${options.language}, pid=${t.pid})`)
+        ),
+        Effect.mapError((e) => sttError(`Failed to start embedded Hex (${options.hexBin}): ${e.message}`)),
+        Effect.withSpan("Stt.hex.start")
       )
+      const transcriber = yield* ScopedRef.fromAcquire(start)
+      const lock = yield* Semaphore.make(1)
 
-      const semaphore = yield* Semaphore.make(1)
-      yield* Effect.logInfo(
-        `[stt] Embedded Hex ready (model=${options.model}, lang=${options.language}, pid=${transcriber.pid})`
-      )
+      const transcribeOnce = (wav: Uint8Array) =>
+        ScopedRef.get(transcriber).pipe(Effect.flatMap((t) => Effect.uninterruptible(t.transcribe(wav))))
 
-      return {
+      return Stt.of({
         provider: `hex:${options.model}`,
         transcribePcm16: (pcm16, sampleRate) =>
-          semaphore.withPermits(1)(
+          lock.withPermits(1)(
             Effect.gen(function*() {
               const wav = pcm16ToWav(pcm16, sampleRate, 1)
-              const result = yield* transcriber.transcribe(wav).pipe(
-                Effect.mapError((cause) =>
-                  new SpeechError({ stage: "stt", reason: `Hex transcribe failed: ${String(cause)}` })
-                )
+              const result = yield* transcribeOnce(wav).pipe(
+                Effect.catchTag("Hex.StartupError", (e) =>
+                  Effect.logWarning(`[stt] Hex helper is gone (${e.code}); restarting it`).pipe(
+                    Effect.andThen(ScopedRef.set(transcriber, start)),
+                    Effect.andThen(transcribeOnce(wav))
+                  )
+                ),
+                Effect.mapError((e) => (e._tag === "SpeechError" ? e : sttError(`Hex transcribe failed: ${e.message}`)))
               )
-              return new SttResult({
-                text: result.transcript.trim(),
-                partial: false,
-                durationMs: result.durationMs
-              })
-            }).pipe(Effect.withSpan("stt.hex.transcribe"))
-          )
-      }
+              yield* Effect.annotateCurrentSpan({ "stt.durationMs": result.durationMs })
+              return new SttResult({ text: result.transcript.trim(), partial: false, durationMs: result.durationMs })
+            })
+          ).pipe(Effect.withSpan("Stt.hex.transcribe", { attributes: { pcmBytes: pcm16.byteLength, sampleRate } }))
+      })
     })
   )
 
@@ -110,11 +117,7 @@ export const FakeSttLive = (
   Layer.succeed(Stt, {
     provider: "fake-hex",
     transcribePcm16: (pcm16, sampleRate) =>
-      Effect.succeed(
-        new SttResult({
-          text: resolver(pcm16, sampleRate),
-          partial: false,
-          durationMs: 42
-        })
-      ).pipe(Effect.withSpan("stt.fake.transcribe"))
+      Effect.succeed(new SttResult({ text: resolver(pcm16, sampleRate), partial: false, durationMs: 42 })).pipe(
+        Effect.withSpan("Stt.fake.transcribe")
+      )
   })

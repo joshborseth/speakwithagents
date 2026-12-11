@@ -69,7 +69,13 @@ export class Agent extends Schema.Class<Agent>("swa/Agent")({
   status: AgentStatus,
   pending: Schema.NullOr(PendingQuestion),
   hasMoreDetail: Schema.Boolean,
-  updatedAtMs: Schema.Number
+  updatedAtMs: Schema.Number,
+  /**
+   * Spoken text of a reply or question this agent has not been heard on yet (a pending
+   * delivery the gateway keeps durably, across restarts). `HearWaiting` plays exactly this.
+   * Absent when nothing is waiting to be heard, and always absent from older gateways.
+   */
+  unheardSummary: Schema.optionalKey(Schema.String)
 }) {}
 
 /**
@@ -139,7 +145,12 @@ export const GatewayEvent = Schema.Union([
   }),
   Schema.TaggedStruct("HostThinking", {
     heardText: Schema.String,
-    targetHint: Schema.NullOr(Schema.String)
+    targetHint: Schema.NullOr(Schema.String),
+    /**
+     * The `id` of the `UserSaid` event-log entry for this same utterance, so a client can
+     * de-duplicate the live "you said" line against its logged copy. Older gateways omit it.
+     */
+    userSaidId: Schema.optionalKey(Schema.String)
   }),
   Schema.TaggedStruct("UtteranceStarted", {
     utteranceId: Schema.String,

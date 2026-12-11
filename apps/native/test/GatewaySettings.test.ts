@@ -10,7 +10,7 @@ import { FeedbackService } from "../src/services/FeedbackService.ts"
 import { GatewayClient } from "../src/services/GatewayClient.ts"
 import { GatewaySettings } from "../src/services/GatewaySettings.ts"
 import { GatewaySettingsStore, Pasteboard } from "../src/services/GatewaySettingsStore.ts"
-import { GlobalHotkeyService } from "../src/services/GlobalHotkeyService.ts"
+import { GlobalHotkeyService, HotkeyEvent } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 import { EMPTY_GATEWAY_URLS, type GatewayUrls } from "../src/settings/gatewayUrl.ts"
 
@@ -24,14 +24,18 @@ const flush = Effect.gen(function*() {
 })
 
 /** The real settings, session and app wiring over fake native services and a fake gateway. */
-const makeEnv = (options: { readonly stored?: GatewayUrls; readonly clipboard?: string | null } = {}) =>
+const makeEnv = (
+  options: { readonly stored?: GatewayUrls; readonly clipboard?: string | null; readonly demo?: boolean } = {}
+) =>
   Effect.gen(function*() {
     const audio = yield* AudioBridge.makeFake()
     const feedback = yield* FeedbackService.makeFake()
     const liveActivity = yield* LiveActivityService.makeFake()
     const hotkey = yield* GlobalHotkeyService.makeFake()
     const gateway = yield* GatewayClient.makeFake()
-    const store = yield* GatewaySettingsStore.makeFake(options.stored ?? EMPTY_GATEWAY_URLS)
+    const store = yield* GatewaySettingsStore.makeFake(options.stored ?? EMPTY_GATEWAY_URLS, {
+      demo: options.demo
+    })
     const pasteboard = yield* Pasteboard.makeFake(options.clipboard ?? null)
 
     const platform = Layer.mergeAll(
@@ -51,7 +55,40 @@ const makeEnv = (options: { readonly stored?: GatewayUrls; readonly clipboard?: 
     return { audio, gateway, store, pasteboard, hotkey, services }
   })
 
+/**
+ * TestHost goes beneath the app's services so their fibers run on its
+ * scheduler and `settle` waits for them; merged beside it they ran on the
+ * default scheduler and `settle` could return before the saved settings loaded.
+ */
+const underTestHost = <A, E, R>(services: Layer.Layer<A, E, R>) =>
+  services.pipe(Layer.provideMerge(Layer.merge(TestHost.layer(), TestDevice.layer("ios"))))
+
 describe("GatewaySettings service", () => {
+  it.effect("the -swa.demo launch flag starts straight in demo when nothing is saved", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ demo: true })
+      yield* Effect.gen(function*() {
+        const settings = yield* GatewaySettings
+        const session = yield* VoiceSession
+        yield* flush
+        expect((yield* settings.current).mode).toBe("demo")
+        expect(yield* session.mode).toBe("demo")
+        expect((yield* session.snapshot).agents.length).toBe(DEMO_AGENTS.length)
+        expect(yield* env.gateway.configs).toEqual([{}])
+      }).pipe(Effect.provide(env.services))
+    }))
+
+  it.effect("the demo flag does not override a saved gateway", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ demo: true, stored: { personalUrl: PERSONAL, workUrl: null } })
+      yield* Effect.gen(function*() {
+        const settings = yield* GatewaySettings
+        yield* flush
+        expect((yield* settings.current).mode).toBe("live")
+        expect((yield* env.gateway.configs).at(-1)).toEqual({ personalUrl: PERSONAL, workUrl: null })
+      }).pipe(Effect.provide(env.services))
+    }))
+
   it.effect("launches unconfigured with nothing saved, then save -> live -> connected", () =>
     Effect.gen(function*() {
       const env = yield* makeEnv()
@@ -129,8 +166,9 @@ describe("GatewaySettings service", () => {
         expect((yield* settings.current).mode).toBe("demo")
         expect((yield* env.gateway.configs).at(-1)).toEqual({})
         expect(yield* session.mode).toBe("demo")
+        // Its seeded waiting agents show their banner at once.
         const demo = yield* session.snapshot
-        expect(demo.phase).toBe("Idle")
+        expect(demo.phase).toBe("Waiting")
         expect(demo.agents.length).toBe(DEMO_AGENTS.length)
         // Demo keeps the saved URLs for the next launch.
         expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
@@ -138,7 +176,7 @@ describe("GatewaySettings service", () => {
         // A gateway status change never knocks the demo session offline.
         yield* env.gateway.setConnected({ personalConnected: false, workConnected: false })
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* session.snapshot).phase).toBe("Waiting")
 
         yield* settings.clear
         yield* flush
@@ -190,7 +228,7 @@ describe("Gateway settings screen (Play)", () => {
         yield* play.fire(Locator.testId("settings-close"), "press")
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 
@@ -267,7 +305,7 @@ describe("Gateway settings screen (Play)", () => {
         yield* play.expect(Locator.testId("settings-first-run")).toExist()
         expect(yield* env.store.stored).toEqual(EMPTY_GATEWAY_URLS)
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 
@@ -292,11 +330,11 @@ describe("Gateway settings screen (Play)", () => {
         yield* play.fire(Locator.testId("settings-close"), "press")
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
 
-        yield* env.hotkey.emit("openSettings")
+        yield* env.hotkey.emit(HotkeyEvent.OpenSettings)
         yield* TestClock.adjust("1 millis")
         yield* play.expect(Locator.testId("settings-screen")).toExist()
       }).pipe(
-        Effect.provide(Layer.mergeAll(TestHost.layer(), TestDevice.layer("ios"), env.services))
+        Effect.provide(underTestHost(env.services))
       )
     }))
 })

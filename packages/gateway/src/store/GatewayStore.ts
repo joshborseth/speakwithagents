@@ -17,6 +17,8 @@ export class GatewayStore extends Context.Service<GatewayStore, {
   readonly setKv: (key: string, value: string) => Effect.Effect<void>
   readonly loadPersonaAssignments: () => Effect.Effect<ReadonlyArray<PersonaAssignmentRow>>
   readonly savePersonaAssignments: (rows: ReadonlyArray<PersonaAssignmentRow>) => Effect.Effect<void>
+  /** Forgets the persona rows of threads that lost their name. */
+  readonly deletePersonaAssignments: (threadIds: ReadonlyArray<string>) => Effect.Effect<void>
 }>()("swa/GatewayStore") {}
 
 export const SqlGatewayStoreLive: Layer.Layer<GatewayStore, never, SqlClient.SqlClient> = Layer.effect(
@@ -59,6 +61,14 @@ export const SqlGatewayStoreLive: Layer.Layer<GatewayStore, never, SqlClient.Sql
                       last_seen_at_ms = excluded.last_seen_at_ms`,
               { discard: true }
             )
+          ).pipe(Effect.orDie),
+      deletePersonaAssignments: (threadIds) =>
+        threadIds.length === 0
+          ? Effect.void
+          : sql.withTransaction(
+            Effect.forEach(threadIds, (id) => sql`DELETE FROM swa_persona_assignment WHERE thread_id = ${id}`, {
+              discard: true
+            })
           ).pipe(Effect.orDie)
     }
   })
@@ -78,6 +88,12 @@ export const MemoryGatewayStoreLive: Layer.Layer<GatewayStore> = Layer.effect(
         Ref.update(personas, (m) => {
           const next = new Map(m)
           for (const r of rows) next.set(r.threadId, r)
+          return next
+        }),
+      deletePersonaAssignments: (threadIds) =>
+        Ref.update(personas, (m) => {
+          const next = new Map(m)
+          for (const id of threadIds) next.delete(id)
           return next
         })
     }

@@ -85,7 +85,24 @@ describe("gateway URL validation", () => {
           cause: { message: `Expected HTTP 101 response but was '401 Unauthorized' for wss://h/rpc?token=${TOKEN}` }
         }
       })
-    ).toBe("Expected HTTP 101 response but was '401 Unauthorized' for wss://h/rpc?token=••••••")
+    ).toBe("Token refused. Paste the pairing URL again")
+    // React Native's WebSocket error event has no message; the close reason carries SocketRocket's text.
+    expect(
+      describeGatewayError(
+        { reason: { _tag: "SocketOpenError", kind: "Unknown", cause: { type: "error" } } },
+        "Received bad response code from server: 401."
+      )
+    ).toBe("Token refused. Paste the pairing URL again")
+    expect(
+      describeGatewayError({
+        reason: { _tag: "SocketOpenError", kind: "Unknown", cause: { message: "Could not connect to the server." } }
+      })
+    ).toBe("Gateway isn't running or can't be reached")
+    expect(
+      describeGatewayError({
+        reason: { _tag: "SocketOpenError", kind: "Unknown", cause: { message: `Unexpected error for wss://h/rpc?token=${TOKEN}` } }
+      })
+    ).not.toContain(TOKEN)
     expect(describeGatewayError({ reason: { _tag: "SocketCloseError", code: 1006 } })).toBe("Connection dropped")
     expect(describeGatewayError({ reason: { _tag: "SocketCloseError", code: 4401, closeReason: "bad token" } })).toBe(
       "Closed by gateway (4401: bad token)"

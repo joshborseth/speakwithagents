@@ -1,6 +1,7 @@
 import * as Native from "@effect/ui-native/Native"
 import type { Environment } from "@swa/protocol"
 import { Context, Effect, Layer, Ref } from "effect"
+import { callVoid } from "./NativeModule.ts"
 
 export type FeedbackCue =
   | { readonly _tag: "PressToTalkTick" }
@@ -14,6 +15,8 @@ export interface FeedbackFakeHandle {
   readonly cues: Effect.Effect<ReadonlyArray<FeedbackCue>>
   readonly clear: Effect.Effect<void>
 }
+
+const MODULE = "SWAHapticsAndSound"
 
 /**
  * Tactile haptic + micro-sound choreography wrapping Swift `SWAHapticsAndSound`.
@@ -55,25 +58,12 @@ export class FeedbackService extends Context.Service<FeedbackService, {
     FeedbackService,
     Effect.gen(function*() {
       const device = yield* Native.Device
-      const getModule = () => device.module("SWAHapticsAndSound")
-
       return {
-        pressToTalkTick: Effect.sync(() => {
-          getModule()?.pressToTalkTick?.()
-        }),
-        bargeInSnap: Effect.sync(() => {
-          getModule()?.bargeInSnap?.()
-        }),
-        waitingChime: (env) =>
-          Effect.sync(() => {
-            getModule()?.waitingChime?.(env)
-          }),
-        thinkingPulse: Effect.sync(() => {
-          getModule()?.thinkingPulse?.()
-        }),
-        actionConfirmTick: Effect.sync(() => {
-          getModule()?.actionConfirmTick?.()
-        })
+        pressToTalkTick: callVoid(device, MODULE, "pressToTalkTick"),
+        bargeInSnap: callVoid(device, MODULE, "bargeInSnap"),
+        waitingChime: (env) => callVoid(device, MODULE, "waitingChime", [env]),
+        thinkingPulse: callVoid(device, MODULE, "thinkingPulse"),
+        actionConfirmTick: callVoid(device, MODULE, "actionConfirmTick")
       }
     })
   )

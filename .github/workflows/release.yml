@@ -1,6 +1,8 @@
 name: Nightly Release
 
 # Builds the iOS .ipa and the macOS .zip and publishes them to a rolling prerelease.
+# Publishing needs the whole build workflow to pass, including the iOS simulator and macOS
+# launch smoke tests, so a build that crashes or renders nothing at launch is never released.
 #   push to main             -> release tag `nightly`
 #   manual run on main       -> release tag `nightly`
 #   manual run on a branch   -> release tag `nightly-<branch>` (for testing a branch build)
@@ -41,9 +43,11 @@ jobs:
       GH_REPO: ${{ github.repository }}
 
     steps:
+      # Only the two release artifacts; the launch-smoke-* artifacts stay on the run.
       - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: SpeakWithAgents-*
           path: dist
           merge-multiple: true
 

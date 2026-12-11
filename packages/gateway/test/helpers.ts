@@ -1,18 +1,26 @@
-import { type AgentId, type Environment } from "@swa/protocol"
-import { Effect, Layer, Ref } from "effect"
+import { type AgentId, type Environment, type GatewayEvent } from "@swa/protocol"
+import { Effect, Layer, Ref, Stream } from "effect"
 import { PersonaRegistry, PersonaRegistryLive } from "../src/agents/PersonaRegistry.ts"
 import { toAgentView } from "../src/agents/AgentView.ts"
-import type { GatewaySettings } from "../src/config/GatewayConfig.ts"
+import { DeliveriesLive } from "../src/cluster/ClusterLayer.ts"
+import { GatewayConfig, type GatewaySettings } from "../src/config/GatewayConfig.ts"
+import { type SpeechEntry, SpeechJournal } from "../src/eventlog/SpeechJournal.ts"
+import { GatewayHub, GatewayHubLive } from "../src/rpc/GatewayHub.ts"
+import { FakeSttLive, type Stt } from "../src/speech/Stt.ts"
+import { FakeTtsLive, type Tts } from "../src/speech/Tts.ts"
 import { MemoryGatewayStoreLive } from "../src/store/GatewayStore.ts"
 import { HOST_THREAD_TITLE, HostRouterLive, type HostRouterOptions } from "../src/t3/HostRouter.ts"
 import { FakeT3ClientLayer, T3Client } from "../src/t3/T3Client.ts"
+import { NodeSqliteLive } from "./NodeSqlite.ts"
 
 export const testSettings: GatewaySettings = {
   environment: "work",
   port: 8788,
+  bindHost: "127.0.0.1",
   dbPath: ":memory:",
   trace: "off",
   otlpEndpoint: "http://127.0.0.1:4318/v1/traces",
+  serialization: "ndjson",
   t3Origin: "http://127.0.0.1:3773",
   t3McpTokenFile: "/nonexistent",
   t3WsBearerFile: "/nonexistent",
@@ -114,4 +122,77 @@ export const agentsFor = (environment: Environment) =>
     const threads = yield* t3.listThreads()
     const personas = yield* registry.assign(threads.map((t) => t.threadId))
     return threads.map((t) => toAgentView(t, environment, personas.get(t.threadId)!))
+  })
+
+/** Collects what the hub writes to the speech log. */
+export class JournalRecorder {
+  readonly entries: Array<SpeechEntry> = []
+  readonly layer = Layer.succeed(SpeechJournal, {
+    record: (entry) => Effect.sync(() => void this.entries.push(entry))
+  })
+  of = <E extends SpeechEntry["event"]>(event: E) =>
+    this.entries.filter((e): e is Extract<SpeechEntry, { event: E }> => e.event === event)
+}
+
+export interface HubLayerOptions {
+  readonly transcript?: string
+  /** Scripted Host replies; without it the router runs its demo fallback. */
+  readonly recorder?: Recorder
+  readonly journal?: JournalRecorder
+  /** SQLite file for the cluster (deliveries); in memory by default. */
+  readonly db?: string
+  readonly hearTimeoutSeconds?: number
+  readonly settings?: Partial<GatewaySettings>
+  readonly stt?: Layer.Layer<Stt>
+  readonly tts?: Layer.Layer<Tts>
+  /** A T3 client to use instead of the plain fake (ignored when `recorder` is given). */
+  readonly t3?: Layer.Layer<T3Client>
+}
+
+/**
+ * The real hub with fake STT/TTS/T3 and the real durable deliveries (cluster + workflow) on a
+ * Node SQLite database. Cluster timers run on the clock, so use `it.live` (or drive TestClock).
+ */
+export const hubLayer = (options: HubLayerOptions = {}) => {
+  const settings = { ...testSettings, ...options.settings }
+  return GatewayHubLive.pipe(
+    Layer.provideMerge(
+      routerLayer(
+        hostOptions({ demoMode: options.recorder === undefined }),
+        options.recorder ? recordingT3Layer(options.recorder) : options.t3
+      )
+    ),
+    Layer.provideMerge(options.stt ?? FakeSttLive(() => options.transcript ?? "What's George up to?")),
+    Layer.provideMerge(options.tts ?? FakeTtsLive),
+    Layer.provideMerge(
+      DeliveriesLive(options.hearTimeoutSeconds ?? settings.hearTimeoutSeconds).pipe(
+        Layer.provide(NodeSqliteLive(options.db ?? ":memory:"))
+      )
+    ),
+    Layer.provideMerge((options.journal ?? new JournalRecorder()).layer),
+    Layer.provideMerge(GatewayConfig.layer(settings))
+  )
+}
+
+/** Forks a listener that collects hub events until `stop` matches one (inclusive). */
+export const collectUntil = (
+  hub: GatewayHub["Service"],
+  stop: (e: GatewayEvent) => boolean,
+  into: Array<GatewayEvent>
+) =>
+  Effect.forkScoped(
+    hub.events.pipe(
+      Stream.takeUntil(stop),
+      Stream.runForEach((e) => Effect.sync(() => void into.push(e)))
+    )
+  )
+
+/** Polls (on the real clock) until `check` holds, failing after `timeoutMs`. */
+export const eventually = <E, R>(check: Effect.Effect<boolean, E, R>, timeoutMs = 5_000) =>
+  Effect.gen(function*() {
+    const deadline = Date.now() + timeoutMs
+    while (!(yield* check)) {
+      if (Date.now() > deadline) return yield* Effect.die(new Error("condition not met in time"))
+      yield* Effect.sleep("10 millis")
+    }
   })
