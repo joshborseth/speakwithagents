@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest"
 import { AgentId, ALL_AGENT_PERSONAS, AudioChunk, type GatewayEvent, SessionId, SttResult } from "@swa/protocol"
 import { Deferred, Effect, Exit, Fiber, Layer, Redacted, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import { HttpRouter, HttpServerResponse } from "effect/http"
 import { assignPersonas } from "../src/agents/PersonaRegistry.ts"
 import { selectAgentThreads } from "../src/agents/AgentView.ts"
@@ -10,7 +11,7 @@ import { GatewayStore } from "../src/store/GatewayStore.ts"
 import { GatewayHub } from "../src/rpc/GatewayHub.ts"
 import { pcm16ToWav, Stt } from "../src/speech/Stt.ts"
 import { Tts } from "../src/speech/Tts.ts"
-import type { T3ThreadSummary } from "../src/t3/T3Client.ts"
+import { T3Client, type T3ThreadSummary } from "../src/t3/T3Client.ts"
 import { collectUntil, eventually, hubLayer, JournalRecorder, Recorder } from "./helpers.ts"
 
 const makeTestLayer = (transcript = "What's George up to?", recorder?: Recorder, journal?: JournalRecorder) =>
@@ -305,6 +306,44 @@ describe("GatewayHub stopped runs", () => {
 })
 
 describe("GatewayHub barge-in", () => {
+  /** TTS that plays until interrupted and then takes 300 ms (TestClock) to stop. */
+  const slowStopTts = Layer.succeed(Tts, {
+    provider: "slow-stop",
+    synthesize: () =>
+      Stream.concat(
+        Stream.succeed(new AudioChunk({ seq: 0, pcm16: new Uint8Array(4), sampleRate: 24_000, final: false })),
+        Stream.never
+      ).pipe(Stream.ensuring(Effect.sleep("300 millis")))
+  })
+  const realPause = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout(r, ms)))
+
+  it.effect("a reply waiting for the previous line to stop never starts once the user opens the mic", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const t3 = yield* T3Client
+      const events: Array<GatewayEvent> = []
+      yield* recordAll(hub, events)
+      const michael = AgentId.make("thread-michael")
+
+      // The Host's "sent" line is playing; the awaited reply arrives and must first stop it.
+      yield* hub.handleSpokenText({ text: "Check the retry headers", focusAgentId: michael })
+      const runId = (yield* t3.getThread(michael)).latestRunId ?? ""
+      yield* Effect.forkChild(hub.handleMilestone({ _tag: "RunSettled", threadId: michael, runId, outcome: "completed" }))
+      yield* realPause(50) // the reply is now waiting for the Host line's 300 ms stop
+
+      // The user presses talk while it waits.
+      const opened = events.length
+      yield* Effect.forkChild(hub.openMic({ sessionId: SessionId.make("s1"), focusAgentId: null, handsFree: false }))
+      yield* realPause(20)
+      yield* TestClock.adjust("300 millis") // the Host line finishes stopping
+      yield* realPause(100)
+
+      const after = events.slice(opened)
+      expect(after.some((e) => e._tag === "UtteranceEnded")).toBe(true)
+      expect(after.filter((e) => e._tag === "UtteranceStarted")).toEqual([])
+      expect(after.some((e) => e._tag === "UtteranceAudio")).toBe(false)
+    }).pipe(Effect.scoped, Effect.provide(hubLayer({ tts: slowStopTts }))), 20_000)
+
   it.live("Interrupt stops playback at once and ends the utterance", () =>
     Effect.gen(function*() {
       const hub = yield* GatewayHub

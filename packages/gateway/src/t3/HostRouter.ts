@@ -9,7 +9,16 @@ import {
 import { Clock, Context, Effect, Layer, Option, Ref, Schema, Semaphore } from "effect"
 import { GatewayStore } from "../store/GatewayStore.ts"
 import { PLACEHOLDER_SUMMARY, randomUuid, T3Client, type T3ModelSelection } from "./T3Client.ts"
-import { findNamedAgent, isQuestion, LEADING_START_RE, normalizeWords, parseCommand, soundsLikeCommand } from "./VoiceCommands.ts"
+import {
+  findNamedAgent,
+  isQuestion,
+  isStartCommand,
+  LEADING_START_RE,
+  normalizeWords,
+  parseCommand,
+  soundsLikeCommand,
+  type VoiceCommand
+} from "./VoiceCommands.ts"
 
 // ---------------------------------------------------------------------------------------------
 // Speech sanitizing
@@ -565,6 +574,8 @@ const asExpanded = (narration: SpokenNarration): SpokenNarration => ({
 export const titleFromTask = (task: string): string => {
   const smoke = task.match(SMOKE_TITLE_RE)?.[0]
   const base = (smoke ?? task).replace(/^(?:please\s+)?(?:start a new thread(?: to| for| about)?|new thread(?: to| for)?|spin up(?: a thread)?(?: to| for)?)[\s:,-]*/i, "")
+    // "in Work to write docs": the project is not part of the title.
+    .replace(/^(?:in|on|under)\s+(?:the\s+)?[\w-]+(?:\s+project)?\s+(?:to|for|about)\s+/i, "")
     .split(/[.!?\n]/)[0]!
     .trim()
   const cleaned = base.length > 0 ? base : task.trim()
@@ -575,8 +586,9 @@ export const titleFromTask = (task: string): string => {
 
 /** The user's own task: their words with the leading start command taken off. */
 export const taskFromUtterance = (heardText: string): string => {
-  const stripped = heardText
-    .replace(/^\s*(?:(?:please|okay|ok|hey host|host)[,\s]+)?(?:(?:start|open|create|launch)\s+(?:a\s+)?new\s+thread|new\s+thread|spin\s+up(?:\s+a\s+thread)?)(?:\s+(?:to|for|about|called|named|titled))?[\s:,-]*/i, "")
+  const m = heardText.match(LEADING_START_RE)
+  const stripped = (m ? heardText.slice(m[0].length) : heardText)
+    .replace(/^(?:\s+(?:to|for|about|called|named|titled))?[\s:,-]*/i, "")
     .trim()
   return stripped.length > 0 ? stripped : heardText.trim()
 }
@@ -975,18 +987,29 @@ export const HostRouterLive = (
           const norm = (t: string) => normalizeWords(t)
           const whole = (needle: string, hay: string) =>
             needle.length >= 3 && new RegExp(`(?:^| )${escapeRe(needle)}(?:$| )`).test(hay)
-          const pick = (matches: ReadonlyArray<typeof usable[number]>) =>
-            matches.length === 1
-              ? ({ _tag: "One", projectId: matches[0]!.projectId } as const)
-              : matches.length > 1
-              ? ({ _tag: "Ambiguous", names: matches.map((p) => p.name) } as const)
+          const pick = (matches: ReadonlyArray<typeof usable[number]>) => {
+            // A name inside a longer matching one does not count ("Blog" when "Blog admin" was said).
+            const outer = matches.filter((p) =>
+              !matches.some((q) => q !== p && norm(q.name) !== norm(p.name) && whole(norm(p.name), norm(q.name)))
+            )
+            return outer.length === 1
+              ? ({ _tag: "One", projectId: outer[0]!.projectId } as const)
+              : outer.length > 1
+              ? ({ _tag: "Ambiguous", names: outer.map((p) => p.name) } as const)
               : null
-          const hint = norm(projectHint)
-          const said = norm(heardText)
-          const named = (hint ? pick(usable.filter((p) => norm(p.name) === hint)) : null) ??
-            (hint ? pick(usable.filter((p) => whole(norm(p.name), hint) || whole(hint, norm(p.name)))) : null) ??
-            pick(usable.filter((p) => whole(norm(p.name), said)))
+          }
+          // 1. A project the user named wins over anything the Host suggests.
+          const said = norm(taskFromUtterance(heardText))
+          const named = pick(usable.filter((p) => whole(norm(p.name), said)))
           if (named) return named
+          // 2. Only then the Host's hint; a hint that fits no project, or two, is a question.
+          const hint = norm(projectHint)
+          if (hint && !/^(?:no|none|n a|any|default|unknown|unspecified)(?: project)?$/.test(hint)) {
+            const byHint = pick(usable.filter((p) => norm(p.name) === hint)) ??
+              pick(usable.filter((p) => whole(norm(p.name), hint) || whole(hint, norm(p.name))))
+            return byHint ?? (usable.length > 0 ? ({ _tag: "Ambiguous", names: usable.map((p) => p.name) } as const) : null)
+          }
+          // 3. Nothing named: the named agent's project, else the one with the latest activity.
           const agent = findNamedAgent(heardText, agents)
           if (agent && usable.some((p) => p.projectId === agent.projectId)) return { _tag: "One", projectId: agent.projectId } as const
           const recent = [...agents]
@@ -1039,6 +1062,50 @@ export const HostRouterLive = (
        * need that agent named; an `agentId` the roster does not have is never guessed at.
        * Anything that does not check out is downgraded to a spoken reply.
        */
+      /**
+       * A spoken reply about an agent, never an action: what it is waiting on, else what it last
+       * said. No agent: the roster's status.
+       */
+      const aboutAgent = (agent: Agent | null, agents: ReadonlyArray<Agent>) =>
+        Effect.gen(function*() {
+          if (!agent) return yield* hostSays(rosterStatus(agents))
+          if (agent.pending) return yield* sayPending(agent)
+          const narration = yield* summarizeAgent(agent)
+          return { speaker: "agent" as const, agent, narration, receipt: null } satisfies HostRouteResult
+        })
+
+      /**
+       * A question that sounds like a command ("approve that?", "should I stop Michael?"): say
+       * what is pending (the named agent's, or the only request waiting), act on nothing.
+       */
+      const answerCommandQuestion = (text: string, agents: ReadonlyArray<Agent>) => {
+        const named = findNamedAgent(text, agents)
+        const waiting = agents.filter((a) => a.pending)
+        return aboutAgent(named ?? (waiting.length === 1 ? waiting[0]! : null), agents)
+      }
+
+      /** Runs an explicit command from the user's words (Start is handled by the caller). */
+      const runCommand = (command: Exclude<VoiceCommand, { _tag: "Start" }>, text: string) => {
+        switch (command._tag) {
+          case "Approve":
+          case "Decline":
+            return command.target
+              ? approve(command.target, command._tag === "Approve" ? "accept" : "decline", text)
+              : hostSays("I didn't catch who that was for.")
+          case "Stop":
+            return command.target ? interrupt(command.target, text) : hostSays("I didn't catch who that was for.")
+          case "Tell":
+            return wordsFor(command.target, command.message, text)
+        }
+      }
+
+      /**
+       * Runs a Host directive, but only as far as the user's own words go. The directive is at
+       * most a tiebreaker among things the words already ask for: approve, decline, interrupt and
+       * start need the matching explicit command; words go to an agent only when the user
+       * addresses it ("tell Michael to...", "Michael, ..."); talking about an agent gets a spoken
+       * reply; a question never acts; an `agentId` the roster does not have is never guessed at.
+       */
       const executeDirective = (
         directive: HostDirective,
         heardText: string,
@@ -1049,16 +1116,19 @@ export const HostRouterLive = (
           const unknownId = directive.agentId !== null && byId === null
           const namedInWords = findNamedAgent(heardText, agents)
           const command = parseCommand(heardText, agents)
+          const question = isQuestion(heardText)
           const spoken = directive.spoken || undefined
-          // What goes to an agent is always the user's own words, never text the Host model
-          // wrote (it may have been steered by something an agent wrote into the roster).
-          const userWords = command?._tag === "Tell" ? command.message : heardText
           const notActed = (why: string) =>
             Effect.logWarning(`[host] not acting on ${directive.action}: ${why}`).pipe(
               Effect.andThen(hostSays(spoken && directive.action === "host_reply" ? spoken : why))
             )
           if (unknownId && directive.action !== "host_reply" && directive.action !== "more") {
             return yield* notActed("I didn't catch who that was for.")
+          }
+          const acts = ["approve", "decline", "interrupt", "start", "answer"].includes(directive.action)
+          if (question && acts && command?._tag !== "Tell") {
+            yield* Effect.logWarning(`[host] not acting on ${directive.action}: the user asked a question`)
+            return yield* answerCommandQuestion(heardText, agents)
           }
 
           switch (directive.action) {
@@ -1079,7 +1149,7 @@ export const HostRouterLive = (
               return yield* interrupt(command.target, heardText, spoken)
             }
             case "start":
-              if (!LEADING_START_RE.test(heardText)) {
+              if (!isStartCommand(heardText)) {
                 return yield* notActed("To start a thread, say start a new thread and what it is for.")
               }
               // The new thread's first message is the user's own task; the Host only suggests
@@ -1090,9 +1160,19 @@ export const HostRouterLive = (
                 spoken
               })
             case "answer": {
-              const target = byId ?? namedInWords ?? onlyAwaiting(agents, "user_input")
+              if (command?._tag === "Tell") {
+                // Words addressed to an agent go to that agent (an answer if it asked something),
+                // never to whichever agent the Host picked.
+                if (byId && byId.id !== command.target.id) {
+                  yield* Effect.logWarning(`[host] answer for ${byId.id}, but the user addressed ${command.target.id}`)
+                }
+                return yield* wordsFor(command.target, command.message, heardText)
+              }
+              const awaiting = onlyAwaiting(agents, "user_input")
+              const target = byId ?? namedInWords ?? awaiting
               if (!target) return yield* notActed("I didn't catch who that was for.")
-              const referred = namedInWords?.id === target.id || onlyAwaiting(agents, "user_input")?.id === target.id
+              // The words name this agent, or name nobody while it is the only one asking.
+              const referred = namedInWords?.id === target.id || (namedInWords === null && awaiting?.id === target.id)
               if (!referred) return yield* notActed("I didn't catch who that was for.")
               if (target.pending?.kind === "approval") {
                 // An explicit approve/decline for this agent counts; anything else re-asks.
@@ -1101,14 +1181,14 @@ export const HostRouterLive = (
                 }
                 return yield* sayPending(target, " Say approve or decline.")
               }
-              return yield* answer(target, userWords, heardText, spoken)
+              return yield* answer(target, heardText, heardText, spoken)
             }
             case "route": {
-              const target = command?._tag === "Tell" ? command.target : byId ?? namedInWords
-              if (!target || namedInWords?.id !== target.id && command?._tag !== "Tell") {
-                return yield* notActed(spoken ?? "Tell me which agent you want to talk to.")
-              }
-              return yield* wordsFor(target, userWords, heardText)
+              // Only words addressed to an agent are sent. Talking about one gets a spoken reply.
+              if (command?._tag === "Tell") return yield* wordsFor(command.target, command.message, heardText)
+              if (command && command._tag !== "Start") return yield* runCommand(command, heardText)
+              yield* Effect.logWarning(`[host] not acting on route: the user did not address an agent`)
+              return yield* aboutAgent(namedInWords, agents)
             }
             case "more":
               return yield* expandLastMore(byId?.id ?? namedInWords?.id ?? null, agents)
@@ -1158,13 +1238,27 @@ export const HostRouterLive = (
         }).pipe(Effect.withSpan("host.expandLastMore"))
 
       /**
-       * A picked agent never involves the Host. Stop comes first; approve or decline only when the
-       * words are just that; a question gets the pending request read back; otherwise the words
-       * answer its question or go to it (never abandoning a run that waits on an approval).
+       * A picked agent never involves the Host. The words are read against the whole roster:
+       * a start command starts a thread; a command or words addressed to another agent act on
+       * that agent (by the same explicit rules), never on the picked one. Otherwise: stop first;
+       * approve or decline only when the words are just that; a question gets the pending request
+       * read back; else the words answer its question or go to it (never abandoning a run that
+       * waits on an approval).
        */
-      const routeFocused = (focused: Agent, text: string) =>
+      const routeFocused = (focused: Agent, text: string, agents: ReadonlyArray<Agent>) =>
         Effect.gen(function*() {
-          const command = parseCommand(text, [focused], focused)
+          const roster = agents.some((a) => a.id === focused.id) ? agents : [...agents, focused]
+          const command = parseCommand(text, roster, focused)
+          if (command?._tag === "Start") return yield* startThread(text, text, roster)
+          if (command && command.target && command.target.id !== focused.id) return yield* runCommand(command, text)
+          const namesOther = roster.some((a) =>
+            a.id !== focused.id && new RegExp(`\\b${a.persona.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)
+          )
+          if (!command && namesOther && /^\s*(?:(?:please|ok|okay|hey)[,\s]+)*(?:tell|ask|have|message|let)\s/i.test(text)) {
+            // "tell Michael and Emma to stop": addressed to other agents, but not to one we know.
+            // "Tell me in three sentences..." names nobody else and goes to the picked agent.
+            return yield* hostSays("I didn't catch who that was for.", focused)
+          }
           if (command?._tag === "Stop") return yield* interrupt(focused, text)
           if (command?._tag === "Approve" || command?._tag === "Decline") {
             if (focused.pending?.kind === "approval") {
@@ -1196,19 +1290,9 @@ export const HostRouterLive = (
       const routeDeterministic = (text: string, agents: ReadonlyArray<Agent>) =>
         Effect.gen(function*() {
           const command = parseCommand(text, agents)
-          switch (command?._tag) {
-            case "Approve":
-            case "Decline":
-              if (command.target) return yield* approve(command.target, command._tag === "Approve" ? "accept" : "decline", text)
-              return yield* hostSays("I didn't catch who that was for.")
-            case "Stop":
-              if (command.target) return yield* interrupt(command.target, text)
-              return yield* hostSays("I didn't catch who that was for.")
-            case "Start":
-              return yield* startThread(text, text, agents)
-            case "Tell":
-              return yield* wordsFor(command.target, command.message, text)
-          }
+          if (command?._tag === "Start") return yield* startThread(text, text, agents)
+          if (command) return yield* runCommand(command, text)
+          if (isQuestion(text) && soundsLikeCommand(text)) return yield* answerCommandQuestion(text, agents)
           const named = findNamedAgent(text, agents)
           if (named) {
             // Naming an agent without an explicit command gets its update, never an action.
@@ -1233,7 +1317,7 @@ export const HostRouterLive = (
           if (MORE_RE.test(text)) return yield* expandLastMore(focusAgentId, agents)
 
           const focused = focusAgentId ? agents.find((a) => a.id === focusAgentId) ?? null : null
-          if (focused) return yield* routeFocused(focused, text)
+          if (focused) return yield* routeFocused(focused, text, agents)
           if (focusAgentId) return yield* hostSays("I can't find that agent any more. Pick another one.")
 
           if (options.demoMode) return yield* routeDeterministic(text, agents)
@@ -1246,7 +1330,7 @@ export const HostRouterLive = (
               ))
           )
           if (asked._tag === "Ok" && asked.directive) {
-            if (asked.directive.action !== "start" && LEADING_START_RE.test(text)) {
+            if (asked.directive.action !== "start" && isStartCommand(text)) {
               // The Host answered an explicit start command with something else (seen live: a
               // host_reply saying "starting" without starting). The user's words win.
               yield* Effect.logWarning(`[host] answered a start command with ${asked.directive.action}; starting anyway`)

@@ -16,6 +16,7 @@ import {
   Chunk,
   Clock,
   Context,
+  Deferred,
   Effect,
   Exit,
   Fiber,
@@ -96,6 +97,18 @@ const updateEarly = (
   if (HashMap.size(next) <= EARLY_SESSION_MEMORY) return next
   const oldest = [...HashMap.entries(next)].sort(([, a], [, b]) => a.atMs - b.atMs)[0]
   return oldest ? HashMap.remove(next, oldest[0]) : next
+}
+
+/**
+ * When an utterance may still start: the voice epoch it was decided in (any barge-in since then,
+ * or an open capture, cancels it) and whether it may cut into something already playing (an
+ * answer the user asked for may; an unasked hands-free update may not).
+ */
+interface SpeakGate {
+  readonly epoch: number
+  readonly overPlayback: boolean
+  /** Events that belong to this line (an agent update, a waiting chime): published only if it starts, just before it. */
+  readonly announce?: Effect.Effect<void> | undefined
 }
 
 /** A message the user spoke to an agent; its reply is spoken when that run settles. */
@@ -321,8 +334,11 @@ export const GatewayHubLive: Layer.Layer<
       return playing
     })
 
-    /** Barge-in: stop playback and start a new voice epoch; returns that epoch. */
-    const bargeIn = Effect.andThen(stopPlayback, Ref.updateAndGet(voiceEpochRef, (n) => n + 1))
+    /**
+     * Barge-in: start a new voice epoch, then stop playback; returns that epoch. The epoch moves
+     * first so an utterance whose playback fiber starts after the stop sees it and stays silent.
+     */
+    const bargeIn = Effect.flatMap(Ref.updateAndGet(voiceEpochRef, (n) => n + 1), (epoch) => Effect.as(stopPlayback, epoch))
 
     const publishReceipt = (receipt: ActionReceipt) =>
       publish({ _tag: "ActionExecuted", receipt }).pipe(
@@ -330,11 +346,16 @@ export const GatewayHubLive: Layer.Layer<
       )
 
     /**
-     * Speaks one utterance, replacing anything being spoken. `UtteranceStarted` and the TTS
-     * stream run inside the playback fiber, so an interrupt (barge-in) can never leave a
-     * started utterance without its `UtteranceEnded`.
+     * Speaks one utterance if `gate` still holds when it would start; true if it started.
+     *
+     * The decision and the start are one step: the gate is checked again inside the playback
+     * lock after the previous utterance has stopped (which can take as long as its TTS stream
+     * takes to end), and once more as the first thing the playback fiber does, immediately before
+     * `UtteranceStarted`. `bargeIn` moves the epoch before it stops playback, so a fiber that
+     * starts after a barge-in always sees it. `UtteranceStarted` and the TTS stream run inside the
+     * playback fiber, so an interrupt can never leave a started utterance without `UtteranceEnded`.
      */
-    const speak = Effect.fn("GatewayHub.speak")(function*(utterance: Utterance) {
+    const speak = Effect.fn("GatewayHub.speak")(function*(utterance: Utterance, gate: SpeakGate) {
       const persona = utterance.speaker === "agent" && utterance.agent ? utterance.agent.persona : HOST_PERSONA
       const utteranceId = yield* nextId
       const at = yield* now
@@ -370,22 +391,41 @@ export const GatewayHubLive: Layer.Layer<
         Effect.withSpan("GatewayHub.playback", { attributes: { utteranceId, voice: persona.kokoroVoice } })
       )
 
-      yield* playbackLock.withPermits(1)(
+      const startedPlaying = yield* playbackLock.withPermits(1)(
         Effect.gen(function*() {
-          // Stop the previous utterance and wait for its UtteranceEnded before this one starts.
           const previous = yield* FiberHandle.get(playback)
+          // A hands-free update never cuts into something already playing.
+          if (!gate.overPlayback && Option.isSome(previous) && previous.value.pollUnsafe() === undefined) return false
+          if (!(yield* gateHolds(gate))) return false
+          // Stop the previous utterance and wait for its UtteranceEnded before this one starts.
           if (Option.isSome(previous)) yield* Fiber.interrupt(previous.value)
-          yield* FiberHandle.run(
+          // Stopping it took a while: the user may have opened the mic or barged in meanwhile.
+          if (!(yield* gateHolds(gate))) return false
+          const decided = yield* Deferred.make<boolean>()
+          const fiber = yield* FiberHandle.run(
             playback,
             Effect.uninterruptibleMask((restore) =>
-              publish(started).pipe(
-                Effect.andThen(restore(audio)),
-                Effect.ensuring(publish({ _tag: "UtteranceEnded", utteranceId }))
-              )
+              Effect.gen(function*() {
+                const ok = yield* gateHolds(gate)
+                yield* Deferred.succeed(decided, ok)
+                if (!ok) return
+                if (gate.announce) yield* gate.announce
+                yield* publish(started).pipe(
+                  Effect.andThen(restore(audio)),
+                  Effect.ensuring(publish({ _tag: "UtteranceEnded", utteranceId }))
+                )
+              })
             )
           )
+          // A fiber cleared by a barge-in before it ran never decides: it did not start.
+          return yield* Effect.raceFirst(Deferred.await(decided), Effect.as(Fiber.await(fiber), false))
         })
       )
+      yield* Effect.annotateCurrentSpan({ started: startedPlaying })
+      if (!startedPlaying) {
+        yield* Effect.logDebug(`[hub] ${utterance.speaker} line not started: the user barged in or opened the mic`)
+        return false
+      }
 
       yield* recordLater(
         agent
@@ -417,11 +457,12 @@ export const GatewayHubLive: Layer.Layer<
             }
           }
       )
+      return true
     })
 
     /**
-     * Speaks a reply to something the user did, unless they barged in again since `epoch`.
-     * True if it was spoken.
+     * Speaks a reply to something the user did, unless they barged in again since `epoch` (by
+     * the time it would start). True if it was spoken.
      */
     const speakIfCurrent = (epoch: number, utterance: Utterance) =>
       Effect.gen(function*() {
@@ -429,11 +470,16 @@ export const GatewayHubLive: Layer.Layer<
           yield* Effect.logDebug("[hub] reply not spoken: the user barged in after asking")
           return false
         }
-        yield* speak(utterance)
-        return true
+        return yield* speak(utterance, { epoch, overPlayback: true })
       })
 
     const micOpen = Effect.map(Ref.get(sessionsRef), (m) => HashMap.size(m) > 0)
+    /** Still true at the moment an utterance would start: same voice epoch, and no capture open. */
+    const gateHolds = (gate: SpeakGate) =>
+      Effect.gen(function*() {
+        if (yield* micOpen) return false
+        return (yield* Ref.get(voiceEpochRef)) === gate.epoch
+      })
     const isPlaying = Effect.map(FiberHandle.get(playback), Option.isSome)
 
     /**
@@ -681,9 +727,19 @@ export const GatewayHubLive: Layer.Layer<
           }
           const spoken = narration.value
           // Summarizing takes a moment: the user may have opened the mic or barged in meanwhile.
-          if (immediate && (yield* maySpeakMilestone(startEpoch, gateEpoch))) {
-            yield* publish({ _tag: "AgentUpdated", agent, reason: "run_settled", spokenSummary: spoken.shortSpoken })
-            yield* speak({ speaker: "agent", agent, narration: spoken, receipt: null })
+          if (
+            immediate && (yield* maySpeakMilestone(startEpoch, gateEpoch)) &&
+            (yield* speak(
+              { speaker: "agent", agent, narration: spoken, receipt: null },
+              {
+                epoch: startEpoch,
+                overPlayback: gateEpoch !== null,
+                announce: Effect.asVoid(
+                  publish({ _tag: "AgentUpdated", agent, reason: "run_settled", spokenSummary: spoken.shortSpoken })
+                )
+              }
+            ))
+          ) {
             return yield* background("recordSpoken", deliveries.recordSpoken(agent.id, turnId))
           }
           if (wantsNow) yield* Effect.logInfo(`[milestone] ${agent.id}: not speaking over the user; offered instead`)
@@ -728,12 +784,23 @@ export const GatewayHubLive: Layer.Layer<
             : `${agent.persona.name} has a question on ${agent.title}.`
           const narration = sanitizeForSpeech(spokenPrompt)
           yield* Effect.annotateCurrentSpan({ turnId, immediate, wantsNow })
-          if (immediate) {
-            yield* publish({ _tag: "AgentUpdated", agent, reason: "needs_input" })
-            yield* publish({ _tag: "AgentWaiting", agent, chime: config.environment, spokenPrompt })
-            yield* speak({ speaker: "agent", agent, narration, receipt: null })
+          if (
+            immediate &&
+            (yield* speak(
+              { speaker: "agent", agent, narration, receipt: null },
+              {
+                epoch: startEpoch,
+                overPlayback: gateEpoch !== null,
+                announce: publish({ _tag: "AgentUpdated", agent, reason: "needs_input" }).pipe(
+                  Effect.andThen(publish({ _tag: "AgentWaiting", agent, chime: config.environment, spokenPrompt })),
+                  Effect.asVoid
+                )
+              }
+            ))
+          ) {
             return yield* background("recordSpoken", deliveries.recordSpoken(agent.id, turnId))
           }
+          if (wantsNow) yield* Effect.logInfo(`[milestone] ${agent.id}: not speaking over the user; offered instead`)
           const offered = yield* deliveries.offer({
             agentId: agent.id,
             turnId,
@@ -1054,8 +1121,9 @@ export const GatewayHubLive: Layer.Layer<
 
       interruptActive: ({ agentId, interruptThread }) =>
         Effect.gen(function*() {
-          const stoppedAudio = yield* stopPlayback
+          // Epoch first (see bargeIn), so nothing about to start slips past the stop.
           yield* Ref.update(voiceEpochRef, (n) => n + 1)
+          const stoppedAudio = yield* stopPlayback
           if (!interruptThread || !agentId) return { interrupted: stoppedAudio, receipt: null }
           const agents = yield* listAgents({ include: [agentId] }).pipe(
             Effect.catch((e) =>

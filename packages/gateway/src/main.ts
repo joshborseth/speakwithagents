@@ -10,7 +10,8 @@ import {
   renewT3SignInForever,
   signInToT3,
   T3_ACCESS_LEVELS,
-  type T3Access,
+  renewalPlan,
+  UNMANAGED_WARNING,
   T3CliConfig
 } from "./auth/T3SignIn.ts"
 import { DeliveriesLive } from "./cluster/ClusterLayer.ts"
@@ -68,14 +69,13 @@ const demoFlag = Flag.Boolean("demo").pipe(
 )
 
 /** What `connect-t3` and the renewal fiber need: the T3 origin, token files and the `t3` CLI. */
-const t3SignInOptions = Effect.fn("t3SignInOptions")(function*(settings: GatewaySettings, access: T3Access) {
+const t3SignInOptions = Effect.fn("t3SignInOptions")(function*(settings: GatewaySettings) {
   const path = yield* Path.Path
   const cli = yield* T3CliConfig
   // A bare name is looked up on PATH; anything with a slash is a path.
   const resolve = (p: string) => (p.includes("/") ? path.resolve(p) : p)
   return {
     origin: settings.t3Origin,
-    access,
     t3Bin: resolve(cli.t3Bin),
     t3BaseDir: cli.t3BaseDir ? resolve(cli.t3BaseDir) : undefined,
     mcpTokenFile: settings.t3McpTokenFile,
@@ -153,12 +153,12 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
     GatewayAuthMiddleware(token)
   )
 
-  // Keeps the T3 sign-in from expiring: checks at startup and daily, renews within 7 days, with
-  // the access level recorded by the last `connect-t3` (full-access if none was recorded).
+  // Keeps the T3 sign-in from expiring: checks at startup and daily, renews within 7 days at the
+  // access level recorded by `connect-t3`. Without a recorded level it only warns (never signs in).
   const t3Renewal = settings.demoMode
     ? Layer.empty
     : Layer.effectDiscard(
-      Effect.forkScoped(renewT3SignInForever(yield* t3SignInOptions(settings, "full-access")))
+      Effect.forkScoped(renewT3SignInForever(yield* t3SignInOptions(settings)))
     ).pipe(Layer.provide(FetchHttpClient.layer))
 
   return HttpRouter.serve(routes).pipe(
@@ -212,6 +212,15 @@ const doctor = Command.make("doctor", {}, () =>
       const { line, ok } = describeStatus(label, yield* credentialStatus(file), nowMs)
       yield* Console.log(`${ok ? "✓" : "⚠"} ${line}`)
     }
+    const plan = yield* renewalPlan(
+      { mcpTokenFile: settings.t3McpTokenFile, wsBearerFile: settings.t3WsBearerFile },
+      nowMs
+    )
+    yield* Console.log(
+      plan._tag === "Unmanaged"
+        ? `⚠ ${UNMANAGED_WARNING}`
+        : `✓ T3 sign-in renews itself while serve runs (${plan._tag === "Due" ? `due now, at ${plan.access}` : "not due yet"})`
+    )
     yield* Console.log(`  environment=${settings.environment} port=${settings.port} db=${settings.dbPath}`)
   })
 ).pipe(Command.withDescription("Verify Hex, Kokoro, and T3 prerequisites on this host"))
@@ -253,7 +262,7 @@ const accessFlag = Flag.Literals("access", T3_ACCESS_LEVELS).pipe(
 const connectT3 = Command.make("connect-t3", { access: accessFlag }, ({ access }) =>
   Effect.gen(function*() {
     const settings = yield* loadGatewaySettings()
-    const result = yield* signInToT3(yield* t3SignInOptions(settings, access))
+    const result = yield* signInToT3({ ...(yield* t3SignInOptions(settings)), access })
     const day = (d: DateTime.Utc) => DateTime.formatIso(d).slice(0, 10)
     yield* Console.log(
       `Signed in to T3 Code at ${settings.t3Origin} (${access}). MCP token expires ${day(result.mcpExpiresAt)}, WebSocket bearer expires ${

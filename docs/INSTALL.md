@@ -120,7 +120,11 @@ sign-in with a one-time pairing code from the `t3` CLI (`T3_BIN`, default `t3` o
 writes the two credentials to `T3_MCP_TOKEN_FILE` and `T3_WS_BEARER_FILE` (readable only by you).
 T3's access list shows them as "SpeakWithAgents gateway". It prints only when they expire, about
 30 days out. While `serve` runs, the gateway checks daily and signs itself in again 7 days before
-either expires, so you do not have to; `bun src/main.ts doctor` shows both expiry dates. For a
+either expires, at the access level you chose here, so you do not have to; `bun src/main.ts doctor`
+shows both expiry dates. Only `connect-t3` ever chooses an access level: credentials made any other
+way (or before this command existed) carry no recorded expiry or access level, so the gateway never
+renews them on its own. It leaves them as they are and warns at startup and daily until you run
+`connect-t3` once; `doctor` shows the same warning, and so does a missing credential file. For a
 second gateway on another T3 server, set `T3_ORIGIN` (and `T3_BASE_DIR` if that T3 keeps its data
 elsewhere) and different token file paths before running `connect-t3`.
 

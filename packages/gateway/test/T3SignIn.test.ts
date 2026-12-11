@@ -13,11 +13,13 @@ import {
   credentialStatus,
   describeStatus,
   metaFileOf,
+  renewalPlan,
   renewT3SignInForever,
   type SignInStep,
   signInToT3,
   T3_SESSION_LABEL,
-  type T3SignInOptions
+  type T3SignInOptions,
+  UNMANAGED_WARNING
 } from "../src/auth/T3SignIn.ts"
 
 // Token-shaped, like T3's (long base64url).
@@ -253,12 +255,31 @@ describe("renewal while serving", () => {
     ).pipe(Effect.scoped, Effect.provide(t3.layer), Effect.provide(captureLogs(logs)), Effect.provide(BunServices.layer))
   })
 
+  /** Existing credentials expiring `days` after time 0, with or without a recorded access level. */
+  const writeCredentials = (options: T3SignInOptions, days: number, access?: string) =>
+    Effect.gen(function*() {
+      const fs = yield* FileSystem.FileSystem
+      yield* fs.makeDirectory(options.mcpTokenFile.replace(/\/[^/]+$/, ""), { recursive: true })
+      const meta = (withAccess: boolean) =>
+        JSON.stringify({
+          issuedAt: "1970-01-01T00:00:00.000Z",
+          expiresAt: new Date(days * 86_400_000).toISOString(),
+          label: "x",
+          ...(withAccess && access ? { access } : {})
+        })
+      yield* fs.writeFileString(options.mcpTokenFile, "old-mcp\n")
+      yield* fs.writeFileString(metaFileOf(options.mcpTokenFile), meta(true))
+      yield* fs.writeFileString(options.wsBearerFile, "old-ws\n")
+      yield* fs.writeFileString(metaFileOf(options.wsBearerFile), meta(false))
+    })
+
   it.effect("a failed renewal is logged and retried, never ending the loop", () => {
     const t3 = new FakeT3()
     const logs: Array<string> = []
     return withDir((_, options) =>
       Effect.gen(function*() {
-        t3.failAt = "token" // no token files yet: renewal is due at startup
+        yield* writeCredentials(options, 2, "read-only") // due at startup
+        t3.failAt = "token"
         const loop = yield* Effect.forkChild(renewT3SignInForever(options))
         yield* settle
         expect(logs.some((l) => l.includes("T3 sign-in failed at token: HTTP 400"))).toBe(true)
@@ -267,10 +288,71 @@ describe("renewal while serving", () => {
         yield* TestClock.adjust("10 minutes")
         yield* settle
         expect(t3.signIns).toBe(1)
+        const decision = JSON.parse(t3.requests.findLast((r) => r.path.endsWith("/decision"))!.body)
+        expect(decision.decision.access).toBe("read-only")
         expect(loop.pollUnsafe()).toBeUndefined() // still running
         yield* Fiber.interrupt(loop)
         expect(logs.join("\n")).not.toMatch(/SECRET/)
       })
     ).pipe(Effect.scoped, Effect.provide(t3.layer), Effect.provide(captureLogs(logs)), Effect.provide(BunServices.layer))
   })
+
+  /** Runs the loop for two daily checks and returns how many sign-ins and warnings it made. */
+  const twoDays = (options: T3SignInOptions, t3: FakeT3, logs: Array<string>) =>
+    Effect.gen(function*() {
+      const loop = yield* Effect.forkChild(renewT3SignInForever(options))
+      yield* settle
+      yield* TestClock.adjust("1 day")
+      yield* settle
+      yield* Fiber.interrupt(loop)
+      return { signIns: t3.signIns, warnings: logs.filter((l) => l.includes(UNMANAGED_WARNING)).length }
+    })
+
+  for (
+    const [name, setup] of [
+      ["files from before connect-t3 (no sidecars)", (o: T3SignInOptions) =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          yield* fs.makeDirectory(o.mcpTokenFile.replace(/\/[^/]+$/, ""), { recursive: true })
+          yield* fs.writeFileString(o.mcpTokenFile, "old-mcp\n")
+          yield* fs.writeFileString(o.wsBearerFile, "old-ws\n")
+        })],
+      ["sidecars without an access level, even when due", (o: T3SignInOptions) => writeCredentials(o, 1)],
+      ["a missing token file", (o: T3SignInOptions) =>
+        Effect.gen(function*() {
+          yield* writeCredentials(o, 1, "full-access")
+          const fs = yield* FileSystem.FileSystem
+          yield* fs.remove(o.wsBearerFile)
+        })]
+    ] as const
+  ) {
+    it.effect(`never signs in on its own with ${name}: warns at startup and daily, files untouched`, () => {
+      const t3 = new FakeT3()
+      const logs: Array<string> = []
+      return withDir((_, options) =>
+        Effect.gen(function*() {
+          const fs = yield* FileSystem.FileSystem
+          yield* setup(options)
+          const before = yield* fs.readFileString(options.mcpTokenFile)
+          const { signIns, warnings } = yield* twoDays(options, t3, logs)
+          expect(signIns).toBe(0)
+          expect(t3.commands).toEqual([])
+          expect(t3.requests).toEqual([])
+          expect(warnings).toBe(2)
+          expect(yield* fs.readFileString(options.mcpTokenFile)).toBe(before)
+        })
+      ).pipe(Effect.scoped, Effect.provide(t3.layer), Effect.provide(captureLogs(logs)), Effect.provide(BunServices.layer))
+    })
+  }
+
+  it.effect("doctor's renewal line matches what serve would do", () =>
+    withDir((_, options) =>
+      Effect.gen(function*() {
+        expect((yield* renewalPlan(options, 0))._tag).toBe("Unmanaged")
+        yield* writeCredentials(options, 20, "approval-required")
+        expect((yield* renewalPlan(options, 0))._tag).toBe("Fresh")
+        const due = yield* renewalPlan(options, 14 * 86_400_000)
+        expect(due).toMatchObject({ _tag: "Due", access: "approval-required" })
+      })
+    ).pipe(Effect.scoped, Effect.provide(BunServices.layer)))
 })

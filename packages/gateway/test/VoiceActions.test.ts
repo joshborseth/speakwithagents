@@ -941,3 +941,169 @@ const expectNoActionAll = (script: Script) => {
   expect(script.ops("answerQuestion")).toEqual([])
   expect(script.agentOps("launchThread").filter((c) => c.args.host === false)).toEqual([])
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round 5: the Host directive is at most a tiebreaker; only the user's own words act.
+
+const NO_ACTION_CASES: ReadonlyArray<{
+  readonly heard: string
+  readonly host: string
+  readonly env?: Environment
+  readonly focus?: string
+}> = [
+  // Talking about an agent is not addressing it (item 1).
+  { heard: "What did Michael find?", host: directive({ action: "route", agentId: "thread-michael" }) },
+  { heard: "Is Michael done yet", host: directive({ action: "route", agentId: "thread-michael" }) },
+  { heard: "how is the billing webhook fix going", host: directive({ action: "route", agentId: "thread-michael" }) },
+  { heard: "Michael's fix looks good to me", host: directive({ action: "route", agentId: "thread-michael", message: "ship it" }) },
+  { heard: "I think Emma should retry the redirect", host: directive({ action: "route", agentId: "thread-emma" }) },
+  // A question is never an answer (item 2).
+  { heard: "Is the compact one faster?", host: directive({ action: "answer", agentId: "thread-puck", message: "Compact" }), env: "personal" },
+  { heard: "should I pick compact?", host: directive({ action: "answer", agentId: "thread-puck", message: "Compact" }), env: "personal" },
+  // Not start commands (item 3), whatever the Host says.
+  { heard: "Spin up is really slow on this machine, why?", host: directive({ action: "start", title: "Slow spin up" }) },
+  { heard: "New thread titles look wrong to me", host: directive({ action: "start", title: "Titles" }) },
+  { heard: "New thread? No, keep going in this one.", host: directive({ action: "start", title: "New" }) },
+  { heard: "Spin up is really slow on this machine, why?", host: directive({ action: "host_reply", spoken: "Hm." }) },
+  { heard: "New thread titles look wrong to me", host: directive({ action: "host_reply", spoken: "Hm." }) },
+  { heard: "Start a new thread? Actually no.", host: directive({ action: "start" }) },
+  { heard: "start a new thread to fix it, actually never mind", host: directive({ action: "start" }) },
+  // Questions never approve, decline or stop (item 6).
+  { heard: "approve that?", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Should I approve George?", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Can you approve George", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "stop Michael?", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
+  { heard: "approve that?", host: directive({ action: "approve", agentId: "thread-george" }), focus: "thread-george" },
+  // Negations, quoting, two agents, a name inside a word.
+  { heard: "Don't approve George", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Don't stop Michael", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
+  { heard: "I wouldn't stop Michael yet", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
+  { heard: 'He said "approve George" earlier', host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Tell Michael and Emma to stop", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
+  { heard: "Approve George and Michael", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Georgette, approve that", host: directive({ action: "approve", agentId: "thread-george" }) },
+  { heard: "Michaelangelo stop", host: directive({ action: "interrupt", agentId: "thread-michael" }) },
+  { heard: "Tell Michael and Emma to stop", host: directive({ action: "route", agentId: "thread-emma" }), focus: "thread-emma" }
+]
+
+describe("sentences that must do nothing (round 5)", () => {
+  for (const c of NO_ACTION_CASES) {
+    it.effect(`${JSON.stringify(c.heard)} with Host ${JSON.parse(c.host).action}${c.focus ? ` (${c.focus} picked)` : ""} acts on nothing`, () => {
+      const script = new Script()
+      script.hostReply = () => c.host
+      return Effect.gen(function*() {
+        const r = yield* say(c.heard, c.focus ?? null)
+        expect(r.receipt).toBeNull()
+        expectNoActionAll(script)
+        expect(r.narration.shortSpoken.length).toBeGreaterThan(0)
+      }).pipe(Effect.provide(hostLayer(script, c.env ?? "work")))
+    })
+  }
+
+  it.effect("a question about a waiting agent speaks what it waits on", () => {
+    const script = new Script()
+    script.hostReply = () => directive({ action: "approve", agentId: "thread-george" })
+    return Effect.gen(function*() {
+      const r = yield* say("approve that?")
+      expect(r.narration.shortSpoken).toMatch(/^George needs your approval/)
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+
+  it.effect("talking about an agent gets what it last said, not a send", () => {
+    const script = new Script()
+    script.hostReply = () => directive({ action: "route", agentId: "thread-michael" })
+    return Effect.gen(function*() {
+      const r = yield* say("What did Michael find?")
+      expect(r.agent?.id).toBe("thread-michael")
+      expect(script.agentOps("sendMessage")).toEqual([])
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+
+  it.effect("'tell Bella to go compact' never answers Puck's question; it goes to Bella", () => {
+    const script = new Script()
+    script.hostReply = () => directive({ action: "answer", agentId: "thread-puck", message: "Compact" })
+    return Effect.gen(function*() {
+      yield* say("tell Bella to go compact")
+      expect(script.ops("answerQuestion")).toEqual([])
+      expect(script.agentOps("sendMessage").map((c) => [c.args.threadId, c.args.message])).toEqual([["thread-bella", "go compact"]])
+    }).pipe(Effect.provide(hostLayer(script, "personal")))
+  })
+})
+
+const COMMAND_CASES: ReadonlyArray<{
+  readonly heard: string
+  readonly expect: { readonly op: "respondApproval" | "interruptThread" | "sendMessage" | "launchThread"; readonly args: Record<string, unknown> }
+  readonly host?: string
+  readonly focus?: string
+}> = [
+  { heard: "George, approve that", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "Okay George, approve that", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "tell George to approve it", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "George, yes", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "George, go ahead", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "Approve George's request", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "Approve the request from George", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "approve it for George", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "accept" } } },
+  { heard: "Decline George's request", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "decline" } } },
+  { heard: "Deny the request from George", expect: { op: "respondApproval", args: { threadId: "thread-george", decision: "decline" } } },
+  { heard: "tell Michael to stop", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "Stop Michael", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "Michael stop", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "Tell Michael to stop working", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "tell Michael to add a retry", expect: { op: "sendMessage", args: { threadId: "thread-michael", message: "add a retry" } } },
+  { heard: "tell the billing webhook fix to add a retry", expect: { op: "sendMessage", args: { threadId: "thread-michael", message: "add a retry" } } },
+  { heard: "start a new thread in Work to write docs", expect: { op: "launchThread", args: { projectId: "proj-work", title: "Write docs" } } },
+  // With another agent picked, words addressed to Michael act on Michael (item 5).
+  { heard: "Michael, stop", focus: "thread-emma", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "tell Michael to stop", focus: "thread-emma", expect: { op: "interruptThread", args: { threadId: "thread-michael" } } },
+  { heard: "start a new thread in Work to write docs", focus: "thread-michael", expect: { op: "launchThread", args: { projectId: "proj-work" } } },
+  // "tell me" naming nobody else is still for the picked agent.
+  {
+    heard: "Tell me in three sentences what you can help with.",
+    focus: "thread-emma",
+    expect: { op: "sendMessage", args: { threadId: "thread-emma", message: "Tell me in three sentences what you can help with." } }
+  }
+]
+
+describe("explicit commands that must work (round 5)", () => {
+  for (const c of COMMAND_CASES) {
+    it.effect(`${JSON.stringify(c.heard)}${c.focus ? ` (${c.focus} picked)` : ""}`, () => {
+      const script = new Script()
+      const action = { respondApproval: "approve", interruptThread: "interrupt", sendMessage: "route", launchThread: "start" }[c.expect.op]
+      const agentId = (c.expect.args.threadId as string | undefined) ?? null
+      script.hostReply = () =>
+        directive({ action: action === "approve" && c.expect.args.decision === "decline" ? "decline" : action, agentId })
+      return Effect.gen(function*() {
+        yield* say(c.heard, c.focus ?? null)
+        const done = c.expect.op === "launchThread"
+          ? script.agentOps("launchThread").filter((x) => x.args.host === false)
+          : c.expect.op === "sendMessage" || c.expect.op === "interruptThread"
+          ? script.agentOps(c.expect.op)
+          : script.ops(c.expect.op)
+        expect(done).toHaveLength(1)
+        expect(done[0]?.args).toMatchObject(c.expect.args)
+        // Nothing went to the picked agent.
+        if (c.focus && c.expect.args.threadId !== c.focus) expect(script.agentOps("sendMessage").filter((x) => x.args.threadId === c.focus)).toEqual([])
+      }).pipe(Effect.provide(hostLayer(script)))
+    })
+  }
+})
+
+describe("project choice (round 5)", () => {
+  it.effect("the project the user named beats the Host's guess; a hint that fits nothing asks", () => {
+    const script = new Script()
+    script.projects = [
+      { projectId: "proj-alpha", name: "alpha", path: "/w/alpha" },
+      { projectId: "proj-beta", name: "beta", path: "/w/beta" }
+    ]
+    script.hostReply = (heard) => directive({ action: "start", project: heard.includes("alpha") ? "beta" : "gamma" })
+    return Effect.gen(function*() {
+      yield* say("start a new thread in alpha to fix the login bug")
+      const launches = () => script.agentOps("launchThread").filter((c) => c.args.host === false)
+      expect(launches().map((c) => c.args.projectId)).toEqual(["proj-alpha"])
+      const r = yield* say("start a new thread to fix the logout bug")
+      expect(launches()).toHaveLength(1)
+      expect(r.narration.shortSpoken).toBe("Which project should that go in: alpha or beta?")
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+})

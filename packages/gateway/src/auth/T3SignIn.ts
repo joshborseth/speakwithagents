@@ -355,7 +355,7 @@ export const credentialStatus = Effect.fn("T3SignIn.status")(function*(file: str
   })
 })
 
-/** True when this credential should be renewed now: missing, of unknown age, or within `RENEW_BEFORE`. */
+/** True when this credential is missing, of unknown age, or within `RENEW_BEFORE` of expiring. */
 export const needsRenewal = (status: CredentialStatus, nowMs: number) =>
   status._tag !== "Expires" || DateTime.toEpochMillis(status.expiresAt) - nowMs <= Duration.toMillis(RENEW_BEFORE)
 
@@ -379,30 +379,63 @@ export const describeStatus = (label: string, status: CredentialStatus, nowMs: n
   }
 }
 
-/**
- * The running gateway's renewal loop: checks at startup and then daily, and re-runs the sign-in
- * when either credential is missing, of unknown expiry, or within 7 days of expiring. A failed
- * renewal is logged and retried (5 minutes, doubling, at most every 6 hours) and never ends the
- * loop. The T3 client re-reads both files on reconnect and after a 401/403, so a renewal takes
- * effect without a restart (the old tokens stay valid until they expire).
- */
-export const renewT3SignInForever = (options: T3SignInOptions) =>
+/** The warning `serve` logs (at startup and daily) and `doctor` prints when renewal cannot run. */
+export const UNMANAGED_WARNING =
+  "T3 credentials have no recorded expiry or access level; run `swa-gateway connect-t3` once"
+
+/** What the renewal loop should do with the current credential files. */
+export type RenewalPlan =
+  | { readonly _tag: "Fresh" }
+  | { readonly _tag: "Due"; readonly access: T3Access; readonly detail: string }
+  /** Not set up by `connect-t3` (or files missing): never sign in on our own, only warn. */
+  | { readonly _tag: "Unmanaged"; readonly detail: string }
+
+const readMeta = (file: string) =>
   Effect.gen(function*() {
     const fs = yield* FileSystem.FileSystem
+    return yield* fs.readFileString(metaFileOf(file)).pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(TokenMetaJson)),
+      Effect.option
+    )
+  })
+
+/**
+ * Decides whether to renew. The gateway does less, never more, when it does not know: it only
+ * renews when both token files exist, both sidecars record an expiry, and the MCP sidecar records
+ * the access level `connect-t3` was given, and then only at that level. Anything else (files
+ * from before `connect-t3`, a missing file) is left untouched and reported.
+ */
+export const renewalPlan = Effect.fn("T3SignIn.renewalPlan")(function*(
+  files: { readonly mcpTokenFile: string; readonly wsBearerFile: string },
+  nowMs: number
+) {
+  const [mcp, ws] = yield* Effect.all([credentialStatus(files.mcpTokenFile), credentialStatus(files.wsBearerFile)])
+  const detail = [describeStatus("MCP token", mcp, nowMs).line, describeStatus("WebSocket bearer", ws, nowMs).line].join("; ")
+  const access = Option.flatMap(yield* readMeta(files.mcpTokenFile), (m) => Option.fromNullishOr(m.access))
+  if (mcp._tag !== "Expires" || ws._tag !== "Expires" || Option.isNone(access)) {
+    return { _tag: "Unmanaged", detail } satisfies RenewalPlan
+  }
+  if (!needsRenewal(mcp, nowMs) && !needsRenewal(ws, nowMs)) return { _tag: "Fresh" } satisfies RenewalPlan
+  return { _tag: "Due", access: access.value, detail } satisfies RenewalPlan
+})
+
+/**
+ * The running gateway's renewal loop: checks at startup and then daily. When the credentials are
+ * due (within 7 days of expiring) it re-runs the sign-in at the access level recorded by
+ * `connect-t3`; it never chooses an access level itself, and when there is no recorded expiry or
+ * access level, or a file is missing, it leaves the files alone and logs `UNMANAGED_WARNING`.
+ * A failed renewal is logged and retried (5 minutes, doubling, at most every 6 hours) and never
+ * ends the loop. The T3 client re-reads both files on reconnect and after a 401/403, so a renewal
+ * takes effect without a restart (the old tokens stay valid until they expire).
+ */
+export const renewT3SignInForever = (options: Omit<T3SignInOptions, "access">) =>
+  Effect.gen(function*() {
     const check = Effect.gen(function*() {
-      const nowMs = yield* Clock.currentTimeMillis
-      const statuses = yield* Effect.all([credentialStatus(options.mcpTokenFile), credentialStatus(options.wsBearerFile)])
-      if (!statuses.some((s) => needsRenewal(s, nowMs))) return
-      yield* Effect.logInfo(
-        `[t3-auth] renewing the T3 sign-in: ${statuses.map((s, i) => describeStatus(i === 0 ? "MCP token" : "WebSocket bearer", s, nowMs).line).join("; ")}`
-      )
-      // Keep the access level the owner chose with connect-t3.
-      const recorded = yield* fs.readFileString(metaFileOf(options.mcpTokenFile)).pipe(
-        Effect.flatMap(Schema.decodeUnknownEffect(TokenMetaJson)),
-        Effect.map((m) => m.access),
-        Effect.orElseSucceed(() => undefined)
-      )
-      const result = yield* signInToT3({ ...options, access: recorded ?? options.access }).pipe(
+      const plan = yield* renewalPlan(options, yield* Clock.currentTimeMillis)
+      if (plan._tag === "Fresh") return
+      if (plan._tag === "Unmanaged") return yield* Effect.logWarning(`[t3-auth] ${UNMANAGED_WARNING} (${plan.detail})`)
+      yield* Effect.logInfo(`[t3-auth] renewing the T3 sign-in (${plan.access}): ${plan.detail}`)
+      const result = yield* signInToT3({ ...options, access: plan.access }).pipe(
         Effect.tapError((e) => Effect.logWarning(`[t3-auth] ${e.message}; retrying later`)),
         Effect.retry({ schedule: Schedule.min([Schedule.exponential("5 minutes", 2), Schedule.spaced("6 hours")]) })
       )

@@ -404,7 +404,10 @@ const scenarios: ReadonlyArray<Scenario> = [
           "Is everyone done?",
           "I don't know",
           "Okay stop",
-          "Remind me why we said we would start a new thread for the docs."
+          "Remind me why we said we would start a new thread for the docs.",
+          "Spin up is really slow on this machine, why?",
+          "New thread? No, keep going in this one.",
+          "approve that?"
         ]
         for (const text of utterances) {
           const from = ctx.mark()
