@@ -11,9 +11,14 @@ name: Build Apple Apps (reusable)
 #   launch-smoke-ios-logs          -> logs, crash reports, gzipped xcodebuild log, and a
 #                                     screen recording only when the motion check failed
 #   launch-smoke-macos-logs        -> logs and crash reports
-# Each smoke test launches the app twice: plain (first run: gateway settings) and with
-# `-swa.demo YES -swa.forceMotion YES` (the demo agents; the Living Tangle must move). See
-# summary.md, or the job summary.
+# Each smoke test launches the app three times: plain (first run: gateway settings), with
+# `-swa.demo YES -swa.forceMotion YES` (the built-in demo agents; the Living Tangle must move),
+# and `e2e`: against a demo gateway started on the runner (`bun src/main.ts serve --demo`), with
+# one voice turn fed from a recorded clip through the app's real mic path. The e2e launch
+# checks from the gateway's /status that the app connected with its token, got its agents,
+# streamed the clip and was sent the spoken reply; from the app's own report that it showed the
+# agents and handed the reply to playback; and from a screenshot that the agent names are on
+# screen (apps/native/scripts/lib/gateway-e2e.sh). See summary.md, or the job summary.
 
 on:
   workflow_call:
@@ -251,7 +256,7 @@ jobs:
       # only Release builds can be launched here.
       - name: Launch smoke test (macOS)
         if: inputs.configuration == 'Release'
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           apps/native/scripts/macos-launch-smoke.sh \
             "apps/native/macos/build/macos/$APP_NAME.app" \
@@ -340,7 +345,7 @@ jobs:
           echo "app=$app" >> "$GITHUB_OUTPUT"
 
       - name: Launch smoke test (iOS simulator)
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           APP_PATH: ${{ steps.build.outputs.app }}
           SIMULATOR_UDID: ${{ steps.simulator.outputs.udid }}

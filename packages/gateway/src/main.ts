@@ -27,6 +27,7 @@ import { SpeechHistoryLive } from "./eventlog/SpeechHistory.ts"
 import { SpeechJournalLive } from "./eventlog/SpeechJournal.ts"
 import { SpeechLogRetentionLive } from "./eventlog/SpeechLogRetention.ts"
 import { TracingLive } from "./observability/Tracing.ts"
+import { GatewayActivity } from "./rpc/GatewayActivity.ts"
 import { GatewayHubLive } from "./rpc/GatewayHub.ts"
 import { GatewayRpcRoute, HealthRoute, StatusRoute } from "./rpc/RpcServerLayer.ts"
 import { FakeSttLive, HexSttLive } from "./speech/Stt.ts"
@@ -142,6 +143,7 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
     Layer.provideMerge(SpeechHistoryLive),
     Layer.provideMerge(SpeechLogRetentionLive()),
     Layer.provideMerge(storage),
+    Layer.provideMerge(GatewayActivity.layer),
     Layer.provideMerge(GatewayConfig.layer(settings))
   )
 

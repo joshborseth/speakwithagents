@@ -40,6 +40,12 @@ import React
 /// - `swaAudioState`: diagnostics only (keys such as `capturing`, `playing`, `interrupted`,
 ///   `routeChanged`, `error`); `playing: false` is sent together with `SWAPlaybackEnded`.
 ///
+/// End-to-end test: when the app is launched with `-swa.e2e.micClip` (see `SWAE2E`),
+/// `startCapture` opens no microphone and asks for no permission; it emits that 16 kHz PCM16
+/// clip as `SWAAudioChunk` events, 100 ms per chunk in real time, then nothing until
+/// `stopCapture` sends the usual `final` chunk. Everything after the event (JavaScript, the mic
+/// session, the gateway) runs as for the microphone. Playback is unchanged, and logs to `E2E`.
+///
 /// Threading: all engine, session and playback state is touched only on `audioQueue`. The input
 /// tap converts audio on AVAudioEngine's tap thread with objects it owns, then hops to
 /// `audioQueue` to emit, so start/stop and chunk delivery stay ordered. `hasListeners` is written
@@ -85,6 +91,8 @@ public final class SWAAudioBridge: RCTEventEmitter {
   private var captureChunkSeq: Int = 0
   private var lastInputLevelEmit: CFTimeInterval = 0
   private var lastOutputLevelEmit: CFTimeInterval = 0
+  /// PCM bytes queued in the current run of playback, for the end-to-end log.
+  private var playbackRunBytes = 0
 
   private let listenerLock = NSLock()
   private var listenersActive = false
@@ -197,6 +205,14 @@ public final class SWAAudioBridge: RCTEventEmitter {
       }
       self.captureIntent &+= 1
       let intent = self.captureIntent
+      if let clip = SWAE2E.micClip {
+        self.idleStopToken &+= 1
+        if !self.isCapturing {
+          self.startClipCapture(clip)
+        }
+        resolve(started)
+        return
+      }
       self.requestMicrophonePermission { granted in
         self.audioQueue.async {
           guard intent == self.captureIntent else {
@@ -270,11 +286,13 @@ public final class SWAAudioBridge: RCTEventEmitter {
             return
           } catch {
             NSLog("[SWAAudioBridge] playback unavailable: %@", error.localizedDescription)
+            SWAE2E.log("playback: unavailable: \(error.localizedDescription)")
             self.emit("swaAudioState", body: ["error": error.localizedDescription])
             return
           }
         }
         NSLog("[SWAAudioBridge] playback failed: %@", error.localizedDescription)
+        SWAE2E.log("playback: failed: \(error.localizedDescription)")
         self.emit("swaAudioState", body: ["error": error.localizedDescription])
       }
     }
@@ -349,9 +367,11 @@ public final class SWAAudioBridge: RCTEventEmitter {
     if !playerNode.isPlaying {
       playerNode.play()
     }
+    playbackRunBytes += rawData.count
     if !playbackActive {
       playbackActive = true
       emit("swaAudioState", body: ["playing": true])
+      SWAE2E.log("playback: started at \(Int(rate)) Hz on \(engineVoiceProcessing ? "the voice-processing engine" : "the plain engine")")
     }
   }
 
@@ -498,6 +518,54 @@ public final class SWAAudioBridge: RCTEventEmitter {
     }
   }
 
+  /// Starts a capture that plays the end-to-end test clip instead of the microphone.
+  private func startClipCapture(_ clip: Data) {
+    removeInputTap()
+    captureChunkSeq = 0
+    isCapturing = true
+    emit("swaAudioState", body: ["capturing": true, "sampleRate": 16_000])
+    SWAE2E.log("capture: started from the mic clip (\(clip.count) bytes)")
+    emitClipChunk(clip, offset: 0, generation: captureGeneration)
+  }
+
+  /// Emits the clip's next 100 ms and schedules the one after. `finishCapture` (or a new capture)
+  /// bumps `captureGeneration`, which stops the chain.
+  private func emitClipChunk(_ clip: Data, offset: Int, generation: UInt64) {
+    guard isCapturing, generation == captureGeneration else { return }
+    guard offset < clip.count else {
+      SWAE2E.log("capture: mic clip done after \(captureChunkSeq) chunks; silence until stopCapture")
+      return
+    }
+    let end = min(clip.count, offset + 3_200)
+    let chunk = clip.subdata(in: (clip.startIndex + offset)..<(clip.startIndex + end))
+    var sumSquares: Double = 0
+    chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+      for i in 0..<(chunk.count / 2) {
+        let sample = Double(Int16(bitPattern: UInt16(raw[2 * i]) | (UInt16(raw[2 * i + 1]) << 8))) / 32_768.0
+        sumSquares += sample * sample
+      }
+    }
+    let rms = sqrt(sumSquares / Double(max(1, chunk.count / 2)))
+    let level = min(1.0, rms * 4.2)
+    captureChunkSeq += 1
+    emit(
+      "SWAAudioChunk",
+      body: [
+        "seq": captureChunkSeq,
+        "pcm16Base64": chunk.base64EncodedString(),
+        "sampleRate": 16_000,
+        "final": false,
+        "level": level,
+        "rms": rms,
+      ]
+    )
+    emit("SWAAudioLevel", body: ["level": level, "source": "input"])
+    emit("swaInputLevel", body: ["level": level])
+    audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      self?.emitClipChunk(clip, offset: end, generation: generation)
+    }
+  }
+
   /// Ends the running capture, if any: removes the tap (chunks still in flight from it are
   /// dropped), then emits the capture's single `final` chunk. Safe to call repeatedly.
   private func finishCapture(error: String?) {
@@ -630,7 +698,8 @@ public final class SWAAudioBridge: RCTEventEmitter {
   /// Restarts capture on the current engine after it stopped itself (device change, media
   /// reset). If that fails the capture ends, with its final chunk.
   private func restartCaptureAfterEngineStop() {
-    guard isCapturing else { return }
+    // A clip capture (end-to-end test) does not use the engine.
+    guard isCapturing, SWAE2E.micClip == nil else { return }
     do {
       try startCaptureNow()
     } catch {
@@ -806,6 +875,8 @@ public final class SWAAudioBridge: RCTEventEmitter {
   }
 
   private func emitPlaybackEnded(reason: String) {
+    SWAE2E.log("playback: ended (\(reason)) after \(playbackRunBytes) bytes")
+    playbackRunBytes = 0
     emit("SWAPlaybackEnded", body: ["reason": reason])
     emit("SWAAudioLevel", body: ["level": 0.0, "source": "output"])
     emit("swaOutputLevel", body: ["level": 0.0])

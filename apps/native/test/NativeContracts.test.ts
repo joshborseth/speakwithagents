@@ -63,8 +63,14 @@ describe("SWAGatewaySettings contract", () => {
           personalUrl: "wss://a.example/rpc?token=t",
           workUrl: null,
           storage: "keychain",
-          demo: true
+          demo: true,
+          e2e: null
         })
+        // Launched for the end-to-end test (-swa.e2e.gatewayUrl, -swa.e2e.micClip).
+        loadResult = { storage: "keychain", e2e: { gatewayUrl: "ws://127.0.0.1:9/rpc?token=t", talk: true } }
+        expect((yield* store.load).e2e).toEqual({ gatewayUrl: "ws://127.0.0.1:9/rpc?token=t", talk: true })
+        loadResult = { storage: "keychain", e2e: { gatewayUrl: "ws://127.0.0.1:9/rpc?token=t" } }
+        expect((yield* store.load).e2e).toEqual({ gatewayUrl: "ws://127.0.0.1:9/rpc?token=t", talk: false })
         // Older Swift builds send no `demo` key.
         loadResult = { personalUrl: "", storage: "memory" }
         const older = yield* store.load

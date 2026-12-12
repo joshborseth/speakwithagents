@@ -8,6 +8,9 @@
 #      Living Tangle, animating even where the system asks for reduced motion). Two window
 #      captures 2 s apart must differ (the tangle moves), and the hold-to-talk button must
 #      show in the bottom dock (a warning for now, see DOCK_* below).
+#   3. gateway: the real app against a demo gateway on this Mac, with one voice turn from a
+#      recorded clip. See lib/gateway-e2e.sh for what is checked. SWA_SMOKE_GATEWAY_E2E=0
+#      skips it.
 #
 #   apps/native/scripts/macos-launch-smoke.sh <SpeakWithAgents.app> <out-dir>
 #
@@ -28,6 +31,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/smoke-common.sh
 source "$SCRIPT_DIR/lib/smoke-common.sh"
+# shellcheck source=lib/gateway-e2e.sh
+source "$SCRIPT_DIR/lib/gateway-e2e.sh"
 
 if [[ $# -lt 2 ]]; then
   echo "usage: $0 <SpeakWithAgents.app> <out-dir>" >&2
@@ -73,6 +78,7 @@ LOG_PID=""
 cleanup() {
   smoke_stop_background "$APP_PID" TERM
   smoke_stop_background "$LOG_PID"
+  e2e_stop_gateway
   rm -rf "$TOOLS"
 }
 trap cleanup EXIT
@@ -166,8 +172,74 @@ launch() {
   smoke_category_lines "$name" Window warn "$dir/os-log-show.txt" "$dir/os-log.txt"
 }
 
+# The app against a demo gateway, with one voice turn (see lib/gateway-e2e.sh).
+launch_gateway_e2e() {
+  local name=e2e
+  local dir="$OUT/$name"
+  mkdir -p "$dir"
+  smoke_log "Launch '$name' against a demo gateway"
+  e2e_start_gateway "$name" "$dir" || return 0
+  if e2e_app_e2e agents >"$dir/gateway-agents.txt" 2>"$dir/gateway-agents.err" && [[ -s "$dir/gateway-agents.txt" ]]; then
+    smoke_record pass "$name: gateway lists its demo agents" "$(cut -f1 "$dir/gateway-agents.txt" | tr '\n' ' ')"
+  else
+    smoke_record fail "$name: gateway lists its demo agents" "$(tail -c 300 "$dir/gateway-agents.err")"
+  fi
+  local report="$dir/app-report.txt"
+  rm -f "$report"
+
+  log stream --level debug --style compact --predicate "process == \"$EXECUTABLE\"" >"$dir/os-log.txt" 2>&1 &
+  LOG_PID=$!
+  sleep 2
+  # The URL carries the throwaway token of this gateway; it is not echoed.
+  "$BINARY" -swa.e2e.gatewayUrl "$E2E_URL" -swa.e2e.micClip "$E2E_CLIP" -swa.e2e.reportFile "$report" \
+    >"$dir/stdout.txt" 2>"$dir/stderr.txt" &
+  APP_PID=$!
+  local pid="$APP_PID"
+  smoke_log "pid $pid"
+
+  local wid=""
+  if ! e2e_wait_line "$report" ' (PASS|FAIL) agents|FAIL connected| DONE$' 90; then
+    smoke_record fail "$name: app showed the agents" "no agents line in the app report after 90s"
+  fi
+  if kill -0 "$pid" 2>/dev/null && wid="$(window_id "$pid")"; then
+    screencapture -x -o -l "$wid" "$dir/$name-agents.png" >/dev/null 2>&1 || true
+    smoke_check_screenshot "$name" "$dir/$name-agents.png" "$CROP_TOP" "$CROP_BOTTOM"
+    e2e_check_agents_on_screen "$name" "$dir/$name-agents.png" "$dir/gateway-agents.txt" "$TOOLS"
+  else
+    screencapture -x "$dir/$name-screen.png" >/dev/null 2>&1 || true
+    smoke_record fail "$name: window" "no on-screen window to check for the agents"
+  fi
+  e2e_gateway_check "$name" "$dir" connected --timeout 20
+
+  if e2e_wait_line "$report" ' (PASS|FAIL) reply:| DONE$' "$E2E_TIMEOUT" && [[ -n "$wid" ]]; then
+    screencapture -x -o -l "$wid" "$dir/$name-reply.png" >/dev/null 2>&1 || true
+  fi
+  e2e_wait_line "$report" ' DONE$' "$E2E_TIMEOUT" || true
+  # At least 90% of the clip must reach the gateway.
+  e2e_gateway_check "$name" "$dir" voice --timeout 20 --min-mic-bytes $(($(wc -c <"$E2E_CLIP") * 9 / 10))
+
+  if kill -0 "$pid" 2>/dev/null; then
+    smoke_record pass "$name: still running after the voice turn" "pid $pid"
+  else
+    smoke_record fail "$name: still running after the voice turn" "the app exited or crashed"
+  fi
+  e2e_record_app_report "$name" "$report"
+
+  smoke_stop_background "$APP_PID" TERM
+  APP_PID=""
+  smoke_stop_background "$LOG_PID"
+  LOG_PID=""
+  e2e_stop_gateway "$dir"
+  log show --style compact --info --debug --last 3m --predicate "process == \"$EXECUTABLE\"" \
+    >"$dir/os-log-show.txt" 2>&1 || true
+  smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt"
+}
+
 launch first-run plain
 launch demo demo -swa.demo YES -swa.forceMotion YES
+if [[ "${SWA_SMOKE_GATEWAY_E2E:-1}" == "1" ]]; then
+  launch_gateway_e2e
+fi
 
 # ReportCrash writes reports a few seconds after a crash.
 sleep 5
