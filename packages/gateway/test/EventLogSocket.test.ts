@@ -154,7 +154,7 @@ describe("/status activity over a real WebSocket", () => {
       )
       const activity = (status as { activity: any }).activity
       expect(activity.rpcs).toMatchObject({ SubscribeEvents: 1, ListSpeechHistory: 1, OpenMic: 1, PushAudio: 3, CloseMic: 1 })
-      expect(activity.mic).toEqual({ opened: 1, closed: 1, chunks: 3, bytes: 19_200, transcribed: 1, empty: 0 })
+      expect(activity.mic).toEqual({ opened: 1, closed: 1, chunks: 3, bytes: 19_200, transcribed: 1, empty: 0, ignored: 0 })
       const client = activity.clients[clientId]
       expect(client).toMatchObject({ subscriptions: 1, subscribed: 1, micSessions: 1 })
       expect(client.snapshots).toBeGreaterThanOrEqual(1)

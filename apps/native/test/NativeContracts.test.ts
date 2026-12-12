@@ -1,6 +1,6 @@
 import * as Native from "@effect/ui-native/Native"
 import { describe, expect, it } from "@effect/vitest"
-import { AgentId, AudioChunk } from "@swa/protocol"
+import { AudioChunk } from "@swa/protocol"
 import { Effect, Fiber, Layer, Stream } from "effect"
 import { AudioBridge } from "../src/services/AudioBridge.ts"
 import { GatewaySettingsStore } from "../src/services/GatewaySettingsStore.ts"
@@ -168,33 +168,35 @@ describe("SWAMenuBarAndHotkey contract", () => {
       const native = makeDevice({ SWAMenuBarAndHotkey: { addListener: noop, removeListeners: noop, updateMenuBar: noop } })
       yield* Effect.gen(function*() {
         const hotkey = yield* GlobalHotkeyService
-        const fiber = yield* hotkey.hotkeyEvents.pipe(Stream.take(5), Stream.runCollect, Effect.forkChild)
+        const fiber = yield* hotkey.hotkeyEvents.pipe(Stream.take(6), Stream.runCollect, Effect.forkChild)
         yield* Effect.yieldNow
-        native.emit("SWAHotkeyEvent", { type: "down" })
+        native.emit("SWAHotkeyEvent", { type: "down", hotkey: "option+space", state: "down" })
         native.emit("SWAHotkeyEvent", { type: "unknown" })
+        // The release does nothing: the press already toggled mute.
         native.emit("SWAHotkeyEvent", { type: "up" })
         native.emit("SWAHotkeyEvent", { type: "toggleHandsFree", enabled: true })
-        native.emit("swaMenuAction", { action: "toggleHandsFree" })
+        native.emit("SWAHotkeyEvent", { type: "toggleHandsFree" })
         native.emit("swaMenuAction", { action: "selectAgent", agentId: "agent-george" })
         native.emit("SWAHotkeyEvent", { type: "openSettings" })
-        const received = Array.from(yield* Fiber.join(fiber))
-        // Hotkey and menu events are separate native streams, so only each one's own order holds.
-        expect(received.filter((e) => e._tag !== "SelectAgent")).toEqual([
-          HotkeyEvent.TalkDown,
-          HotkeyEvent.TalkUp,
-          HotkeyEvent.SetHandsFree(true),
-          HotkeyEvent.OpenSettings
+        native.emit("SWAHotkeyEvent", { type: "openTranscript" })
+        native.emit("SWAHotkeyEvent", { type: "openWindow" })
+        expect(Array.from(yield* Fiber.join(fiber))).toEqual([
+          HotkeyEvent.ToggleMute,
+          HotkeyEvent.SetLive(true),
+          HotkeyEvent.SetLive(null),
+          HotkeyEvent.OpenSettings,
+          HotkeyEvent.OpenTranscript,
+          HotkeyEvent.OpenWindow
         ])
-        expect(received).toContainEqual(HotkeyEvent.SelectAgent(AgentId.make("agent-george")))
       }).pipe(Effect.provide(GlobalHotkeyService.layerNative.pipe(Layer.provide(native.layer))))
     }))
 
   it.effect("sends the menu bar only what changed", () =>
     Effect.gen(function*() {
-      const native = makeDevice({ SWAMenuBarAndHotkey: { updateMenuBar: noop } })
+      const native = makeDevice({ SWAMenuBarAndHotkey: { updateMenuBar: noop, openMainWindow: noop } })
       const payload = (handsFree: boolean): MenuBarPayload => ({
         waitingCount: 1,
-        status: "Idle",
+        status: "Listening",
         colorHex: "#ffffff",
         handsFree,
         waitingAgents: [{ id: "agent-george", name: "George", thread: "Auth", environment: "work", colorHex: "#00ff00" }]
@@ -205,6 +207,9 @@ describe("SWAMenuBarAndHotkey contract", () => {
         yield* hotkey.updateMenuBar(payload(false))
         yield* hotkey.updateMenuBar(payload(true))
         expect(native.calls.filter((c) => c.method === "updateMenuBar")).toHaveLength(2)
+        // "Nova, show me" on a Mac: the window comes forward through the menu-bar module.
+        yield* hotkey.openMainWindow
+        expect(native.calls.filter((c) => c.method === "openMainWindow")).toHaveLength(1)
       }).pipe(Effect.provide(GlobalHotkeyService.layerNative.pipe(Layer.provide(native.layer))))
     }))
 })
@@ -217,15 +222,36 @@ describe("SWALiveActivity contract", () => {
     environment: "work",
     colorHex: "#00ff00",
     waitingCount: 1,
-    waitingAgentName: "George"
+    waitingAgentName: "George",
+    status: null,
+    quiet: false
   })
 
   it("sends lower-case phase tokens the widget understands", () => {
-    expect(toNativeLiveActivity(payload("Idle")).phase).toBe("idle")
-    expect(toNativeLiveActivity(payload("AgentSpeaking")).phase).toBe("speaking")
-    expect(toNativeLiveActivity(payload("HostSpeaking")).phase).toBe("speaking")
-    expect(toNativeLiveActivity(payload("HandsFree")).phase).toBe("handsfree")
-    expect(toNativeLiveActivity(payload("Waiting"))).toMatchObject({ phase: "waiting", caption: "George needs you" })
+    const phases = ["Offline", "Muted", "Listening", "Hearing", "Thinking", "HostSpeaking", "AgentSpeaking"] as const
+    expect(phases.map((p) => toNativeLiveActivity(payload(p)).phase)).toEqual([
+      "offline",
+      "muted",
+      "listening",
+      "hearing",
+      "thinking",
+      "hostspeaking",
+      "agentspeaking"
+    ])
+    expect(toNativeLiveActivity(payload("Listening"))).toMatchObject({ caption: "George needs you" })
+    expect(toNativeLiveActivity(payload("AgentSpeaking"))).toMatchObject({ caption: "Auth refactor" })
+  })
+
+  it("shows quiet as its own token, and a resting status line in place of the thread", () => {
+    const resting = { ...payload("Muted"), waitingAgentName: null, waitingCount: 0 }
+    expect(toNativeLiveActivity({ ...resting, status: "Quiet. Say “Nova”.", quiet: true })).toMatchObject({
+      phase: "quiet",
+      caption: "Quiet. Say “Nova”."
+    })
+    expect(toNativeLiveActivity({ ...resting, status: "Reconnecting the microphone…" })).toMatchObject({
+      phase: "muted",
+      caption: "Reconnecting the microphone…"
+    })
   })
 
   it.effect("skips updates that change nothing (ActivityKit rate-limits them)", () =>
@@ -233,10 +259,10 @@ describe("SWALiveActivity contract", () => {
       const native = makeDevice({ SWALiveActivity: { sync: noop } })
       yield* Effect.gen(function*() {
         const live = yield* LiveActivityService
-        yield* live.sync(payload("Idle"))
-        yield* live.sync(payload("Idle"))
-        yield* live.sync(payload("Waiting"))
-        expect(native.calls.map((c) => (c.args[0] as { phase: string }).phase)).toEqual(["idle", "waiting"])
+        yield* live.sync(payload("Listening"))
+        yield* live.sync(payload("Listening"))
+        yield* live.sync(payload("Muted"))
+        expect(native.calls.map((c) => (c.args[0] as { phase: string }).phase)).toEqual(["listening", "muted"])
       }).pipe(Effect.provide(LiveActivityService.layerNative.pipe(Layer.provide(native.layer))))
     }))
 })

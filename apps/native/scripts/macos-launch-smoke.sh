@@ -5,9 +5,8 @@
 #
 #   1. first-run: a plain launch (expected: the gateway settings screen).
 #   2. demo: launched with `-swa.demo YES -swa.forceMotion YES` (the demo agents and the
-#      Living Tangle, animating even where the system asks for reduced motion). Two window
-#      captures 2 s apart must differ (the tangle moves), and the hold-to-talk button must
-#      show in the bottom dock (a warning for now, see DOCK_* below).
+#      Living Tangle, animating even where the system asks for reduced motion; no
+#      microphone). Two window captures 2 s apart must differ (the tangle moves).
 #   3. gateway: the real app against a demo gateway on this Mac, with one voice turn from a
 #      recorded clip. See lib/gateway-e2e.sh for what is checked. SWA_SMOKE_GATEWAY_E2E=0
 #      skips it.
@@ -24,8 +23,9 @@
 # saved gateway URLs before it opens the main screen instead of settings.
 # Also fails when the title bar strip of either window capture is near white. The
 # LivingTangle and Window os_log lines of each launch are copied into summary.md.
-# Environment: SWA_SMOKE_WAIT_SECONDS (15), SWA_SMOKE_MIN_CHANGE (0.002),
-# SWA_SMOKE_MIN_DOCK_WHITE (0.05).
+# No launch asks for the microphone: first-run and demo never capture, and the e2e launch
+# plays a recorded clip instead of opening the microphone, so no permission dialog can block.
+# Environment: SWA_SMOKE_WAIT_SECONDS (15), SWA_SMOKE_MIN_CHANGE (0.002).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,21 +44,10 @@ EXECUTABLE="$(smoke_plist_get "$APP/Contents/Info.plist" CFBundleExecutable)"
 BINARY="$APP/Contents/MacOS/$EXECUTABLE"
 # The window's title bar is system chrome.
 CROP_TOP=0.06
-# Top strip checked for a white title bar: 24 pt of the runner's 681 pt window (about 0.035),
-# a little less in taller windows. The traffic lights (left 12%) are left out.
+# Top strip checked for a white title bar: 0.035 of the 560 pt window is about 20 pt, inside
+# the 28 pt title bar. The traffic lights (left 12%) are left out.
 TITLEBAR_Y1=0.035
 CROP_BOTTOM=0.0
-# Band around the bottom dock's hold-to-talk button, as fractions of the window capture. The
-# dock sits 26 pt above the bottom (design/mockups/nocturne-d-synapse.html), centered in the
-# area right of the 248 pt agent list; the button is at least 224 pt wide and 48 pt tall.
-# In the runner's 1024x681 window it spans x 0.51-0.73, y 0.88-0.95; in a 1280x800 window
-# x 0.51-0.68. Only a warning until a run has shown the button drawn there; then pass
-# `fail` to smoke_check_dock.
-DOCK_X0=0.45
-DOCK_X1=0.80
-DOCK_Y0=0.84
-DOCK_Y1=0.99
-DOCK_SEVERITY=warn
 
 smoke_init "$OUT" "macOS"
 MARKER="$OUT/.started"
@@ -140,7 +129,6 @@ launch() {
     smoke_check_screenshot "$name" "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"
     smoke_check_titlebar "$name" "$dir/$name.png" "$TITLEBAR_Y1"
     if [[ "$mode" == "demo" ]]; then
-      smoke_check_dock "$name" "$dir/$name.png" "$DOCK_X0" "$DOCK_X1" "$DOCK_Y0" "$DOCK_Y1" "$DOCK_SEVERITY"
       sleep 2
       screencapture -x -o -l "$wid" "$dir/$name-2.png" >/dev/null 2>&1 || true
       smoke_compare_screenshots "$name" "$dir/$name.png" "$dir/$name-2.png" "$CROP_TOP" "$CROP_BOTTOM" || true

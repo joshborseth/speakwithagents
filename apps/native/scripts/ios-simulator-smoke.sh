@@ -5,9 +5,8 @@
 #
 #   1. first-run: a plain launch on a fresh install (expected: the gateway settings screen).
 #   2. demo: launched with `-swa.demo YES -swa.forceMotion YES` (the demo agents and the
-#      Living Tangle, animating even where the system asks for reduced motion). Two
-#      screenshots 2 s apart must differ (the tangle moves), and the hold-to-talk button
-#      must show in the bottom dock (a warning for now, see DOCK_* below). A screen
+#      Living Tangle, animating even where the system asks for reduced motion; no
+#      microphone). Two screenshots 2 s apart must differ (the tangle moves). A screen
 #      recording is kept only when the motion check fails.
 #   3. gateway: the real app against a demo gateway on this Mac, which it reaches through the
 #      simulator's shared loopback, with one voice turn from a recorded clip. See
@@ -19,7 +18,7 @@
 # with Xcode; the simulator is picked with pick-ios-simulator.sh unless a UDID is given.
 # The LivingTangle os_log lines of each launch are copied into summary.md.
 # Environment: SWA_SMOKE_WAIT_SECONDS (15), SWA_SMOKE_VIDEO (1; 0 skips the recording),
-# SWA_SMOKE_MIN_CHANGE (0.002), SWA_SMOKE_MIN_DOCK_WHITE (0.05).
+# SWA_SMOKE_MIN_CHANGE (0.002).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,16 +43,6 @@ EXECUTABLE="$(smoke_plist_get "$APP/Info.plist" CFBundleExecutable)"
 # Status bar (top) and home indicator (bottom) are system chrome, not the app.
 CROP_TOP=0.08
 CROP_BOTTOM=0.05
-# Band around the bottom dock's hold-to-talk button, as fractions of the screenshot: the
-# dock is centered 38 pt above the bottom (design/mockups/nocturne-d-synapse.html) and the
-# button is at least 180 pt wide and 48 pt tall. On a 402x874 pt iPhone the button spans
-# x 0.28-0.72, y 0.87-0.93; the band leaves room for other iPhone sizes. Only a warning
-# until a run has shown the button drawn there; then pass `fail` to smoke_check_dock.
-DOCK_X0=0.25
-DOCK_X1=0.75
-DOCK_Y0=0.84
-DOCK_Y1=0.97
-DOCK_SEVERITY=warn
 
 smoke_init "$OUT" "iOS simulator"
 MARKER="$OUT/.started"
@@ -87,8 +76,9 @@ else
   smoke_record fail "install" "$(tail -c 300 "$OUT/install.log")"
   smoke_finish
 fi
-# The app asks for the microphone only when the user first talks; granting it up front keeps
-# a permission prompt out of the screenshots if that ever changes.
+# A connected app starts listening at once, so it asks for the microphone as soon as it
+# reaches a gateway. Granting it up front keeps a permission prompt off the screen even if a
+# launch opens the real microphone (the e2e launch plays a recorded clip instead).
 xcrun simctl privacy "$UDID" grant microphone "$BUNDLE_ID" >/dev/null 2>&1 ||
   smoke_record warn "microphone permission" "simctl privacy grant failed"
 
@@ -156,7 +146,6 @@ launch() {
   smoke_check_screenshot "$name" "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"
   local moved=0
   if [[ "$mode" == "demo" ]]; then
-    smoke_check_dock "$name" "$dir/$name.png" "$DOCK_X0" "$DOCK_X1" "$DOCK_Y0" "$DOCK_Y1" "$DOCK_SEVERITY"
     sleep 2
     xcrun simctl io "$UDID" screenshot --type=png "$dir/$name-2.png" >/dev/null 2>&1 || true
     if smoke_compare_screenshots "$name" "$dir/$name.png" "$dir/$name-2.png" "$CROP_TOP" "$CROP_BOTTOM"; then

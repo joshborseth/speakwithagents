@@ -165,3 +165,21 @@ export const validateDrafts = (drafts: { readonly personal: string; readonly wor
   }
   return { _tag: "Valid", urls: { personalUrl: personal.url, workUrl: work.url } }
 }
+
+/**
+ * The gateway URLs in clipboard text, when it holds one or two valid ones and nothing else:
+ * the first is the gateway, the second the second gateway, separated by whitespace or line
+ * breaks. Anything else (other words around them, a third URL) is null: text that only looks
+ * close must never connect anywhere.
+ */
+export const pairingUrlsIn = (text: string): GatewayUrls | null => {
+  const parts = text.trim().split(/\s+/).filter((p) => p.length > 0)
+  if (parts.length < 1 || parts.length > 2) return null
+  const urls: Array<string> = []
+  for (const part of parts) {
+    const parsed = parseGatewayUrl(part)
+    if (parsed._tag === "Invalid") return null
+    urls.push(parsed.value.url)
+  }
+  return { personalUrl: urls[0]!, workUrl: urls[1] ?? null }
+}

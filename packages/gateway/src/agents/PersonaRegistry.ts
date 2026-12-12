@@ -1,5 +1,6 @@
-import { ALL_AGENT_PERSONAS, type Persona } from "@swa/protocol"
-import { Clock, Context, Effect, Layer, Semaphore } from "effect"
+import { ALL_AGENT_PERSONAS, type Environment, type Persona, personasFor } from "@swa/protocol"
+import { Clock, Context, Effect, Layer, Option, Semaphore } from "effect"
+import { GatewayConfig } from "../config/GatewayConfig.ts"
 import { GatewayStore, type PersonaAssignmentRow } from "../store/GatewayStore.ts"
 
 /** A name is never taken from a thread seen this recently, even if it is not listed right now. */
@@ -37,6 +38,8 @@ export const assignPersonas = (args: {
   const protectMs = args.protectMs ?? PERSONA_PROTECT_MS
   const poolById = new Map(pool.map((p) => [p.id, p]))
   const byThread = new Map(existing.filter((r) => poolById.has(r.personaId)).map((r) => [r.threadId, r]))
+  // A thread stored under a persona outside the pool (the other environment's) is renamed.
+  const storedOutside = new Set(existing.filter((r) => !poolById.has(r.personaId)).map((r) => r.threadId))
   const ids = [...new Set(threadIds)].slice(0, pool.length)
 
   // The holder of each persona: the most recently seen row (then the most recent assignment).
@@ -84,7 +87,7 @@ export const assignPersonas = (args: {
     if (!pick) break
     const previousHolder = holder.get(pick.id)
     if (previousHolder && previousHolder.threadId !== id) deleted.add(previousHolder.threadId)
-    if (byThread.has(id) && byThread.get(id)!.personaId !== pick.id) renamed.push(id)
+    if ((byThread.has(id) && byThread.get(id)!.personaId !== pick.id) || storedOutside.has(id)) renamed.push(id)
     claimed.set(pick.id, id)
     result.set(id, pick)
     deleted.delete(id)
@@ -101,6 +104,13 @@ const demoPreference = (threadId: string): string | undefined => {
   return ALL_AGENT_PERSONAS.find((p) => lower === `thread-${p.id}`)?.id
 }
 
+/**
+ * The pool a registry names agents from: its environment's (`personasFor`) when the gateway's
+ * config is present, else every persona (tests that build a router without a config).
+ */
+export const personaPool = (environment: Environment | undefined): ReadonlyArray<Persona> =>
+  environment ? personasFor(environment) : ALL_AGENT_PERSONAS
+
 export class PersonaRegistry extends Context.Service<PersonaRegistry, {
   readonly poolSize: number
   /** Personas for one listing: unique within it and stable across restarts. */
@@ -111,10 +121,17 @@ export class PersonaRegistry extends Context.Service<PersonaRegistry, {
   ) => Effect.Effect<{ readonly personas: ReadonlyMap<string, Persona>; readonly renamed: ReadonlyArray<string> }>
 }>()("swa/PersonaRegistry") {}
 
+/**
+ * Names are stored per thread and kept across restarts. The pool is the gateway's environment's
+ * (read from `GatewayConfig` when it is provided); a stored name from the other pool is replaced
+ * and reported as a rename.
+ */
 export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewayStore> = Layer.effect(
   PersonaRegistry,
   Effect.gen(function*() {
     const store = yield* GatewayStore
+    const config = yield* Effect.serviceOption(GatewayConfig)
+    const pool = personaPool(Option.getOrUndefined(Option.map(config, (c) => c.environment)))
     const lock = yield* Semaphore.make(1)
     const assignReporting = (threadIds: ReadonlyArray<string>) =>
       lock.withPermits(1)(
@@ -125,7 +142,7 @@ export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewaySto
           const { personas, rows, deleted, renamed } = assignPersonas({
             threadIds,
             existing,
-            pool: ALL_AGENT_PERSONAS,
+            pool,
             nowMs: yield* Clock.currentTimeMillis,
             preferred: demoPreference
           })
@@ -135,7 +152,7 @@ export const PersonaRegistryLive: Layer.Layer<PersonaRegistry, never, GatewaySto
         })
       )
     return {
-      poolSize: ALL_AGENT_PERSONAS.length,
+      poolSize: pool.length,
       assignReporting,
       assign: (threadIds) => Effect.map(assignReporting(threadIds), (r) => r.personas)
     }

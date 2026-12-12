@@ -6,15 +6,20 @@
  *
  *   APPROVE / DECLINE  "approve George", "George, approve that", "approve George's migration",
  *                      "approve the request from George", "George, yes", "George, don't"
- *   STOP               "stop Michael", "Michael stop", "stop Michael's run", "tell Michael to stop"
- *   TELL               "tell/ask/have/message/let Michael (to|that) ...", "Michael, ...",
- *                      "Michael add a retry header" (no comma: an uncommon name and an imperative)
+ *   STOP               "stop Michael", "Michael, stop", "stop Michael's run", "tell Michael to stop"
+ *   TELL               "tell/ask/have/message/let Michael (to|that) ...", "Michael, ..."
  *   START              "start a new thread (in <project>) (to|for|about|called ... <task>)"
+ *
+ * Typed text (`strict: false`) also accepts a name with no pause after it ("Michael stop",
+ * "Michael add a retry header" for a name that is not an everyday word) and a name at the end
+ * ("go ahead, George"). Words from the always-on mic (`strict: true`) do not: there a name only
+ * addresses an agent as a leading vocative with a pause or right after an addressing verb, so a
+ * colleague saying "George go ahead" or "yes George" on a call acts on nothing.
  *
  * Anything else (a question, a negation, a condition or hedge, past or future tense, reported
  * speech, a self-correction, a second command) does not parse, so nothing happens.
  */
-import type { Agent } from "@swa/protocol"
+import type { Agent, Presence } from "@swa/protocol"
 
 /**
  * Contractions as speech-to-text often writes them, without the apostrophe ("dont", "cant"):
@@ -24,7 +29,8 @@ const CONTRACTIONS: Readonly<Record<string, string>> = {
   dont: "don't", doesnt: "doesn't", didnt: "didn't", wont: "won't", cant: "can't", cannot: "can't",
   shouldnt: "shouldn't", wouldnt: "wouldn't", couldnt: "couldn't", isnt: "isn't", arent: "aren't",
   wasnt: "wasn't", werent: "weren't", havent: "haven't", hasnt: "hasn't", hadnt: "hadn't", mustnt: "mustn't",
-  neednt: "needn't", aint: "ain't", im: "i'm", ive: "i've", youre: "you're", thats: "that's", whats: "what's"
+  neednt: "needn't", aint: "ain't", im: "i'm", ive: "i've", youre: "you're", thats: "that's", whats: "what's",
+  hows: "how's", whos: "who's", wheres: "where's"
 }
 /** One word: lower case, straight apostrophe, the apostrophe form of a contraction. */
 const canonicalWord = (word: string): string => {
@@ -308,13 +314,16 @@ const POSSESSIVE: TargetForm = { common: false, title: false, possessive: true }
 
 /**
  * The agent addressed at the start of an utterance: "George, ..." (any name or "the X thread, ..."
- * with the pause), or "George ..." with no pause for a name that is not an everyday word.
+ * with the pause), or, unless `strict`, "George ..." with no pause for a name that is not an
+ * everyday word.
  */
-const addressed = (then: P): P =>
-  alt(
-    seq(target(ANY_NAME), reqComma, then),
-    seq(target(PLAIN_NAME), then)
-  )
+const addressed = (then: P, strict: boolean): P =>
+  strict
+    ? seq(target(ANY_NAME), reqComma, then)
+    : alt(
+      seq(target(ANY_NAME), reqComma, then),
+      seq(target(PLAIN_NAME), then)
+    )
 
 const APPROVE_V = lit("approve", "accept", "allow")
 const DECLINE_V = lit("decline", "deny", "reject")
@@ -339,42 +348,44 @@ const CASUAL_APPROVE = lit("yes", "yep", "yeah", "go ahead", "do it", "yes do it
 const CASUAL_DECLINE = lit("no", "nope", "don't", "do not", "don't do it", "do not do it", "no don't", "don't run it")
 
 /** Approve or decline with verb set `v` and casual words `k`. */
-const decisionForms = (v: P, k: P, focused: boolean): Array<P> => [
+const decisionForms = (v: P, k: P, focused: boolean, strict: boolean): Array<P> => [
   // approve George / approve, George / approve the billing webhook fix thread
   seq(v, comma, target(ANY_NAME)),
   // approve that George / approve it, Grace
   seq(v, OBJ, target(PLAIN_NAME)),
   seq(v, OBJ, reqComma, target(ANY_NAME)),
-  // George approve that / George, decline
-  addressed(seq(comma, v, opt(OBJ))),
+  // George, decline / (typed) George approve that
+  addressed(seq(comma, v, opt(OBJ)), strict),
   // approve George's request / approve George's session token migration
   seq(v, target(POSSESSIVE), np(3)),
   // approve the request from George / approve it for George (not with an everyday-word name)
   seq(v, OBJ, lit("for", "from", "by"), target(PLAIN_NAME)),
-  // George, yes / George go ahead / George, don't
-  addressed(seq(comma, capture("casual", k))),
-  // go ahead George / yes, George
-  seq(capture("casual", k), comma, target(PLAIN_NAME)),
-  seq(capture("casual", k), reqComma, target(ANY_NAME)),
+  // George, yes / George, don't / (typed) George go ahead
+  addressed(seq(comma, capture("casual", k)), strict),
+  // (typed) go ahead George / yes, George
+  ...(strict ? [] : [
+    seq(capture("casual", k), comma, target(PLAIN_NAME)),
+    seq(capture("casual", k), reqComma, target(ANY_NAME))
+  ]),
   ...(focused ? [seq(v, opt(OBJ)), capture("casual", k)] : [])
 ]
 
-const stopForms = (focused: boolean): Array<P> => [
+const stopForms = (focused: boolean, strict: boolean): Array<P> => [
   seq(STOP_V, comma, target(ANY_NAME)),
-  addressed(seq(comma, STOP_V, opt(STOP_OBJ))),
+  addressed(seq(comma, STOP_V, opt(STOP_OBJ)), strict),
   seq(STOP_V, STOP_OBJ, comma, target(PLAIN_NAME)),
   seq(STOP_V, target(POSSESSIVE), np(2)),
   ...(focused ? [seq(STOP_V, opt(STOP_OBJ))] : [])
 ]
 
 const TELL_V = lit("tell", "ask", "have", "message", "let")
-const tellForms: Array<P> = [
+const tellForms = (strict: boolean): Array<P> => [
   // tell Michael to ..., let Michael know ..., ask the billing webhook fix to ...
   seq(TELL_V, target({ common: true, title: "tell" }), opt(lit("know")), opt(lit("to", "that")), comma, restP),
   // Michael, ... / the login bug thread, ...
   seq(target(ANY_NAME), reqComma, restP),
-  // Michael add a retry header (no pause: checked for an imperative below)
-  seq(capture("casual", empty), target(PLAIN_NAME), restP)
+  // (typed) Michael add a retry header (no pause: checked for an imperative below)
+  ...(strict ? [] : [seq(capture("casual", empty), target(PLAIN_NAME), restP)])
 ]
 
 const START_V = lit("start", "spin up", "create", "open", "begin", "launch", "kick off")
@@ -429,7 +440,7 @@ const NOT_IMPERATIVE = new Set([
   "it", "that", "this", "who", "which", "what", "whose", "approved", "declined", "stopped", "finished", "done",
   "s", "'s", "got", "gets", "went", "goes", "came", "comes"
 ])
-const looksImperative = (word: string | undefined) =>
+export const looksImperative = (word: string | undefined) =>
   word !== undefined && !NOT_IMPERATIVE.has(word) && !/(?:ed|ing)$/.test(word) && !/[^su]s$/.test(word)
 
 // ---------------------------------------------------------------------------------------------
@@ -478,6 +489,11 @@ const onlyOne = <A extends { readonly target: Agent }>(found: ReadonlyArray<A>):
   return ids.size === 1 ? found[0]! : "ambiguous"
 }
 
+export interface ParseOptions {
+  /** Words from the always-on mic: only the addressing forms with a pause or a leading verb (see above). */
+  readonly strict?: boolean | undefined
+}
+
 /**
  * The explicit command in what the user said, if any. The whole utterance must be the command
  * (fillers and politeness aside). `focused` is the agent the user picked: then the name may be
@@ -486,8 +502,10 @@ const onlyOne = <A extends { readonly target: Agent }>(found: ReadonlyArray<A>):
 export const parseCommand = (
   text: string,
   agents: ReadonlyArray<Agent>,
-  focused: Agent | null = null
+  focused: Agent | null = null,
+  options: ParseOptions = {}
 ): VoiceCommand | null => {
+  const strict = options.strict === true
   const roster = focused && !agents.some((a) => a.id === focused.id) ? [...agents, focused] : agents
   const toks = stripFillers(tokenize(text))
   if (toks.length === 0) return null
@@ -509,7 +527,7 @@ export const parseCommand = (
     const withFocus = (caps: Caps) => caps.target ?? focused
     const decisions: Array<Extract<VoiceCommand, { _tag: "Approve" | "Decline" }>> = []
     for (const [tag, v, k] of [["Approve", APPROVE_V, CASUAL_APPROVE], ["Decline", DECLINE_V, CASUAL_DECLINE]] as const) {
-      for (const caps of fullMatches(alt(...decisionForms(v, k, focused !== null)), ctx)) {
+      for (const caps of fullMatches(alt(...decisionForms(v, k, focused !== null, strict)), ctx)) {
         const t = withFocus(caps)
         if (t) decisions.push({ _tag: tag, target: t, casual: caps.casual !== undefined, words: slice(text, toks, caps.casual) || text.trim() })
       }
@@ -521,7 +539,7 @@ export const parseCommand = (
     }
 
     // STOP
-    const stops = fullMatches(alt(...stopForms(focused !== null)), ctx)
+    const stops = fullMatches(alt(...stopForms(focused !== null, strict)), ctx)
       .map((caps) => withFocus(caps))
       .filter((t): t is Agent => t !== null)
       .map((t) => ({ _tag: "Stop" as const, target: t }))
@@ -533,7 +551,7 @@ export const parseCommand = (
 
   // TELL (a question to an agent is still words for it)
   const tells: Array<Extract<VoiceCommand, { _tag: "Tell" }>> = []
-  for (const caps of fullMatches(alt(...tellForms), ctx)) {
+  for (const caps of fullMatches(alt(...tellForms(strict)), ctx)) {
     if (!caps.target || !caps.rest) continue
     const restToks = toks.slice(caps.rest[0], caps.rest[1]).filter((t) => t.w !== ",")
     // "tell Michael and Emma to stop": two agents at once is nobody in particular.
@@ -552,7 +570,7 @@ export const parseCommand = (
   if (unsureText(tell.message, true)) return null
   if (tell.question) return tell
   // "George, decline that" / "tell Michael to stop": a command for the addressed agent.
-  const inner = parseCommand(tell.message, roster, tell.target)
+  const inner = parseCommand(tell.message, roster, tell.target, options)
   if (inner && inner._tag !== "Start") {
     // "Emma, approve George's request": a command for someone else inside words for Emma.
     if (inner.target.id !== tell.target.id) return null
@@ -576,6 +594,30 @@ const DECISION_ONLY: ReadonlySet<string> = new Set([
 export const isBareDecision = (text: string): boolean => {
   const words = stripFillers(tokenize(text)).filter((t) => t.w !== ",").map((t) => t.w).join(" ")
   return DECISION_ONLY.has(words)
+}
+
+/**
+ * Decision words that commit to an answer on their own. Acknowledgements ("okay", "fine",
+ * "alright", "sounds good") are left out: said right after an approval request they are as
+ * likely to mean "heard you" as "go ahead".
+ */
+const APPROVE_ONLY: ReadonlySet<string> = new Set([
+  "yes", "yeah", "yep", "yup", "sure", "go ahead", "do it", "go for it", "yes do it", "yes go ahead", "approve",
+  "approved", "approve it", "approve that"
+])
+const DECLINE_ONLY: ReadonlySet<string> = new Set([
+  "no", "nope", "nah", "don't", "do not", "don't do it", "do not do it", "no don't", "decline", "declined",
+  "decline it", "decline that"
+])
+
+/**
+ * The whole utterance as a bare decision with no name ("approve", "yes", "no thanks"), else
+ * null. A question ("yes?") or anything more ("yes but first...", "I don't know yet") is null.
+ */
+export const bareDecisionOf = (text: string): "accept" | "decline" | null => {
+  if (text.includes("?")) return null
+  const words = stripFillers(tokenize(text)).filter((t) => t.w !== ",").map((t) => t.w).join(" ")
+  return APPROVE_ONLY.has(words) ? "accept" : DECLINE_ONLY.has(words) ? "decline" : null
 }
 
 /**
@@ -654,3 +696,179 @@ export const looseTell = (text: string): { readonly phrase: string; readonly mes
   if (!phrase || !message || unsureText(message, true)) return null
   return { phrase, message }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The orchestrator's own requests: status, one agent's brief, presence, catch-up
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * What the user asks the orchestrator itself (how everyone is doing, one agent's brief, going
+ * quiet or waking up, catching up, showing or hiding the transcript), answered without the Host
+ * model so it is instant and works in demo mode. Like the commands, the WHOLE utterance must be the request (fillers and
+ * politeness aside): "mute the notifications in the settings page" is not "mute".
+ */
+export type OrchestratorIntent =
+  /** "how's everyone doing", "status", "roll call"; `needsYou`: "who needs me". */
+  | { readonly _tag: "Status"; readonly scope: "all" | "needsYou" }
+  /** "what's George up to", "how's George doing", "George, status". `name` is lower case. */
+  | { readonly _tag: "AboutAgent"; readonly name: string }
+  | { readonly _tag: "Presence"; readonly presence: Presence }
+  /** "catch me up", "what did I miss". */
+  | { readonly _tag: "CatchUp" }
+  /** "show me", "open the transcript" (`transcript`); "hide it", "close the transcript" (`main`). */
+  | { readonly _tag: "View"; readonly view: "transcript" | "main" }
+
+const GROUP = String.raw`(?:every ?one|everybody|all of you|you all|you guys|the team|all (?:of )?(?:my |the )?agents|(?:my|the) agents|things|everything|it)`
+
+const NEEDS_YOU_RE = new RegExp(
+  "^(?:" +
+    [
+      String.raw`who needs me`,
+      String.raw`who needs (?:my attention|an answer|an approval|anything|something)(?: from me)?`,
+      String.raw`(?:does )?any(?:one|body) need me`,
+      String.raw`is any(?:one|body) waiting (?:on|for) me`,
+      String.raw`who's waiting(?: on me| for me)?`,
+      String.raw`who is waiting(?: on me| for me)?`,
+      String.raw`what needs my attention`
+    ].join("|") +
+    ")$"
+)
+
+const STATUS_RE = new RegExp(
+  "^(?:" +
+    [
+      String.raw`(?:give me |get me )?(?:a |the )?(?:quick )?status(?: report| update| check)?(?: on (?:everyone|everybody|everything|all|the agents|my agents))?`,
+      String.raw`roll ?call`,
+      String.raw`how(?:'s| is| are) ${GROUP}(?: doing| going| getting on| looking)?`,
+      String.raw`how are we doing`,
+      String.raw`what(?:'s| is| are) (?:${GROUP}) (?:up to|doing|working on)`,
+      String.raw`what(?:'s| is) (?:going on|happening|the status|the situation|the latest)`,
+      String.raw`(?:give me |i need |can i get |let me have )?(?:an |a |the )?(?:quick )?(?:update|status update|rundown|overview)`,
+      String.raw`where are we(?: at)?`
+    ].join("|") +
+    ")$"
+)
+
+const CATCH_UP_RE = new RegExp(
+  "^(?:" +
+    [
+      String.raw`catch me up`,
+      String.raw`what did i miss`,
+      String.raw`what have i missed`,
+      String.raw`any updates?`,
+      String.raw`anything new`,
+      String.raw`what's new`,
+      String.raw`what is new`,
+      String.raw`fill me in`,
+      String.raw`what happened while i was (?:away|gone|out)`
+    ].join("|") +
+    ")$"
+)
+
+/** Coming back from quiet: "wake up", "I'm here", "you can talk". */
+const WAKE_RE =
+  /^(?:wake up|wake|unmute|unmute yourself|resume|start listening|you can talk(?: again)?|you can speak(?: again)?|i'm here|i am here|i'm back|i am back)$/
+
+const PRESENCE_RES: ReadonlyArray<readonly [Presence, RegExp]> = [
+  [
+    "muted",
+    /^(?:(?:go|be|stay|keep) quiet|quiet|mute|mute yourself|mute (?:the |your )?mic(?:rophone)?|go to sleep|sleep|stop listening|stand ?by|go on standby)$/
+  ],
+  [
+    "focus",
+    /^(?:hold (?:the |my |all |your )?updates|hold off on (?:the )?updates|focus mode|(?:turn on |enable |go into |switch to )(?:focus|quiet) mode|quiet mode|do not disturb|don't disturb me|no updates(?: for now| for)?)$/
+  ],
+  [
+    "live",
+    /^(?:resume updates|resume the updates|updates on|turn (?:the )?updates (?:back )?on|back to normal|(?:turn on |switch to )?(?:live|normal) mode|(?:turn off |exit |leave )(?:focus|quiet) mode)$/
+  ],
+  ["live", WAKE_RE]
+]
+
+/**
+ * Asking to see what is never spoken (the transcript: code, diffs, paths), or to put it away.
+ * Only these short phrases, whole: "show me how the login flow works" asks for work, not a view.
+ */
+const VIEW_RES: ReadonlyArray<readonly ["transcript" | "main", RegExp]> = [
+  [
+    "transcript",
+    /^(?:show me|show me (?:that|it|this|the code|the diff|the changes|the transcript|the history)|show (?:the |me the )?(?:code|diff|transcript|history)|open (?:the |my )?(?:transcript|history)|put (?:it|that|this) on (?:the )?screen|let me see (?:it|that|this|the code|the diff))$/
+  ],
+  [
+    "main",
+    /^(?:hide (?:it|that|this|the transcript|the history|the code)|close (?:it|that|this|the transcript|the history)|put (?:it|that|this) away)$/
+  ]
+]
+
+/** A wake phrase ("wake up", "I'm here", "unmute"): coming back from quiet. */
+export const isWakePhrase = (text: string): boolean => WAKE_RE.test(plainWords(text))
+
+/** The utterance as plain lower-case words, fillers and politeness off both ends. */
+const plainWords = (text: string): string =>
+  stripFillers(tokenize(text)).filter((t) => t.w !== ",").map((t) => t.w).join(" ")
+
+/** One agent asked about, by any of `names` (lower case). */
+const aboutRes = (n: string): ReadonlyArray<RegExp> => [
+  new RegExp(`^what(?:'s| is) (${n}) (?:up to|doing|working on)$`),
+  new RegExp(`^how(?:'s| is) (${n})(?: doing| going| getting on| coming along)?$`),
+  new RegExp(`^(?:what(?:'s| is) )?(${n})(?:'s)? status(?: report| update)?$`),
+  new RegExp(`^(?:what(?:'s| is) the )?status (?:of|on|for) (${n})$`),
+  new RegExp(`^(${n}) (?:what are you|what're you) (?:up to|doing|working on)$`),
+  new RegExp(`^(${n}) (?:how are you doing|how's it going|what's your status|give me an update|update)$`),
+  new RegExp(`^(?:give me |get me )?(?:an |a )?update (?:on|from) (${n})$`),
+  new RegExp(`^(?:any )?news (?:from|on) (${n})$`),
+  new RegExp(`^where(?:'s| is) (${n}) at$`)
+]
+
+/**
+ * The orchestrator request in the utterance, if the whole utterance is one. `names` are the
+ * persona names that may be asked about (this gateway's agents and the other gateway's).
+ */
+export const parseOrchestratorIntent = (text: string, names: ReadonlyArray<string>): OrchestratorIntent | null => {
+  const w = plainWords(text)
+  if (w.length === 0) return null
+  for (const [presence, re] of PRESENCE_RES) if (re.test(w)) return { _tag: "Presence", presence }
+  for (const [view, re] of VIEW_RES) if (re.test(w)) return { _tag: "View", view }
+  if (CATCH_UP_RE.test(w)) return { _tag: "CatchUp" }
+  if (NEEDS_YOU_RE.test(w)) return { _tag: "Status", scope: "needsYou" }
+  if (STATUS_RE.test(w)) return { _tag: "Status", scope: "all" }
+  const lower = names.map((n) => n.toLowerCase()).filter((n) => /^[a-z]+$/.test(n))
+  if (lower.length === 0) return null
+  const alternation = lower.map(escapeRe).join("|")
+  for (const re of aboutRes(alternation)) {
+    const m = w.match(re)
+    if (m) return { _tag: "AboutAgent", name: m[1]! }
+  }
+  return null
+}
+
+/** Filler, stalling, acknowledgement or asking to hear it again: said, but not an answer. */
+const NOT_AN_ANSWER_RE = new RegExp(
+  "^(?:" +
+    [
+      String.raw`(?:um+|uh+|erm+|hmm+|mm+|ah+|oh|huh|eh)`,
+      String.raw`(?:what|sorry|pardon|excuse me|come again|say (?:that|it) again|repeat (?:that|it)|one more time)`,
+      String.raw`(?:hang on|hold on|wait|one sec(?:ond)?|one moment|just a (?:sec|second|moment|minute)|wait a (?:sec|second|moment|minute)|give me a (?:sec|second|moment|minute))`,
+      String.raw`(?:let me think|let me think about (?:it|that)|i need to think(?: about (?:it|that))?|thinking)`,
+      String.raw`(?:i don't know|i do not know|i don't know yet|no idea|i'm not sure|not sure|i'm not sure yet|not sure yet|no clue|good question)`,
+      String.raw`(?:okay|ok|alright|all right|got it|right|cool|nice|thanks|thank you|mhm|uh huh)`
+    ].join("|") +
+    ")$"
+)
+
+/**
+ * Words that are not an answer to an agent's question even though one is awaited: a hedge or a
+ * question (`isTentative`), filler, stalling ("hang on", "let me think"), not knowing yet, an
+ * acknowledgement ("okay"), or asking to hear it again ("what?").
+ */
+export const isNotAnAnswer = (text: string): boolean => {
+  const w = plainWords(text)
+  if (w.length === 0) return true
+  // A plain yes or no ("no", "nope") answers a yes-or-no question.
+  if (bareDecisionOf(text) !== null) return false
+  return isTentative(text) || NOT_AN_ANSWER_RE.test(w) || /\b(?:let me think|hang on|hold on|i don't know)\b/.test(w)
+}
+
+/** "yes" to "Want the rest?": a plain yes, "go on", "sure". */
+export const isPlainYes = (text: string): boolean =>
+  /^(?:yes|yeah|yep|yup|sure|yes please|go on|go ahead|continue|keep going|tell me|okay|ok)$/.test(plainWords(text))

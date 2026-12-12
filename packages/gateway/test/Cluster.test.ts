@@ -12,7 +12,7 @@ import { AgentThreadState, offerTurn, PendingDelivery, resolveTurn } from "../sr
 import { DeliveriesLive } from "../src/cluster/ClusterLayer.ts"
 import { TurnDeliveries, type TurnOffer } from "../src/cluster/TurnDeliveries.ts"
 import { GatewayHub } from "../src/rpc/GatewayHub.ts"
-import { eventually, hubLayer, JournalRecorder, Recorder } from "./helpers.ts"
+import { eventually, hubLayer, JournalRecorder, presentAs, Recorder } from "./helpers.ts"
 import { NodeSqliteLive } from "./NodeSqlite.ts"
 
 const george = AgentId.make("thread-george")
@@ -144,23 +144,28 @@ describe("durable deliveries through the hub", () => {
       expect(yield* deliveries.offer(offer)).toBe("duplicate")
     }).pipe(Effect.provide(DeliveriesLive(60).pipe(Layer.provide(NodeSqliteLive(":memory:"))))), 30_000)
 
-  it.live("(d) a restart keeps pending deliveries and does not re-announce delivered turns", () =>
+  it.live("(d) a restart keeps held deliveries and does not re-announce delivered turns", () =>
     Effect.gen(function*() {
       const db = yield* tempDb
       const settledMichael = { _tag: "RunSettled", threadId: michael, runId: "run-m-1", outcome: "completed" } as const
 
-      // First run: George's reply waits to be heard; Michael's is spoken at once (hands-free).
+      // First run: Michael's reply is spoken as it arrives (live); George's waits while muted.
       yield* Effect.gen(function*() {
         const hub = yield* GatewayHub
         const deliveries = yield* TurnDeliveries
-        yield* hub.handleMilestone(settledGeorge)
-        yield* hub.setHandsFree("phone", true)
+        const events: Array<GatewayEvent> = []
+        yield* recordAll(hub, events)
+        yield* presentAs(hub, "phone", "live")
         yield* hub.handleMilestone(settledMichael)
-        yield* eventually(deliveries.isKnown(michael, "run:run-m-1"))
+        yield* eventually(Effect.sync(() => utterances(events).length === 1))
+        yield* eventually(deliveries.pending(michael).pipe(Effect.map((p) => p === null)))
+        yield* hub.setPresence("phone", "muted")
+        yield* hub.handleMilestone(settledGeorge)
         expect((yield* deliveries.pending(george))?.turnId).toBe("run:run-g-1")
+        expect(utterances(events)).toHaveLength(1)
       }).pipe(Effect.scoped, Effect.provide(hubLayer({ db })))
 
-      // Second run on the same database file (hands-free is per connection, so it is off now).
+      // Second run on the same database file (presence is per connection; nobody is connected).
       yield* Effect.gen(function*() {
         const hub = yield* GatewayHub
         const deliveries = yield* TurnDeliveries
@@ -187,7 +192,7 @@ describe("durable deliveries through the hub", () => {
       }).pipe(Effect.scoped, Effect.provide(hubLayer({ db })))
     }), 30_000)
 
-  it.live("(e) a turn spoken immediately is recorded as delivered and not offered again", () => {
+  it.live("(e) an announced turn is recorded as delivered and not offered again", () => {
     const recorder = new Recorder()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
@@ -195,12 +200,12 @@ describe("durable deliveries through the hub", () => {
       const events: Array<GatewayEvent> = []
       yield* recordAll(hub, events)
 
-      // Hands-free: George's settled run is spoken as it arrives.
-      yield* hub.setHandsFree("phone", true)
+      // Live: George's settled run is spoken once the floor is free.
+      yield* presentAs(hub, "phone", "live")
       yield* hub.handleMilestone(settledGeorge)
-      expect(utterances(events)).toHaveLength(1)
-      yield* eventually(deliveries.isKnown(george, "run:run-g-1"))
-      yield* hub.setHandsFree("phone", false)
+      yield* eventually(Effect.sync(() => utterances(events).length === 1))
+      yield* eventually(deliveries.pending(george).pipe(Effect.map((p) => p === null)))
+      yield* hub.setPresence("phone", "muted")
 
       // The same run again (a replay): not offered, not spoken.
       yield* hub.handleMilestone(settledGeorge)

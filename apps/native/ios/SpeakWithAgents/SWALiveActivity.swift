@@ -53,9 +53,9 @@ open class SWALiveActivityBridge: NSObject {
 
     let sessionId = Self.string(payload, "sessionId") ?? "default"
     let agentName = Self.string(payload, "agentName") ?? Self.string(payload, "speakerName") ?? "Host"
-    let caption = Self.string(payload, "caption") ?? Self.string(payload, "threadTitle") ?? "Ready to talk"
+    let caption = Self.string(payload, "caption") ?? Self.string(payload, "threadTitle") ?? ""
     let state = SWAVoiceActivityAttributes.ContentState(
-      phase: Self.string(payload, "phase") ?? "idle",
+      phase: Self.string(payload, "phase") ?? "listening",
       agentName: agentName,
       environment: Self.string(payload, "environment") ?? "both",
       colorHex: Self.string(payload, "colorHex") ?? "#B0BCEC",

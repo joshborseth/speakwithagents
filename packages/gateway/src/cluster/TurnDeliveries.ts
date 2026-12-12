@@ -36,7 +36,7 @@ export class TurnDeliveries extends Context.Service<TurnDeliveries, {
   /** Was this turn already spoken, heard or offered? */
   readonly isKnown: (agentId: AgentId, turnId: string) => Effect.Effect<boolean, DeliveryError>
   /**
-   * The turn was spoken to the user right away (they spoke to that agent, or hands-free is on):
+   * The turn was spoken to the user right away (they spoke to that agent, or the agent spoke up on its own):
    * never offer it, and drop any older pending turn of that agent.
    */
   readonly recordSpoken: (agentId: AgentId, turnId: string) => Effect.Effect<void, DeliveryError>

@@ -11,12 +11,11 @@
       images (to see whether an animation moved). Exits 3 when that share is below
       --min-change (default 0: never), else 0.
 
-  image-stats.py region <png> --x0 F --x1 F --y0 F --y1 F [--min-share F] [--max-share F]
+  image-stats.py region <png> --x0 F --x1 F --y0 F --y1 F [--max-share F]
       Prints a JSON line with the share of near-white pixels (every channel at least
       NEAR_WHITE_MIN, channels within NEAR_WHITE_SPREAD of each other) inside the box
       x0..x1, y0..y1 (fractions of the width and height, from the top left). Exits 3 when
-      the share is below --min-share or above --max-share, else 0. Used to see that a light
-      button is drawn, or that a dark strip is not white.
+      the share is above --max-share, else 0. Used to see that a dark strip is not white.
 
 --crop-top / --crop-bottom drop that fraction of the image height first (the iOS status
 bar and home indicator, the macOS title bar), so system chrome alone cannot pass the
@@ -42,7 +41,7 @@ import zlib
 MAX_EDGE = 360  # pixels on the long edge after shrinking
 MIN_DISTINCT_COLORS = 6  # after quantizing to 4 bits per channel
 MIN_NON_DOMINANT_SHARE = 0.004  # at least 0.4% of pixels differ from the main color
-NEAR_WHITE_MIN = 205  # the talk button is #f4f4f8 to #e7e7ef; dark glass is below 40
+NEAR_WHITE_MIN = 205  # the app background is #030305, so its title bar strip scores near zero
 NEAR_WHITE_SPREAD = 40  # near white means gray-ish, not a bright accent color
 
 
@@ -235,12 +234,11 @@ def region(args: argparse.Namespace, workdir: str) -> int:
                 "region": [args.x0, args.x1, args.y0, args.y1],
                 "sampledPixels": len(pix),
                 "nearWhiteShare": round(share, 4),
-                "minShare": args.min_share,
                 "maxShare": args.max_share,
             }
         )
     )
-    return 3 if share < args.min_share or share > args.max_share or not pix else 0
+    return 3 if share > args.max_share or not pix else 0
 
 
 def main() -> int:
@@ -258,7 +256,6 @@ def main() -> int:
     p.add_argument("image")
     for name in ("--x0", "--x1", "--y0", "--y1"):
         p.add_argument(name, type=float, required=True)
-    p.add_argument("--min-share", type=float, default=0.0)
     p.add_argument("--max-share", type=float, default=1.0)
     args = parser.parse_args()
     commands = {"blank": blank, "diff": diff, "region": region}

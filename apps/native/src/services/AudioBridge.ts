@@ -5,6 +5,9 @@ import * as Base64 from "effect/encoding/Base64"
 import { callPromise, callVoid, events, NativeCallError } from "./NativeModule.ts"
 
 export interface AudioBridgeState {
+  /** Every `startCapture` call, failed ones included. */
+  readonly captureAttempts: number
+  /** `startCapture` calls that succeeded. */
   readonly captureStarted: number
   readonly captureStopped: number
   readonly playbackStopped: number
@@ -94,6 +97,7 @@ export class AudioBridge extends Context.Service<AudioBridge, {
   static readonly makeFake = (): Effect.Effect<AudioBridgeFakeHandle> =>
     Effect.gen(function*() {
       const initial: AudioBridgeState = {
+        captureAttempts: 0,
         captureStarted: 0,
         captureStopped: 0,
         playbackStopped: 0,
@@ -107,6 +111,7 @@ export class AudioBridge extends Context.Service<AudioBridge, {
 
       const service: Context.Service.Shape<typeof AudioBridge> = {
         startCapture: Effect.gen(function*() {
+          yield* Ref.update(stateRef, (s) => ({ ...s, captureAttempts: s.captureAttempts + 1 }))
           const failure = yield* Ref.get(failRef)
           if (failure !== null) return yield* failure
           yield* Ref.update(stateRef, (s) => ({ ...s, captureStarted: s.captureStarted + 1 }))

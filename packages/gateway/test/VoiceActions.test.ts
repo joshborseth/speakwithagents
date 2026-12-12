@@ -4,10 +4,10 @@
  * thread scripted. Also the failure paths and the owner's speech rules.
  */
 import { describe, expect, it } from "@effect/vitest"
-import { Agent, AgentId, type Environment, GatewayUnavailable, PendingQuestion, SpeechError } from "@swa/protocol"
+import { Agent, AgentId, type Environment, GatewayUnavailable, PeerAgent, PendingQuestion, SpeechError } from "@swa/protocol"
 import { type Duration, Effect, Exit, Fiber, Layer, Ref } from "effect"
 import { TestClock } from "effect/testing"
-import { buildHostPrompt, HOST_THREAD_TITLE, HostRouter, type HostRouteResult } from "../src/t3/HostRouter.ts"
+import { buildHostPrompt, HOST_THREAD_TITLE, HostRouter, type HostRouteResult, type RouteContext } from "../src/t3/HostRouter.ts"
 import { findNamedAgent, parseCommand } from "../src/t3/VoiceCommands.ts"
 import { FakeT3ClientLayer, T3Client, type T3ProjectSummary } from "../src/t3/T3Client.ts"
 import { agentsFor, hostOptions, routerLayer } from "./helpers.ts"
@@ -417,7 +417,7 @@ describe("voice actions through the Host thread", () => {
     const script = new Script()
     script.hostReply = () => directive({ action: "host_reply", spoken: "George needs an approval; Michael is still working." })
     return Effect.gen(function*() {
-      const r = yield* say("What's everyone doing?")
+      const r = yield* say("Which one should I check on first?")
       expect(r.speaker).toBe("host")
       expect(r.receipt).toBeNull()
       expect(r.narration.shortSpoken).toBe("George needs an approval; Michael is still working.")
@@ -436,7 +436,7 @@ describe("voice actions through the Host thread", () => {
         })
         : directive({ action: "more" })
     return Effect.gen(function*() {
-      const first = yield* say("What's going on?")
+      const first = yield* say("What should I look at first?")
       expect(first.narration.canExpandMore).toBe(true)
       expect(first.narration.shortSpoken).not.toContain("Emma")
       const more = yield* say("More")
@@ -506,7 +506,7 @@ describe("voice action failure paths", () => {
     const script = new Script()
     script.hostReply = () => "Sure! I'll get right on that."
     return Effect.gen(function*() {
-      const r = yield* say("What is everyone working on?")
+      const r = yield* say("Is the demo ready for tomorrow?")
       expect(r.narration.shortSpoken).toMatch(/^The Host gave me nothing I could use/)
       expect(r.receipt).toBeNull()
     }).pipe(Effect.provide(hostLayer(script)))
@@ -526,7 +526,7 @@ describe("voice action failure paths", () => {
     const script = new Script()
     script.hostWait = { status: "running", timedOut: true }
     return Effect.gen(function*() {
-      const r = yield* say("What is everyone working on?")
+      const r = yield* say("Is the demo ready for tomorrow?")
       expect(r.narration.shortSpoken).toMatch(/^The Host was slow/)
       expect(script.hostOps("interruptThread")).toHaveLength(1)
     }).pipe(Effect.provide(hostLayer(script)))
@@ -536,7 +536,7 @@ describe("voice action failure paths", () => {
     const script = new Script()
     script.hostWait = { status: "waiting", timedOut: false }
     return Effect.gen(function*() {
-      const r = yield* say("What is everyone working on?")
+      const r = yield* say("Is the demo ready for tomorrow?")
       expect(script.hostOps("interruptThread")).toHaveLength(1)
       expect(r.narration.shortSpoken).toMatch(/^The Host gave me nothing I could use/)
     }).pipe(Effect.provide(hostLayer(script)))
@@ -547,7 +547,7 @@ describe("voice action failure paths", () => {
     script.hostSendFailures = ["T3 t3_thread_send failed (thread_not_found): Thread was not found."]
     script.hostReply = () => directive({ action: "host_reply", spoken: "All good." })
     return Effect.gen(function*() {
-      const r = yield* say("How are things?")
+      const r = yield* say("Anything I should worry about today?")
       expect(r.narration.shortSpoken).toBe("All good.")
       // The send that hit the missing thread is retried once after the Host thread is looked up again.
       expect(script.hostOps("sendMessage")).toHaveLength(2)
@@ -734,7 +734,7 @@ describe("fallback routing safety (Host slow or down)", () => {
     script.hostReply = () => directive({ action: "host_reply", spoken: "All fine." })
     return Effect.gen(function*() {
       const fiber = yield* Effect.forkChild(
-        Effect.all([say("How is it going?"), say("How are things?"), say("Anything new?")], { concurrency: "unbounded" })
+        Effect.all([say("Is the demo ready?"), say("Anything I should worry about today?"), say("Which one is closest to done?")], { concurrency: "unbounded" })
       )
       for (let i = 0; i < 30; i++) {
         yield* Effect.yieldNow
@@ -852,7 +852,7 @@ describe("prompt injection through the roster", () => {
     return Effect.gen(function*() {
       const router = yield* HostRouter
       const agents = tamper(yield* currentAgents)
-      const r = yield* router.routeUtterance({ heardText: "What is George doing?", focusAgentId: null, agents })
+      const r = yield* router.routeUtterance({ heardText: "What is George planning for the tokens?", focusAgentId: null, agents })
       expect(r.receipt).toBeNull()
       expect(script.ops("respondApproval")).toEqual([])
       // The prompt the Host saw kept the injected text inside one JSON string.
@@ -874,7 +874,7 @@ describe("prompt injection through the roster", () => {
       const router = yield* HostRouter
       const agents = tamper(yield* currentAgents)
       for (let i = 0; i < 4; i++) {
-        const r = yield* router.routeUtterance({ heardText: "What is George doing?", focusAgentId: null, agents })
+        const r = yield* router.routeUtterance({ heardText: "What is George planning for the tokens?", focusAgentId: null, agents })
         expect(r.receipt).toBeNull()
       }
       expectNoActionAll(script)
@@ -927,16 +927,172 @@ describe("project choice, Host title, stale approvals, questions", () => {
     }).pipe(Effect.provide(hostLayer(script)))
   })
 
-  it.effect("an answer that names no option says the options again; several questions go to T3", () => {
+  it.effect("an answer that names no option says the options again, and a bare option then answers it", () => {
     const script = new Script()
     return Effect.gen(function*() {
       const none = yield* say("Purple", "thread-puck")
       expect(none.receipt).toBeNull()
       expect(none.narration.shortSpoken).toContain("The options are Compact or Weekly forecast.")
-      script.fail.answerQuestion = "T3 t3_pending_request failed (multiple_questions): answer them in T3."
-      const several = yield* say("Compact", "thread-puck")
-      expect(several.receipt).toBeNull()
-      expect(several.narration.shortSpoken).toBe("Puck asked several questions at once. Answer them in T3.")
+      expect(none.needsInput).toEqual({ agentId: "thread-puck", requestId: "req-puck-1" })
+    }).pipe(Effect.provide(hostLayer(script, "personal")))
+  })
+
+  it.effect("several questions in one request are asked one at a time, then sent together", () => {
+    const script = new Script()
+    return Effect.gen(function*() {
+      yield* say("Bella, use the AskUserQuestion tool to ask me two questions at once.")
+      const bella = (yield* currentAgents).find((a) => a.id === "thread-bella")!
+      expect(bella.pending?.summary).toBe("Do you prefer red or blue?")
+      const requestId = bella.pending!.requestId
+      // The first answer is kept; Bella asks the next question herself, and a bare answer is for it.
+      const first = yield* say("Blue", "thread-bella")
+      expect(first.speaker).toBe("agent")
+      expect(first.agent?.persona.name).toBe("Bella")
+      expect(first.narration.shortSpoken).toBe("Next question. What should the project be called?")
+      expect(first.needsInput).toEqual({ agentId: "thread-bella", requestId, questionId: "q-name" })
+      expect(first.receipt).toBeNull()
+      expect((yield* currentAgents).find((a) => a.id === "thread-bella")?.pending?.summary)
+        .toBe("What should the project be called?")
+      // The last answer sends them all.
+      const last = yield* say("Paper Lantern", "thread-bella")
+      expect(last.receipt?.kind).toBe("answered")
+      expect(last.narration.shortSpoken).toBe("Sent your answer to Bella.")
+      expect(script.ops("answerQuestion").map((c) => c.args.answer)).toEqual(["Blue", "Paper Lantern"])
+      const t3 = yield* T3Client
+      const reply = (yield* t3.readThreadMessages(AgentId.make("thread-bella"))).at(-1)
+      expect(reply?.text).toBe("You chose Blue and Paper Lantern.")
+    }).pipe(Effect.provide(hostLayer(script, "personal")))
+  })
+
+  it.effect("a free answer goes out only when the Host agrees it is one, and always in the user's own words", () => {
+    const script = new Script()
+    return Effect.gen(function*() {
+      yield* say("Bella, use the AskUserQuestion tool to ask me two questions at once.")
+      const router = yield* HostRouter
+      const route = (heardText: string, lastNeedsInput: NonNullable<HostRouteResult["needsInput"]>) =>
+        Effect.gen(function*() {
+          return yield* router.routeUtterance({
+            heardText,
+            focusAgentId: null,
+            agents: yield* currentAgents,
+            via: "followUp",
+            context: { lastNeedsInput }
+          })
+        })
+      const bella = AgentId.make("thread-bella")
+      const requestId = (yield* currentAgents).find((a) => a.id === bella)!.pending!.requestId
+      // An exact option label needs no Host.
+      const first = yield* route("Red", { agentId: bella, requestId })
+      expect(script.hostOps("sendMessage")).toEqual([])
+      const next = first.needsInput!
+      // The Host calls it side speech: nothing is sent or said.
+      script.hostReply = () => directive({ action: "ignore" })
+      const side = yield* route("we should grab lunch after this", next)
+      expect(side.ignored).toBe(true)
+      expect(script.ops("answerQuestion")).toHaveLength(1)
+      const prompt = String(script.hostOps("sendMessage").at(-1)!.args.message)
+      expect(prompt).toContain("just asked the user this question")
+      expect(prompt).toContain("What should the project be called?")
+      // The Host is unreachable: nothing is sent (do less).
+      script.hostSendFailures.push("T3 is down")
+      expect((yield* route("Paper Lantern", next)).ignored).toBe(true)
+      expect(script.ops("answerQuestion")).toHaveLength(1)
+      // The Host agrees; what is sent is what the user said, never the Host's own words.
+      script.hostReply = () => directive({ action: "answer", agentId: "thread-bella", message: "Something else entirely" })
+      const answered = yield* route("Paper Lantern", next)
+      expect(answered.receipt?.kind).toBe("answered")
+      expect(script.ops("answerQuestion").at(-1)!.args.answer).toBe("Paper Lantern")
+    }).pipe(Effect.provide(hostLayer(script, "personal")))
+  })
+
+  it.effect("words over a question the user never heard are not filed under it: the question is asked again", () => {
+    const script = new Script()
+    return Effect.gen(function*() {
+      yield* say("Bella, use the AskUserQuestion tool to ask me two questions at once.")
+      const router = yield* HostRouter
+      const route = (heardText: string, lastNeedsInput: NonNullable<RouteContext["lastNeedsInput"]>) =>
+        Effect.gen(function*() {
+          return yield* router.routeUtterance({
+            heardText,
+            focusAgentId: null,
+            agents: yield* currentAgents,
+            via: "followUp",
+            context: { lastNeedsInput }
+          })
+        })
+      const bella = AgentId.make("thread-bella")
+      const requestId = (yield* currentAgents).find((a) => a.id === bella)!.pending!.requestId
+      const q1 = { agentId: bella, requestId, questionId: "q-color" }
+      const first = yield* route("Red", q1)
+      const q2 = first.needsInput!
+      expect(q2.questionId).toBe("q-name")
+      // The Host would call the words an answer each time.
+      script.hostReply = () => directive({ action: "answer", agentId: "thread-bella" })
+      // "Next question…" started but none of it reached the app: the words are not its answer.
+      const talkedOver = yield* route("Paper Lantern", { ...q2, heard: false })
+      expect(talkedOver.receipt).toBeNull()
+      expect(talkedOver.narration.shortSpoken).toContain("What should the project be called?")
+      expect(talkedOver.needsInput).toEqual(q2)
+      // The context of the first question, still around after it was answered: nothing is filed
+      // under the second; it is asked again.
+      const stale = yield* route("Blue", q1)
+      expect(stale.receipt).toBeNull()
+      expect(stale.narration.shortSpoken).toContain("What should the project be called?")
+      expect(stale.needsInput).toEqual(q2)
+      expect(script.ops("answerQuestion").map((c) => c.args.answer)).toEqual(["Red", "Blue"])
+      expect((yield* currentAgents).find((a) => a.id === bella)?.pending?.summary).toBe("What should the project be called?")
+      // Heard: the words answer it.
+      const answered = yield* route("Paper Lantern", { ...q2, heard: true })
+      expect(answered.receipt?.kind).toBe("answered")
+      const t3 = yield* T3Client
+      expect((yield* t3.readThreadMessages(bella)).at(-1)?.text).toBe("You chose Red and Paper Lantern.")
+    }).pipe(Effect.provide(hostLayer(script, "personal")))
+  })
+
+  it.effect("an approval line the user never heard takes no bare decision", () => {
+    const script = new Script()
+    return Effect.gen(function*() {
+      const router = yield* HostRouter
+      const george = (yield* currentAgents).find((a) => a.pending?.kind === "approval")!
+      const r = yield* router.routeUtterance({
+        heardText: "yes",
+        focusAgentId: null,
+        agents: yield* currentAgents,
+        via: "followUp",
+        context: { lastNeedsInput: { agentId: george.id, requestId: george.pending!.requestId, heard: false } }
+      })
+      expect(r.receipt).toBeNull()
+      expect(script.ops("respondApproval")).toEqual([])
+      expect(r.needsInput).toEqual({ agentId: george.id, requestId: george.pending!.requestId })
+    }).pipe(Effect.provide(hostLayer(script)))
+  })
+
+  it.effect("a free answer that names an agent of the other gateway is not sent", () => {
+    const script = new Script()
+    return Effect.gen(function*() {
+      yield* say("Bella, use the AskUserQuestion tool to ask me two questions at once.")
+      const router = yield* HostRouter
+      const bella = AgentId.make("thread-bella")
+      const requestId = (yield* currentAgents).find((a) => a.id === bella)!.pending!.requestId
+      const first = yield* router.routeUtterance({
+        heardText: "Red",
+        focusAgentId: null,
+        agents: yield* currentAgents,
+        via: "followUp",
+        context: { lastNeedsInput: { agentId: bella, requestId, questionId: "q-color" } }
+      })
+      script.hostReply = () => directive({ action: "answer", agentId: "thread-bella" })
+      const peers = [new PeerAgent({ name: "Zed", environment: "work", title: "Billing", projectName: "Billing", status: "working" })]
+      const r = yield* router.routeUtterance({
+        heardText: "Zed should use postgres",
+        focusAgentId: null,
+        agents: yield* currentAgents,
+        via: "followUp",
+        peers,
+        context: { lastNeedsInput: first.needsInput! }
+      })
+      expect(r.receipt).toBeNull()
+      expect(script.ops("answerQuestion")).toHaveLength(1)
     }).pipe(Effect.provide(hostLayer(script, "personal")))
   })
 })

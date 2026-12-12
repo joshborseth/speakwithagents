@@ -1,7 +1,7 @@
 /**
  * The hub's safety rules: routing slots always released, milestone loops that survive defects,
- * agent updates never spoken over the user, replays only bannered, bounded buffers, and the
- * playback ordering rules.
+ * agent updates never spoken over the user, replays never spoken unasked, bounded buffers, and
+ * the playback ordering rules.
  */
 import { describe, expect, it } from "@effect/vitest"
 import { AgentId, AudioChunk, type GatewayEvent, SessionId } from "@swa/protocol"
@@ -10,7 +10,7 @@ import { TurnDeliveries } from "../src/cluster/TurnDeliveries.ts"
 import { GatewayHub, MAX_SESSION_BYTES, SUBSCRIBER_AUDIO_LIMIT } from "../src/rpc/GatewayHub.ts"
 import { Tts } from "../src/speech/Tts.ts"
 import { FakeT3ClientLayer, T3Client, type T3MilestoneEvent } from "../src/t3/T3Client.ts"
-import { eventually, hubLayer } from "./helpers.ts"
+import { eventually, hubLayer, presentAs } from "./helpers.ts"
 
 const george = AgentId.make("thread-george")
 const michael = AgentId.make("thread-michael")
@@ -206,20 +206,22 @@ describe("milestone loops survive defects", () => {
 })
 
 describe("agent updates never talk over the user", () => {
-  it.live("hands-free: nothing is spoken while a mic session is open; it is offered instead", () => {
+  it.live("live: nothing is spoken while a mic session is open; it is held instead", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
       const events: Array<GatewayEvent> = []
       yield* recordAll(hub, events)
+      yield* presentAs(hub, "phone", "live")
       yield* hub.openMic({ sessionId: SessionId.make("talking"), focusAgentId: null, handsFree: true, clientId: "phone" })
       yield* hub.handleMilestone(settled(george, "run-g-1"))
+      yield* Effect.sleep("200 millis")
       expect(agentStarted(events)).toEqual([])
       expect(bannered(events, george)).toBe(true)
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ t3: hookedT3(hooks) })))
   })
 
-  it.live("hands-free: nothing is spoken over an utterance already playing", () => {
+  it.live("live: nothing is spoken over an utterance already playing", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
@@ -227,26 +229,27 @@ describe("agent updates never talk over the user", () => {
       yield* recordAll(hub, events)
       yield* hub.hearWaiting(michael) // keeps playing (endless TTS)
       expect(started(events)).toHaveLength(1)
-      yield* hub.setHandsFree("phone", true)
+      yield* presentAs(hub, "phone", "live")
       yield* hub.handleMilestone(settled(george, "run-g-1"))
+      yield* Effect.sleep("200 millis")
       expect(started(events)).toHaveLength(1)
       expect(bannered(events, george)).toBe(true)
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ t3: hookedT3(hooks), tts: endlessTts })))
   })
 
-  it.live("hands-free with no capture and nothing playing: the update is spoken", () => {
+  it.live("live with no capture and nothing playing: the update is spoken once the floor is free", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
       const events: Array<GatewayEvent> = []
       yield* recordAll(hub, events)
-      yield* hub.setHandsFree("phone", true)
+      yield* presentAs(hub, "phone", "live")
       yield* hub.handleMilestone(settled(george, "run-g-1"))
-      expect(agentStarted(events)).toHaveLength(1)
+      yield* eventually(Effect.sync(() => agentStarted(events).length === 1))
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ t3: hookedT3(hooks) })))
   })
 
-  it.live("an awaited reply is not spoken after a barge-in since the user asked; it is offered", () => {
+  it.live("an awaited reply is not spoken after a barge-in since the user asked; it is held", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
@@ -279,18 +282,19 @@ describe("agent updates never talk over the user", () => {
 })
 
 describe("milestones raised while the gateway was down", () => {
-  it.live("replays are bannered, never spoken (even hands-free), and a closed question is only a status", () => {
+  it.live("replays are kept to hear on request, never spoken unasked (even live), and a closed question is only a status", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
       const deliveries = yield* TurnDeliveries
       const events: Array<GatewayEvent> = []
       yield* recordAll(hub, events)
-      yield* hub.setHandsFree("phone", true)
+      yield* presentAs(hub, "phone", "live")
 
       // An undelivered settled run and a still-open question from before the restart.
       yield* hub.handleMilestone(settled(michael, "run-while-down", { replay: true }))
       yield* hub.handleMilestone({ _tag: "NeedsInput", threadId: george, requestId: "req-george-1", kind: "approval", replay: true })
+      yield* Effect.sleep("300 millis")
       expect(started(events)).toEqual([])
       expect((yield* deliveries.pending(michael))?.turnId).toBe("run:run-while-down")
       expect((yield* deliveries.pending(george))?.turnId).toBe("input:req-george-1")
@@ -389,7 +393,7 @@ describe("bounded buffers", () => {
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ t3: hookedT3(hooks), tts: floodTts(3_000) })))
   })
 
-  it.live("hands-free set by an OpenMic without a clientId ends when the last subscriber leaves", () => {
+  it.live("presence set by an OpenMic without a clientId ends when the last subscriber leaves", () => {
     const hooks = new Hooks()
     return Effect.gen(function*() {
       const hub = yield* GatewayHub
@@ -399,6 +403,7 @@ describe("bounded buffers", () => {
       expect(yield* hub.setHandsFree("other", false)).toBe(true)
       yield* Fiber.interrupt(feed)
       expect(yield* hub.setHandsFree("other", false)).toBe(false)
+      expect(yield* hub.setPresence("other", "live")).toBe("muted")
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ t3: hookedT3(hooks) })))
   })
 })

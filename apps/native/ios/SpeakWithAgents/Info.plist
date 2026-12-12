@@ -35,7 +35,7 @@
 		<true/>
 	</dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>SpeakWithAgents uses your microphone for real-time voice conversations with your coding agents.</string>
+	<string>SpeakWithAgents listens continuously while it is not muted, so you can talk to your coding agents hands-free.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>

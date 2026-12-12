@@ -45,8 +45,8 @@ public final class SWALivingTangleView: UIView, EffectUIHostedView {
   // MARK: - Simulation Types
 
   /// The `VoicePhase` literals from `packages/protocol/src/Domain.ts`
-  /// ("Idle", "Listening", "Thinking", "HostSpeaking", "AgentSpeaking",
-  /// "Waiting", "HandsFree", "Offline"), plus the mockup's state names.
+  /// ("Offline", "Muted", "Listening", "Hearing", "Thinking", "HostSpeaking",
+  /// "AgentSpeaking"; "Muted" rests as idle), plus the mockup's state names.
   private enum Mode: Equatable {
     case idle
     case listening
@@ -60,7 +60,7 @@ public final class SWALivingTangleView: UIView, EffectUIHostedView {
     static func parse(_ raw: Any) -> Mode {
       guard let name = raw as? String else { return .idle }
       switch name.lowercased() {
-      case "listening": return .listening
+      case "listening", "hearing": return .listening
       case "handsfree", "hands-free": return .handsFree
       case "thinking": return .thinking
       case "hostspeaking", "host": return .hostSpeaking

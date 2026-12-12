@@ -11,7 +11,7 @@ export interface DeliveryNotice {
 
 /**
  * In-process notices from the `TurnDelivery` workflow to the hub, so every connected app drops
- * an agent's "unheard" banner when its delivery times out or is heard on another device. (The
+ * an agent's "unheard" state when its delivery times out or is heard on another device. (The
  * hub itself already announces turns it speaks, withdraws or supersedes.)
  */
 export class DeliveryNotices extends Context.Service<DeliveryNotices, {

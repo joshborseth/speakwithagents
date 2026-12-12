@@ -1,7 +1,13 @@
 import { Agent, type Environment, type Persona } from "@swa/protocol"
 import type { T3ThreadSummary } from "../t3/T3Client.ts"
+import type { AgentBrief } from "./AgentBriefs.ts"
 
-export const toAgentView = (summary: T3ThreadSummary, env: Environment, persona: Persona): Agent =>
+export const toAgentView = (
+  summary: T3ThreadSummary,
+  env: Environment,
+  persona: Persona,
+  brief?: AgentBrief
+): Agent =>
   new Agent({
     id: summary.threadId,
     projectId: summary.projectId,
@@ -12,7 +18,9 @@ export const toAgentView = (summary: T3ThreadSummary, env: Environment, persona:
     status: summary.status,
     pending: summary.pending,
     hasMoreDetail: summary.status === "waiting" || summary.status === "done",
-    updatedAtMs: summary.updatedAtMs
+    updatedAtMs: summary.updatedAtMs,
+    ...(brief?.activity ? { activity: brief.activity } : {}),
+    ...(brief?.task ? { task: brief.task } : {})
   })
 
 /** Settled threads stay listed this long after their last activity. */

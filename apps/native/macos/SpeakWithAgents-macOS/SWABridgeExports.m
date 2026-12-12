@@ -33,7 +33,7 @@ RCT_EXTERN_METHOD(actionConfirmTick)
 @end
 
 // GlobalHotkeyService.ts. Event: SWAHotkeyEvent { type: down | up | toggleHandsFree |
-// openWindow | openSettings }.
+// openWindow | openSettings | openTranscript }.
 @interface RCT_EXTERN_MODULE(SWAMenuBarAndHotkey, RCTEventEmitter)
 RCT_EXTERN_METHOD(updateMenuBarState:(NSDictionary *)payload)
 RCT_EXTERN_METHOD(updateMenuBar:(NSDictionary *)payload)

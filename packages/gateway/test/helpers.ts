@@ -1,15 +1,17 @@
-import { type AgentId, type Environment, type GatewayEvent } from "@swa/protocol"
+import { type AgentId, type Environment, type GatewayEvent, type Presence } from "@swa/protocol"
 import { Effect, Layer, Ref, Stream } from "effect"
+import { type AgentBriefs, AgentBriefsNone } from "../src/agents/AgentBriefs.ts"
 import { PersonaRegistry, PersonaRegistryLive } from "../src/agents/PersonaRegistry.ts"
 import { toAgentView } from "../src/agents/AgentView.ts"
 import { DeliveriesLive } from "../src/cluster/ClusterLayer.ts"
 import { GatewayConfig, type GatewaySettings } from "../src/config/GatewayConfig.ts"
 import { type SpeechEntry, SpeechJournal } from "../src/eventlog/SpeechJournal.ts"
-import { GatewayHub, GatewayHubLive } from "../src/rpc/GatewayHub.ts"
+import { AddressDecider, GatewayHub, GatewayHubLive } from "../src/rpc/GatewayHub.ts"
 import { FakeSttLive, type Stt } from "../src/speech/Stt.ts"
 import { FakeTtsLive, type Tts } from "../src/speech/Tts.ts"
 import { MemoryGatewayStoreLive } from "../src/store/GatewayStore.ts"
-import { HOST_THREAD_TITLE, HostRouterLive, type HostRouterOptions } from "../src/t3/HostRouter.ts"
+import type { AddressDecision, AddressInput } from "../src/t3/Addressing.ts"
+import { HOST_THREAD_TITLE, HostRouter, HostRouterLive, type HostRouterOptions } from "../src/t3/HostRouter.ts"
 import { FakeT3ClientLayer, T3Client } from "../src/t3/T3Client.ts"
 import { NodeSqliteLive } from "./NodeSqlite.ts"
 
@@ -37,6 +39,10 @@ export const testSettings: GatewaySettings = {
   kokoroPython: "/nonexistent",
   kokoroModelDir: "/nonexistent",
   hearTimeoutSeconds: 30,
+  orchestratorName: "Nova",
+  orchestratorAliases: ["nova", "novah", "nova's"],
+  // Short, so tests that wait for the floor stay fast.
+  announceGapMs: 50,
   demoMode: true
 }
 
@@ -147,6 +153,11 @@ export interface HubLayerOptions {
   readonly tts?: Layer.Layer<Tts>
   /** A T3 client to use instead of the plain fake (ignored when `recorder` is given). */
   readonly t3?: Layer.Layer<T3Client>
+  /** Pins the addressing decision (the real `decideAddress` by default). */
+  readonly decide?: (input: AddressInput) => AddressDecision
+  /** Replaces parts of the real router (the rest is the demo router). */
+  readonly router?: (inner: HostRouter["Service"]) => Partial<HostRouter["Service"]>
+  readonly briefs?: Layer.Layer<AgentBriefs>
 }
 
 /**
@@ -155,13 +166,21 @@ export interface HubLayerOptions {
  */
 export const hubLayer = (options: HubLayerOptions = {}) => {
   const settings = { ...testSettings, ...options.settings }
+  const router = routerLayer(
+    hostOptions({ demoMode: options.recorder === undefined }),
+    options.recorder ? recordingT3Layer(options.recorder) : options.t3
+  )
+  const override = options.router
+  const routed = override
+    ? Layer.effect(HostRouter, Effect.map(HostRouter, (inner) => ({ ...inner, ...override(inner) }))).pipe(
+      Layer.provideMerge(router)
+    )
+    : router
+  const decide = options.decide
   return GatewayHubLive.pipe(
-    Layer.provideMerge(
-      routerLayer(
-        hostOptions({ demoMode: options.recorder === undefined }),
-        options.recorder ? recordingT3Layer(options.recorder) : options.t3
-      )
-    ),
+    Layer.provide(decide ? Layer.succeed(AddressDecider, decide) : Layer.empty),
+    Layer.provideMerge(routed),
+    Layer.provideMerge(options.briefs ?? AgentBriefsNone),
     Layer.provideMerge(options.stt ?? FakeSttLive(() => options.transcript ?? "What's George up to?")),
     Layer.provideMerge(options.tts ?? FakeTtsLive),
     Layer.provideMerge(
@@ -195,4 +214,12 @@ export const eventually = <E, R>(check: Effect.Effect<boolean, E, R>, timeoutMs 
       if (Date.now() > deadline) return yield* Effect.die(new Error("condition not met in time"))
       yield* Effect.sleep("10 millis")
     }
+  })
+
+/** Keeps one app subscribed (so presence counts) and sets how present it is. */
+export const presentAs = (hub: GatewayHub["Service"], clientId: string, presence: Presence) =>
+  Effect.gen(function*() {
+    yield* Effect.forkScoped(Stream.runDrain(hub.subscribe(clientId)))
+    yield* eventually(Effect.map(hub.setPresence(clientId, presence), (p) => p !== "muted"))
+    return yield* hub.setPresence(clientId, presence)
   })

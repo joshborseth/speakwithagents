@@ -10,8 +10,8 @@ import ReactAppDependencyProvider
 /// SwiftUI runs the app lifecycle and builds the standard main menu (including Edit > Paste,
 /// which the settings screen's text fields need). The main window is plain AppKit: `AppDelegate`
 /// creates it once and closing it only hides it, so the React Native surface (gateway
-/// connections, the hold-to-talk hotkey listener) keeps running while the app lives in the
-/// menu bar, and the menu bar, the Dock icon or Command-O bring the same window back.
+/// connections, the always-on microphone, the mute hotkey listener) keeps running while the app
+/// lives in the menu bar, and the menu bar, the Dock icon or Command-O bring the same window back.
 ///
 /// A SwiftUI `Window` scene would quit the app when its window closes and would build a new
 /// React Native surface (a fresh JS app) every time the window reopened.
@@ -37,6 +37,10 @@ struct SpeakWithAgentsApp: App {
           Task { @MainActor in SWAMacApp.openMainWindow() }
         }
         .keyboardShortcut("o", modifiers: .command)
+        Button("Transcript") {
+          Task { @MainActor in SWAMacApp.openTranscript() }
+        }
+        .keyboardShortcut("t", modifiers: .command)
       }
     }
   }
@@ -115,7 +119,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   private func makeMainWindow() -> NSWindow {
     let rootView = reactNativeFactory.rootViewFactory.view(withModuleName: "SpeakWithAgents")
     let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+      contentRect: NSRect(x: 0, y: 0, width: 380, height: 560),
       styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
       backing: .buffered,
       defer: false
@@ -131,8 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     //   - `SWATitlebarFill`, a dark view inside the title bar itself, under the traffic lights.
     // The React Native surface stays below the bar (inside the content layout rect), so the
     // traffic lights never overlap the app and the bar stays a drag handle: a surface under
-    // the bar would swallow the mouse-downs that move the window. The JS app draws its own
-    // title row at the top of the surface.
+    // the bar would swallow the mouse-downs that move the window.
     window.titleVisibility = .hidden
     window.titlebarAppearsTransparent = true
     window.titlebarSeparatorStyle = .none
@@ -140,7 +143,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     window.backgroundColor = Self.backgroundColor
     // Closing hides the window; the same window and React Native surface come back on reopen.
     window.isReleasedWhenClosed = false
-    window.minSize = NSSize(width: 720, height: 480)
+    window.minSize = NSSize(width: 320, height: 440)
 
     // `backgroundColor` is RCTUIView's own property (drawn in updateLayer/drawRect); a plain
     // NSView has none, so check before setting it.
@@ -154,7 +157,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     backdrop.host(rootView)
     SWATitlebarFill.install(in: window)
     window.center()
-    _ = window.setFrameAutosaveName("SpeakWithAgentsMainWindow")
+    // Named for this layout, so no frame saved for a different window size is restored into it.
+    _ = window.setFrameAutosaveName("SpeakWithAgentsOrbWindow")
     return window
   }
 

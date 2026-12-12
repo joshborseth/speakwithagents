@@ -31,7 +31,7 @@ export const TurnDelivery = Workflow.make("TurnDelivery", {
 })
 
 /**
- * Completed from outside the workflow: "heard" when the user taps the banner or asks to hear
+ * Completed from outside the workflow: "heard" when the user asks to hear
  * the agent, "superseded" when a newer turn of the same agent replaces this one.
  */
 export const UserAskedToHear = DurableDeferred.make("UserAskedToHear", {
@@ -69,7 +69,7 @@ export const TurnDeliveryLive = (hearTimeoutSeconds: number) =>
           const thread = (yield* AgentThread.client)(payload.agentId)
           const { cleared } = yield* thread.ResolveTurn({ turnId: payload.turnId, outcome })
           // This turn was still the pending one and just stopped being unheard: tell the hub,
-          // so connected apps drop its banner. (Superseded turns are announced by their successor.)
+          // so connected apps drop its unheard state. (Superseded turns are announced by their successor.)
           if (cleared?.turnId === payload.turnId && outcome !== "superseded") {
             yield* (yield* DeliveryNotices).publish({ agentId: payload.agentId, turnId: payload.turnId, outcome })
           }

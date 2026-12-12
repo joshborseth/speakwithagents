@@ -1,8 +1,23 @@
 import * as Native from "@effect/ui-native/Native"
-import type { VoicePhase } from "@swa/protocol"
+
+/**
+ * The phase tokens `SWALivingTangleView` understands. Anything else draws
+ * as `idle`; `hearing` looks like `listening`; `offline` is grey and nearly
+ * still; `waiting` adds a faint heartbeat in `idle` and `handsfree`.
+ */
+export type TangleToken =
+  | "idle"
+  | "listening"
+  | "hearing"
+  | "handsfree"
+  | "thinking"
+  | "hostspeaking"
+  | "agentspeaking"
+  | "waiting"
+  | "offline"
 
 export interface LivingTangleProps {
-  readonly phase: VoicePhase
+  readonly phase: TangleToken
   readonly colorHex: string
   readonly accentHex: string
   readonly level: number
@@ -14,30 +29,24 @@ export interface LivingTangleProps {
   readonly waiting: boolean
 }
 
-/** The props `SWALivingTangleView.registeredProps` lists; `phase` is the native token, not the `VoicePhase`. */
-type NativeTangleProps = Omit<LivingTangleProps, "phase"> & { readonly phase: string }
-
-const SWALivingTangleView = Native.hostedView<NativeTangleProps>("SWALivingTangle")
+const SWALivingTangleView = Native.hostedView<LivingTangleProps>("SWALivingTangle")
 
 /**
- * The Nocturne Living Tangle: a native hosted view (`SWALivingTangleView`)
- * that draws with Core Graphics in `draw(_:)`. It renders the writhing
- * nerve-fiber creature that reacts to voice phase, audio level and the
- * speaking agent's MovementSignature.
+ * The orb: a native hosted view (`SWALivingTangleView`) that draws the
+ * Living Tangle with Core Graphics. It is the screen's one light source and
+ * reacts to its phase token, the audio level and the speaker's movement.
  */
 export const LivingTangle = <Msg>(
   h: Native.H<Msg>,
-  props: LivingTangleProps & {
-    readonly size: number
-  }
+  props: LivingTangleProps & { readonly size: number }
 ) =>
   SWALivingTangleView(h)
     .prop("testID", "living-tangle")
-    .prop("accessibilityLabel", `Living tangle ${props.phase}`)
+    // The tap surface around it speaks for the screen.
+    .prop("accessibilityElementsHidden", true)
+    .prop("importantForAccessibility", "no-hide-descendants")
     .props({
-      // The Swift view switches on "listening", "thinking", "speaking", "handsfree", "waiting", "offline".
-      // The view tells Host from agent speech: `hostspeaking`, `agentspeaking`, `idle`, ...
-      phase: props.phase.toLowerCase(),
+      phase: props.phase,
       colorHex: props.colorHex,
       accentHex: props.accentHex,
       level: props.level,
@@ -48,7 +57,4 @@ export const LivingTangle = <Msg>(
       writheSpeed: props.writheSpeed,
       waiting: props.waiting
     })
-    .style({
-      width: props.size,
-      height: props.size
-    })
+    .style({ width: props.size, height: props.size, pointerEvents: "none" })

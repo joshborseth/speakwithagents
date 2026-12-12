@@ -105,10 +105,14 @@ public final class SWAGatewaySettings: NSObject {
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     DispatchQueue.main.async {
+      // Checking for text first is free: only reading it can show the system's paste prompt,
+      // so a clipboard without text is never read (the first-run screen checks it by itself).
       #if os(iOS)
-      resolve(UIPasteboard.general.string)
+      let pasteboard = UIPasteboard.general
+      resolve(pasteboard.hasStrings ? pasteboard.string : nil)
       #else
-      resolve(NSPasteboard.general.string(forType: .string))
+      let pasteboard = NSPasteboard.general
+      resolve(pasteboard.availableType(from: [.string]) != nil ? pasteboard.string(forType: .string) : nil)
       #endif
     }
   }
@@ -162,7 +166,7 @@ public final class SWAGatewaySettings: NSObject {
 ///   localhost) is accepted; the iOS simulator shares the Mac's loopback.
 /// - `-swa.e2e.micClip <path>`: with the gateway URL, `SWAAudioBridge` plays this 16 kHz mono
 ///   PCM16 file into the capture path instead of opening the microphone (the simulator and the
-///   CI Mac have none), and the JavaScript driver holds the talk button once. A relative path
+///   CI Mac have none); the app starts capturing as soon as it is connected. A relative path
 ///   is under the app's home directory (on the simulator, its data container).
 /// - `-swa.e2e.reportFile <path>`: with the gateway URL, also append each progress line to
 ///   this file (relative paths as above), which the test polls.
