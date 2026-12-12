@@ -37,11 +37,13 @@ How smoke threads get into each state
   "Start a new thread called SWA smoke answer. <prompt>". A start request that names "SWA smoke ..." keeps
   that title, so every thread the script creates is titled "SWA smoke <scenario>". The prompt then
   drives the agent into the state the scenario needs:
-    - approval:  "Use the Write tool to create the file swa-smoke.txt containing hi." The agent asks
-                 to run a tool. In T3 this needs the thread in approval-required mode; a dry-run
-                 gateway launches smoke threads that way, in a Scratch folder. Some providers run
-                 a harmless write without asking; then approve/decline time out waiting for the
-                 approval and fail, which is a real finding, not a script bug.
+    - approval:  "Use the Write tool to create the file .claude/swa-smoke.txt containing hi." The
+                 agent asks to run a tool. In T3 this needs the thread in approval-required mode; a
+                 dry-run gateway launches smoke threads that way, in a Scratch folder. The file is
+                 under .claude/ on purpose: Claude Code allows a tool listed in a settings "allow"
+                 rule (managed policy included) without asking, even in approval-required mode, but
+                 it always asks before writing to its own config folders (.claude/, .git/). A plain
+                 swa-smoke.txt was written without asking wherever Write is allow-listed.
     - question:  "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the
                  options Red and Blue." The agent asks a multiple-choice question.
     - busy:      "Write out the numbers 1 to 5000, one per line." The agent stays busy long enough
@@ -301,7 +303,8 @@ type Context = Effect.Success<ReturnType<typeof makeContext>>
 
 const PROMPTS = {
   reply: "Reply with one short friendly sentence and do nothing else.",
-  approval: "Use the Write tool to create the file swa-smoke.txt containing hi, then say done.",
+  // Under .claude/ so Claude Code asks even where an allow rule covers Write (see HELP).
+  approval: "Use the Write tool to create the file .claude/swa-smoke.txt containing hi, then say done.",
   question:
     "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the options Red and Blue. Then reply with my choice in one sentence.",
   busy: "Write out the numbers 1 to 5000, one per line, with no other text."
