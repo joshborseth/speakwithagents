@@ -130,6 +130,18 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
         }).pipe(Effect.timeoutOption(timeout), Effect.map((o) => (o._tag === "Some" ? o.value : null)))
       })
     const done = reporter.log("DONE")
+    /**
+     * Mutes and waits until the app says it is muted. A session reset (the first pairing
+     * starts live) can undo a mute, so this is checked again before the clip is wanted.
+     */
+    const ensureMuted = Effect.gen(function*() {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if ((yield* session.snapshot).muted) return
+        const from = seen.length
+        yield* session.send(VoiceEvent.ToggledMute)
+        yield* waitFor(from, (s) => s.muted, "500 millis")
+      }
+    })
 
     yield* reporter.log(`START talk=${launch.talk} gateway=${redactTokens(launch.gatewayUrl)}`)
 
@@ -140,7 +152,7 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
     )
     yield* report(live._tag === "Some", "live mode", live._tag === "Some" ? "using the test gateway" : "settings never switched to live")
     // Muted until connected, so the clip is not spent on an app that cannot send it yet.
-    if (launch.talk && !(yield* session.snapshot).muted) yield* session.send(VoiceEvent.ToggledMute)
+    if (launch.talk) yield* ensureMuted
 
     const connected = yield* gateway.status.pipe(
       Stream.filter((s) => s.personal._tag === "Connected"),
@@ -167,8 +179,9 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
 
     // Unmuting opens the microphone, which starts the clip. Its first chunk can turn
     // Listening into Hearing at once, so either counts as the microphone being open.
+    yield* ensureMuted
     const unmutedAt = seen.length
-    if ((yield* session.snapshot).muted) yield* session.send(VoiceEvent.ToggledMute)
+    yield* session.send(VoiceEvent.ToggledMute)
     const listening = yield* waitFor(
       unmutedAt,
       (s) => !s.muted && (s.phase === "Listening" || s.phase === "Hearing"),
