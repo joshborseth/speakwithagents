@@ -87,8 +87,15 @@ export class GatewaySettings extends Context.Service<GatewaySettings, {
             const urls = { personalUrl: saved.personalUrl, workUrl: saved.workUrl }
             return update((s) => ({ ...s, storage: saved.storage, personalUrl: urls.personalUrl, workUrl: urls.workUrl }))
               .pipe(
-                // Launched with `-swa.demo YES` and nothing saved: straight to the demo agents.
-                Effect.andThen(saved.demo && !hasAnyGateway(urls) ? startDemo : apply(urls))
+                Effect.andThen(
+                  saved.e2e !== null
+                    // Launched for the end-to-end test: its gateway, for this launch only (never saved).
+                    ? apply({ personalUrl: saved.e2e.gatewayUrl, workUrl: null })
+                    // Launched with `-swa.demo YES` and nothing saved: straight to the demo agents.
+                    : saved.demo && !hasAnyGateway(urls)
+                    ? startDemo
+                    : apply(urls)
+                )
               )
           },
           onFailure: (error) =>

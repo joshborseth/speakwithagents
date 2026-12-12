@@ -9,6 +9,17 @@ import { callPromise, NativeCallError } from "./NativeModule.ts"
  */
 export type StorageKind = "keychain" | "preferences" | "memory"
 
+/**
+ * The app was launched for the end-to-end test (`-swa.e2e.gatewayUrl`, see
+ * `SWAE2E` in SWAGatewaySettings.swift): connect to `gatewayUrl` (a loopback
+ * gateway; native checked the host) for this launch only, and, with `talk`,
+ * hold the talk button once (the microphone plays a test clip).
+ */
+export interface E2ELaunch {
+  readonly gatewayUrl: string
+  readonly talk: boolean
+}
+
 export interface StoredGatewaySettings extends GatewayUrls {
   readonly storage: StorageKind
   /**
@@ -16,6 +27,7 @@ export interface StoredGatewaySettings extends GatewayUrls {
    * gateway it starts straight on the demo agents.
    */
   readonly demo: boolean
+  readonly e2e: E2ELaunch | null
 }
 
 /** The settings store failed; `message` says why. */
@@ -31,7 +43,11 @@ export const NativeLoadResult = Schema.Struct({
   personalUrl: OptionalUrl,
   workUrl: OptionalUrl,
   storage: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  demo: Schema.optionalKey(Schema.NullOr(Schema.Boolean))
+  demo: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  e2e: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    gatewayUrl: Schema.String,
+    talk: Schema.optionalKey(Schema.NullOr(Schema.Boolean))
+  })))
 })
 
 /** `SWAGatewaySettings.save()`. */
@@ -47,7 +63,10 @@ export const fromNativeLoad = (raw: typeof NativeLoadResult.Type): StoredGateway
   personalUrl: asUrl(raw.personalUrl),
   workUrl: asUrl(raw.workUrl),
   storage: asStorage(raw.storage),
-  demo: raw.demo === true
+  demo: raw.demo === true,
+  e2e: raw.e2e !== null && raw.e2e !== undefined && raw.e2e.gatewayUrl.length > 0
+    ? { gatewayUrl: raw.e2e.gatewayUrl, talk: raw.e2e.talk === true }
+    : null
 })
 
 export interface GatewaySettingsStoreFakeHandle {
@@ -69,7 +88,7 @@ export class GatewaySettingsStore extends Context.Service<GatewaySettingsStore, 
 }>()("swa/GatewaySettingsStore") {
   static readonly makeFake = (
     initial: GatewayUrls = EMPTY_GATEWAY_URLS,
-    options: { readonly demo?: boolean | undefined } = {}
+    options: { readonly demo?: boolean | undefined; readonly e2e?: E2ELaunch | undefined } = {}
   ): Effect.Effect<GatewaySettingsStoreFakeHandle> =>
     Effect.gen(function*() {
       const storedRef = yield* Ref.make<GatewayUrls>(initial)
@@ -77,7 +96,12 @@ export class GatewaySettingsStore extends Context.Service<GatewaySettingsStore, 
       const failRef = yield* Ref.make(false)
 
       const service: Context.Service.Shape<typeof GatewaySettingsStore> = {
-        load: Effect.map(Ref.get(storedRef), (urls) => ({ ...urls, storage: "memory", demo: options.demo === true })),
+        load: Effect.map(Ref.get(storedRef), (urls) => ({
+          ...urls,
+          storage: "memory",
+          demo: options.demo === true,
+          e2e: options.e2e ?? null
+        })),
         save: (urls) =>
           Effect.gen(function*() {
             if (yield* Ref.get(failRef)) {

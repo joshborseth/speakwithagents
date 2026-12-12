@@ -5,6 +5,7 @@ import { RpcSerialization, RpcServer } from "effect/rpc"
 import { GatewayConfig, type RpcSerializationMode } from "../config/GatewayConfig.ts"
 import { Stt } from "../speech/Stt.ts"
 import { Tts } from "../speech/Tts.ts"
+import { GatewayActivity } from "./GatewayActivity.ts"
 import { RpcHandlersLive } from "./RpcHandlers.ts"
 
 export const serializationLayer = (mode: RpcSerializationMode) =>
@@ -27,13 +28,16 @@ export const StatusRoute = HttpRouter.add(
     const cfg = yield* GatewayConfig
     const stt = yield* Stt
     const tts = yield* Tts
+    const activity = yield* GatewayActivity
     return HttpServerResponse.jsonUnsafe({
       ok: true,
       environment: cfg.environment,
       demoMode: cfg.demoMode,
       dryRunActions: cfg.dryRunActions,
       stt: stt.provider,
-      tts: tts.provider
+      tts: tts.provider,
+      // Counts and sizes only (see GatewayActivity); the CI end-to-end test reads them.
+      activity: yield* activity.snapshot
     })
   })
 )

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import React
 import Security
 #if os(iOS)
@@ -24,6 +25,8 @@ import AppKit
 ///
 /// `load` also returns `demo`: true when the app was launched with `-swa.demo YES` (the
 /// argument lands in UserDefaults' argument domain), which CI uses to open the demo agents.
+/// When launched for the end-to-end test (see `SWAE2E`) it also returns
+/// `e2e: { gatewayUrl, talk }`; that URL is used for this launch only and never saved.
 @objc(SWAGatewaySettings)
 public final class SWAGatewaySettings: NSObject {
   private static let service = "SpeakWithAgents.gateway"
@@ -47,7 +50,18 @@ public final class SWAGatewaySettings: NSObject {
     }
     if usedPreferences { result["storage"] = "preferences" }
     result["demo"] = UserDefaults.standard.bool(forKey: Self.demoKey)
+    if let url = SWAE2E.gatewayUrl {
+      result["e2e"] = ["gatewayUrl": url, "talk": SWAE2E.micClip != nil]
+      SWAE2E.log("launch: gateway \(SWAE2E.maskedGatewayUrl), mic clip \(SWAE2E.micClipDescription)")
+    }
     resolve(result)
+  }
+
+  /// One line from the JavaScript end-to-end driver into os_log category `E2E`. Does nothing
+  /// unless the app was launched for the end-to-end test.
+  @objc(e2eLog:)
+  public func e2eLog(_ line: String) {
+    SWAE2E.log(line)
   }
 
   @objc(save:resolver:rejecter:)
@@ -137,5 +151,95 @@ public final class SWAGatewaySettings: NSObject {
 
   private static func keychainDelete(_ key: String) {
     SecItemDelete(baseQuery(key) as CFDictionary)
+  }
+}
+
+/// Launch arguments for the CI end-to-end test (`apps/native/scripts/lib/gateway-e2e.sh`), which
+/// points the real app at a demo gateway on the same machine and drives one voice turn:
+///
+/// - `-swa.e2e.gatewayUrl ws://127.0.0.1:<port>/rpc?token=<token>`: connect to this gateway as
+///   Personal for this launch, without saving it. Only a loopback host (127.0.0.1, ::1,
+///   localhost) is accepted; the iOS simulator shares the Mac's loopback.
+/// - `-swa.e2e.micClip <path>`: with the gateway URL, `SWAAudioBridge` plays this 16 kHz mono
+///   PCM16 file into the capture path instead of opening the microphone (the simulator and the
+///   CI Mac have none), and the JavaScript driver holds the talk button once. A relative path
+///   is under the app's home directory (on the simulator, its data container).
+/// - `-swa.e2e.reportFile <path>`: with the gateway URL, also append each progress line to
+///   this file (relative paths as above), which the test polls.
+///
+/// Both are read only from the argument domain (the command line of this launch), never from
+/// saved preferences, so nothing a previous run or `defaults write` left behind turns them on.
+/// Progress goes to os_log category `E2E` with public strings; the token is masked.
+enum SWAE2E {
+  static let gatewayUrlKey = "swa.e2e.gatewayUrl"
+  static let micClipKey = "swa.e2e.micClip"
+  static let reportFileKey = "swa.e2e.reportFile"
+
+  private static let arguments: [String: Any] =
+    UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+
+  private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
+
+  /// The end-to-end gateway URL, when given and on a loopback host.
+  static let gatewayUrl: String? = {
+    guard let raw = arguments[gatewayUrlKey] as? String,
+          let components = URLComponents(string: raw),
+          let scheme = components.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
+          let host = components.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+          loopbackHosts.contains(host)
+    else { return nil }
+    return raw
+  }()
+
+  static var enabled: Bool { gatewayUrl != nil }
+
+  static var maskedGatewayUrl: String {
+    guard let url = gatewayUrl, var components = URLComponents(string: url) else { return "none" }
+    components.queryItems = components.queryItems?.map {
+      $0.name == "token" ? URLQueryItem(name: "token", value: "masked") : $0
+    }
+    return components.string ?? "masked"
+  }
+
+  /// A path argument, when the test is on; relative paths are under the app's home directory.
+  private static func pathArgument(_ key: String) -> String? {
+    guard enabled, let raw = arguments[key] as? String, !raw.isEmpty else { return nil }
+    return raw.hasPrefix("/") ? raw : (NSHomeDirectory() as NSString).appendingPathComponent(raw)
+  }
+
+  private static let micClipPath: String? = pathArgument(micClipKey)
+  private static let reportPath: String? = pathArgument(reportFileKey)
+  private static let reportQueue = DispatchQueue(label: "com.speakwithagents.e2e-report")
+
+  /// The clip's PCM, when given and readable (an odd trailing byte is dropped).
+  static let micClip: Data? = {
+    guard let path = micClipPath, let data = FileManager.default.contents(atPath: path), data.count >= 2 else {
+      return nil
+    }
+    return data.prefix(data.count - data.count % 2)
+  }()
+
+  static var micClipDescription: String {
+    guard let path = micClipPath else { return "none" }
+    guard let clip = micClip else { return "unreadable at \(path)" }
+    return "\(clip.count) bytes (\(String(format: "%.2f", Double(clip.count) / 32_000)) s)"
+  }
+
+  private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "SpeakWithAgents", category: "E2E")
+
+  static func log(_ line: String) {
+    guard enabled else { return }
+    logger.notice("\(line, privacy: .public)")
+    guard let path = reportPath else { return }
+    let stamped = Data("\(String(format: "%.3f", Date().timeIntervalSince1970)) \(line)\n".utf8)
+    reportQueue.async {
+      if let handle = FileHandle(forWritingAtPath: path) {
+        handle.seekToEndOfFile()
+        handle.write(stamped)
+        try? handle.close()
+      } else {
+        FileManager.default.createFile(atPath: path, contents: stamped)
+      }
+    }
   }
 }

@@ -179,6 +179,52 @@ describe("voice path (live gateway)", () => {
       }).pipe(Effect.provide(h.sessionLayer))
     }))
 
+  it.effect("audio the microphone sends before startCapture resolves still reaches the session", () =>
+    Effect.gen(function*() {
+      const audio = yield* AudioBridge.makeFake()
+      const gateway = yield* GatewayClient.makeFake()
+      // Native emits its first chunks as soon as the microphone runs, before the
+      // startCapture promise resolves (seen in CI: ~300 ms lost on a Mac).
+      const eagerMic = Layer.effect(
+        AudioBridge,
+        Effect.gen(function*() {
+          const bridge = yield* AudioBridge
+          return {
+            ...bridge,
+            startCapture: bridge.startCapture.pipe(
+              Effect.andThen(audio.emitChunk(micChunk(1, 2000))),
+              Effect.andThen(audio.emitChunk(micChunk(2, 2000))),
+              Effect.andThen(Effect.yieldNow)
+            )
+          }
+        })
+      ).pipe(Layer.provide(audio.layer))
+      const sessionLayer = VoiceSession.layerLive.pipe(
+        Layer.provide(Layer.mergeAll(
+          eagerMic,
+          FeedbackService.layerFake,
+          LiveActivityService.layerFake,
+          GlobalHotkeyService.layerFake,
+          gateway.layer
+        ))
+      )
+      yield* Effect.gen(function*() {
+        const session = yield* VoiceSession
+        yield* session.send(VoiceEvent.PressedTalk)
+        yield* flush
+        expect((yield* session.snapshot).phase).toBe("Listening")
+        yield* audio.emitChunk(micChunk(3, 2000))
+        yield* flush
+        yield* session.send(VoiceEvent.ReleasedTalk)
+        yield* flush
+        yield* audio.emitChunk(micChunk(4, 0, true))
+        yield* flush
+        const pushed = (yield* gateway.calls).reduce((n, c) => n + (c._tag === "PushAudio" ? c.byteLength : 0), 0)
+        // Both early chunks, then the one sent while listening.
+        expect(pushed).toBe(3 * 640)
+      }).pipe(Effect.provide(sessionLayer))
+    }))
+
   it.effect("stays put with a clear caption when the microphone is denied", () =>
     Effect.gen(function*() {
       const h = yield* harness

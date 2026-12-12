@@ -9,8 +9,8 @@
  */
 import { BunServices } from "@effect/platform-bun"
 import { describe, expect, it } from "@effect/vitest"
-import { Events, GatewayRpcs } from "@swa/protocol"
-import { Deferred, Effect, FileSystem, Layer, Path, Queue, Stream } from "effect"
+import { AudioChunk, Events, type GatewayEvent, GatewayRpcs, SessionId } from "@swa/protocol"
+import { Deferred, Effect, Fiber, FileSystem, Layer, Path, Queue, Stream } from "effect"
 import { EventJournal, EventLog, EventLogEncryption, EventLogRemote } from "effect/eventlog"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { RpcClient, RpcSerialization } from "effect/rpc"
@@ -114,5 +114,54 @@ describe("/eventlog over a real WebSocket", () => {
       // Without the token the event log refuses the connection.
       const refused = yield* readSpeechLog(`ws://127.0.0.1:${port}/eventlog`, () => false).pipe(Effect.exit)
       expect(refused._tag).toBe("Failure")
+    }).pipe(Effect.scoped, Effect.provide(BunServices.layer)), 60_000)
+})
+
+describe("/status activity over a real WebSocket", () => {
+  it.live("counts what an app did: subscribed with its token, read history, streamed a mic session, got the reply", () =>
+    Effect.gen(function*() {
+      const { port, token } = yield* startDemoGateway
+      const rpc = yield* rpcClient(`ws://127.0.0.1:${port}/rpc?token=${encodeURIComponent(token)}`)
+      const clientId = "swa-native-1-personal"
+      const events = yield* Queue.unbounded<GatewayEvent>()
+      yield* rpc.SubscribeEvents({ clientId }).pipe(Stream.runForEach((e) => Queue.offer(events, e)), Effect.forkScoped)
+      const waitFor = (tag: GatewayEvent["_tag"]) =>
+        Effect.gen(function*() {
+          while ((yield* Queue.take(events))._tag !== tag) {
+            // skip
+          }
+        }).pipe(Effect.timeout("15 seconds"))
+      yield* waitFor("AgentsSnapshot")
+      yield* rpc.ListSpeechHistory({})
+
+      // One push-to-talk turn, as the app's MicUplink sends it.
+      const sessionId = SessionId.make("sess-activity-1")
+      const results = yield* rpc.OpenMic({ sessionId, focusAgentId: null, handsFree: false, clientId }, { asQueue: true })
+      for (let seq = 0; seq < 3; seq++) {
+        yield* rpc.PushAudio({
+          sessionId,
+          chunk: new AudioChunk({ seq, pcm16: new Uint8Array(6_400), sampleRate: 16_000, final: false })
+        })
+      }
+      const transcript = yield* Effect.forkScoped(Queue.take(results))
+      yield* rpc.CloseMic({ sessionId })
+      yield* Fiber.join(transcript)
+      yield* waitFor("UtteranceAudio")
+      yield* waitFor("UtteranceEnded")
+
+      const status = yield* Effect.promise(() =>
+        fetch(`http://127.0.0.1:${port}/status`, { headers: { authorization: `Bearer ${token}` } }).then((r) => r.json())
+      )
+      const activity = (status as { activity: any }).activity
+      expect(activity.rpcs).toMatchObject({ SubscribeEvents: 1, ListSpeechHistory: 1, OpenMic: 1, PushAudio: 3, CloseMic: 1 })
+      expect(activity.mic).toEqual({ opened: 1, closed: 1, chunks: 3, bytes: 19_200, transcribed: 1, empty: 0 })
+      const client = activity.clients[clientId]
+      expect(client).toMatchObject({ subscriptions: 1, subscribed: 1, micSessions: 1 })
+      expect(client.snapshots).toBeGreaterThanOrEqual(1)
+      expect(client.utterances).toBeGreaterThanOrEqual(1)
+      expect(client.audioBytes).toBeGreaterThan(0)
+      // Counts only: no words, audio or tokens.
+      expect(JSON.stringify(status)).not.toContain(token)
+      expect(JSON.stringify(status)).not.toContain("George")
     }).pipe(Effect.scoped, Effect.provide(BunServices.layer)), 60_000)
 })

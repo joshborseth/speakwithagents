@@ -9,7 +9,7 @@ import { AudioBridge } from "../src/services/AudioBridge.ts"
 import { FeedbackService } from "../src/services/FeedbackService.ts"
 import { GatewayClient } from "../src/services/GatewayClient.ts"
 import { GatewaySettings } from "../src/services/GatewaySettings.ts"
-import { GatewaySettingsStore, Pasteboard } from "../src/services/GatewaySettingsStore.ts"
+import { type E2ELaunch, GatewaySettingsStore, Pasteboard } from "../src/services/GatewaySettingsStore.ts"
 import { GlobalHotkeyService, HotkeyEvent } from "../src/services/GlobalHotkeyService.ts"
 import { LiveActivityService } from "../src/services/LiveActivityService.ts"
 import { EMPTY_GATEWAY_URLS, type GatewayUrls } from "../src/settings/gatewayUrl.ts"
@@ -25,7 +25,12 @@ const flush = Effect.gen(function*() {
 
 /** The real settings, session and app wiring over fake native services and a fake gateway. */
 const makeEnv = (
-  options: { readonly stored?: GatewayUrls; readonly clipboard?: string | null; readonly demo?: boolean } = {}
+  options: {
+    readonly stored?: GatewayUrls
+    readonly clipboard?: string | null
+    readonly demo?: boolean
+    readonly e2e?: E2ELaunch
+  } = {}
 ) =>
   Effect.gen(function*() {
     const audio = yield* AudioBridge.makeFake()
@@ -34,7 +39,8 @@ const makeEnv = (
     const hotkey = yield* GlobalHotkeyService.makeFake()
     const gateway = yield* GatewayClient.makeFake()
     const store = yield* GatewaySettingsStore.makeFake(options.stored ?? EMPTY_GATEWAY_URLS, {
-      demo: options.demo
+      demo: options.demo,
+      e2e: options.e2e
     })
     const pasteboard = yield* Pasteboard.makeFake(options.clipboard ?? null)
 
@@ -75,6 +81,25 @@ describe("GatewaySettings service", () => {
         expect(yield* session.mode).toBe("demo")
         expect((yield* session.snapshot).agents.length).toBe(DEMO_AGENTS.length)
         expect(yield* env.gateway.configs).toEqual([{}])
+      }).pipe(Effect.provide(env.services))
+    }))
+
+  it.effect("an end-to-end launch connects to its gateway for this launch only, over saved ones", () =>
+    Effect.gen(function*() {
+      const e2eUrl = "ws://127.0.0.1:18931/rpc?token=e2e-token-0000000001"
+      const env = yield* makeEnv({
+        demo: true,
+        stored: { personalUrl: PERSONAL, workUrl: WORK },
+        e2e: { gatewayUrl: e2eUrl, talk: true }
+      })
+      yield* Effect.gen(function*() {
+        const settings = yield* GatewaySettings
+        yield* flush
+        expect((yield* settings.current).mode).toBe("live")
+        expect((yield* env.gateway.configs).at(-1)).toEqual({ personalUrl: e2eUrl, workUrl: null })
+        // Never saved: the next plain launch uses the saved gateways again.
+        expect(yield* env.store.saves).toBe(0)
+        expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
       }).pipe(Effect.provide(env.services))
     }))
 

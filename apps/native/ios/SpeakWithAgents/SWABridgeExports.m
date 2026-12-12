@@ -55,4 +55,5 @@ RCT_EXTERN_METHOD(clear:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 RCT_EXTERN_METHOD(readClipboard:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(e2eLog:(NSString *)line)
 @end

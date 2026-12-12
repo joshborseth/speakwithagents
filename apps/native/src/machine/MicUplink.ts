@@ -188,8 +188,23 @@ export interface VoiceActivation {
   readonly bargeIn: boolean
 }
 
+/** Push-to-talk audio held between `arm` and `start`: at most this much (10 s of 16 kHz PCM16). */
+export const ARMED_MAX_BYTES = 320_000
+
 export interface MicUplink {
-  /** Opens a push-to-talk session; captured audio streams to it until `finish`. */
+  /**
+   * The microphone is about to start for push-to-talk: keep what it captures
+   * from now until `start`, instead of dropping it. Native sends its first
+   * chunks as soon as capture starts, before `startCapture` has resolved and
+   * `start` has run; without this the first syllable was lost.
+   */
+  readonly arm: Effect.Effect<void>
+  /** The microphone didn't start after all: drop what `arm` kept. */
+  readonly disarm: Effect.Effect<void>
+  /**
+   * Opens a push-to-talk session; what was captured since `arm`, then
+   * captured audio, streams to it until `finish`.
+   */
   readonly start: (params: MicParams) => Effect.Effect<void>
   /**
    * Sends the rest of the audio, up to the microphone's final chunk (or
@@ -243,6 +258,8 @@ export const makeMicUplink = (options: {
     const activation = yield* Ref.make<VoiceActivation | null>(null)
     const endpointer = yield* Ref.make<EndpointerState>(initialEndpointer)
     const suppressUntil = yield* Ref.make(0)
+    /** Chunks captured since `arm` (null: not armed), oldest first. */
+    const armed = yield* Ref.make<ReadonlyArray<AudioChunk> | null>(null)
 
     /** Pushes the queue's audio in order until the final chunk or the end, then closes the session. */
     const pump = (sessionId: SessionId, queue: Queue.Queue<AudioChunk, Cause.Done>) =>
@@ -301,9 +318,11 @@ export const makeMicUplink = (options: {
      * overtake their `OpenMic`). Returns `null` when no gateway can take it,
      * after reporting why.
      */
-    const open = (params: MicParams, voiceActivated: boolean) =>
+    const open = (params: MicParams, voiceActivated: boolean, earlier: ReadonlyArray<AudioChunk> = []) =>
       Effect.gen(function*() {
         const queue = yield* Queue.unbounded<AudioChunk, Cause.Done>()
+        // Audio captured before the session existed goes first.
+        for (const chunk of earlier) yield* Queue.offer(queue, chunk)
         const sessionScope = yield* Scope.fork(scope)
         const session: Session = { params, queue, scope: sessionScope, fibers: [], voiceActivated }
         yield* Ref.set(current, session)
@@ -372,6 +391,19 @@ export const makeMicUplink = (options: {
           return
         }
         const session = yield* Ref.get(current)
+        const held = yield* Ref.get(armed)
+        if (held !== null && session === null) {
+          // Push-to-talk is starting: keep the audio for its session. A capture that
+          // ended before the session opened leaves nothing worth sending.
+          if (chunk.final) return yield* Ref.set(armed, [])
+          let kept = [...held, chunk]
+          let bytes = kept.reduce((n, c) => n + c.pcm16.byteLength, 0)
+          while (bytes > ARMED_MAX_BYTES && kept.length > 1) {
+            bytes -= kept[0]!.pcm16.byteLength
+            kept = kept.slice(1)
+          }
+          return yield* Ref.set(armed, kept)
+        }
         if (chunk.final) {
           // The capture ended without a release (a call, Siri, a lost device):
           // send what was said. A capture that restarts later opens new sessions.
@@ -428,14 +460,17 @@ export const makeMicUplink = (options: {
       })
 
     return {
+      arm: Ref.update(armed, (held) => held ?? []),
+      disarm: Ref.set(armed, null),
       start: (params) =>
         Effect.gen(function*() {
           yield* finishCurrent(false)
           yield* Ref.set(endpointer, initialEndpointer)
-          yield* open(params, false)
+          const earlier = (yield* Ref.getAndSet(armed, null)) ?? []
+          yield* open(params, false, earlier)
         }),
       finish: finishCurrent(true),
-      cancel,
+      cancel: Ref.set(armed, null).pipe(Effect.andThen(cancel)),
       offer,
       setVoiceActivation: (params) =>
         Effect.gen(function*() {
