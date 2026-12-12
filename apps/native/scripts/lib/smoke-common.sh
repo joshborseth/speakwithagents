@@ -124,6 +124,14 @@ smoke_check_screenshot() { # label png crop-top crop-bottom [fail|warn]
   esac
 }
 
+# True (0) when the screenshot exists and is one flat color. Records nothing.
+smoke_screenshot_blank() { # png crop-top crop-bottom
+  local png="$1" top="$2" bottom="$3" status=0
+  [[ -s "$png" ]] || return 1
+  python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" blank "$png" --crop-top "$top" --crop-bottom "$bottom" >/dev/null 2>&1 || status=$?
+  [[ "$status" -eq 3 ]]
+}
+
 # Fails the run when two screenshots taken a moment apart are (nearly) identical: the demo
 # launch passes `-swa.forceMotion YES`, so the Living Tangle must be moving. The tangle covers
 # about 5% of the screen; SMOKE_MIN_CHANGE is far below that and far above zero.
