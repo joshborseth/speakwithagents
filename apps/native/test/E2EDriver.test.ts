@@ -96,10 +96,14 @@ describe("end-to-end driver", () => {
         yield* h.gateway.setConnected({ personalConnected: true, workConnected: false })
         yield* h.gateway.emitEvent({ _tag: "AgentsSnapshot", environment: "personal", agents: [puckAgent] })
 
+        // The driver held the app muted until its agents showed; unmuting starts capture.
         // Native plays the test clip once capture starts, then silence: the endpointer
         // closes the utterance by itself.
-        yield* until(Effect.map(h.audio.state, (st) => st.captureStarted > 0))
-        yield* Effect.sleep("30 millis")
+        yield* until(Effect.map(h.reporter.lines, (lines) => lines.some((l) => l.startsWith("PASS listening"))))
+        expect((yield* h.audio.state).captureStarted).toBeGreaterThan(0)
+        // Unmuting plays a cue, and the microphone ignores audio for a moment after one;
+        // native leads the clip with a second of silence for the same reason.
+        yield* Effect.sleep("500 millis")
         for (let seq = 1; seq <= 20; seq++) yield* h.audio.emitChunk(micChunk(seq, 3_000))
         for (let seq = 21; seq <= 80; seq++) yield* h.audio.emitChunk(micChunk(seq, 0))
         yield* until(Effect.map(h.gateway.calls, (calls) => calls.some((c) => c._tag === "CloseMic")))

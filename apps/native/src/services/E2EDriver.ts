@@ -1,6 +1,6 @@
 import * as Native from "@effect/ui-native/Native"
 import { Cause, Context, Duration, Effect, Layer, Ref, Stream } from "effect"
-import { type VoiceSnapshot, VoiceSession } from "../machine/VoiceMachine.ts"
+import { VoiceEvent, type VoiceSnapshot, VoiceSession } from "../machine/VoiceMachine.ts"
 import { redactTokens } from "../settings/gatewayUrl.ts"
 import { AudioBridge } from "./AudioBridge.ts"
 import { GatewayClient, type GatewayStatus } from "./GatewayClient.ts"
@@ -86,7 +86,11 @@ const isSpeaking = (s: VoiceSnapshot) => s.phase === "HostSpeaking" || s.phase =
  * (with `talk`) follows one voice turn with no button: the always-on
  * microphone hears the test clip (native plays it when capture starts, then
  * silence, so the endpointer ends the utterance by itself), the gateway
- * handles it, and the reply plays. Each step logs one `PASS <step>: <detail>`
+ * handles it, and the reply plays. Native starts the clip whenever capture
+ * starts, so the driver keeps the app muted until its agents show and then
+ * unmutes: the clip plays once, from its start, to a connected app. (Native
+ * leads the clip with a second of silence, longer than the pause in listening
+ * that follows the unmute cue.) Each step logs one `PASS <step>: <detail>`
  * or `FAIL <step>: <detail>` line; the last line is `DONE`. The test
  * (apps/native/scripts/lib/gateway-e2e.sh) checks the same things from the
  * gateway's side and on screenshots.
@@ -135,6 +139,8 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
       Effect.timeoutOption("10 seconds")
     )
     yield* report(live._tag === "Some", "live mode", live._tag === "Some" ? "using the test gateway" : "settings never switched to live")
+    // Muted until connected, so the clip is not spent on an app that cannot send it yet.
+    if (launch.talk && !(yield* session.snapshot).muted) yield* session.send(VoiceEvent.ToggledMute)
 
     const connected = yield* gateway.status.pipe(
       Stream.filter((s) => s.personal._tag === "Connected"),
@@ -159,7 +165,15 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
     )
     if (!launch.talk) return yield* done
 
-    const listening = yield* waitFor(0, (s) => s.phase === "Listening", timing.stepTimeout)
+    // Unmuting opens the microphone, which starts the clip. Its first chunk can turn
+    // Listening into Hearing at once, so either counts as the microphone being open.
+    const unmutedAt = seen.length
+    if ((yield* session.snapshot).muted) yield* session.send(VoiceEvent.ToggledMute)
+    const listening = yield* waitFor(
+      unmutedAt,
+      (s) => !s.muted && (s.phase === "Listening" || s.phase === "Hearing"),
+      timing.stepTimeout
+    )
     yield* report(
       listening !== null,
       "listening",

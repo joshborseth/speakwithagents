@@ -7,8 +7,10 @@
 #   -swa.e2e.gatewayUrl ws://127.0.0.1:<port>/rpc?token=<token>   (connect there, unsaved)
 #   -swa.e2e.micClip <16 kHz PCM16 file>   (the microphone plays this clip)
 #   -swa.e2e.reportFile <file>             (the app's progress lines)
-# The app starts listening as soon as it is connected; nothing is pressed. The clip is a
-# question addressed to the orchestrator by name, so the gateway answers it as ambient speech.
+# The app's driver keeps it muted until it has connected and shows its agents, then unmutes,
+# so the clip (which native starts whenever capture starts, after a second of silence) is
+# heard once, whole, by a connected app; nothing else is pressed. The clip is a question
+# addressed to the orchestrator by name, so the gateway answers it.
 # Its JavaScript driver (src/services/E2EDriver.ts) reports the steps `live mode`,
 # `connected`, `agents`, `listening`, `heard`, `reply`, `reply audio` and `settled`, then
 # `DONE`. The test checks, each as its own line in summary.md:
