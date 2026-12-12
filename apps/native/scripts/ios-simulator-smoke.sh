@@ -127,6 +127,23 @@ launch() {
   fi
 
   xcrun simctl io "$UDID" screenshot --type=png "$dir/$name.png" >/dev/null 2>&1 || true
+  # A cold simulator can stall the app's main thread while its Metal shader compiler service
+  # starts: black screen, process alive, no frame after the first (seen once in CI on code that
+  # had passed three times). One relaunch tells that apart from an app that draws nothing: a
+  # real blank screen is blank again and fails below. The stall is recorded as a warning.
+  if kill -0 "$pid" 2>/dev/null && smoke_screenshot_blank "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"; then
+    mv "$dir/$name.png" "$dir/$name-attempt1.png"
+    smoke_record warn "$name: first attempt" "blank screen after ${SMOKE_WAIT_SECONDS}s with the app alive (kept as $name-attempt1.png); relaunched once"
+    if launched="$(xcrun simctl launch --terminate-running-process \
+      --stdout="$dir/stdout-2.txt" --stderr="$dir/stderr-2.txt" "$UDID" "$BUNDLE_ID" "$@" 2>&1)"; then
+      pid="${launched##*: }"
+      smoke_log "relaunched, pid $pid"
+      smoke_wait_alive "$pid" || smoke_record fail "$name: relaunch still running after ${SMOKE_WAIT_SECONDS}s" "the app exited or crashed"
+      xcrun simctl io "$UDID" screenshot --type=png "$dir/$name.png" >/dev/null 2>&1 || true
+    else
+      smoke_record fail "$name: relaunch" "$launched"
+    fi
+  fi
   smoke_check_screenshot "$name" "$dir/$name.png" "$CROP_TOP" "$CROP_BOTTOM"
   local moved=0
   if [[ "$mode" == "demo" ]]; then
@@ -163,7 +180,8 @@ launch() {
   # The stream can miss lines from before it attached; `log show` reads the store afterwards.
   xcrun simctl spawn "$UDID" log show --style compact --info --debug --last 2m \
     --predicate "process == \"$EXECUTABLE\"" >"$dir/os-log-show.txt" 2>&1 || true
-  smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt"
+  smoke_check_logs "$name" "$dir/os-log.txt" "$dir/os-log-show.txt" "$dir/stdout.txt" "$dir/stderr.txt" \
+    "$dir/stdout-2.txt" "$dir/stderr-2.txt"
   local none=pass
   if [[ "$mode" == "demo" ]]; then none=warn; fi
   smoke_category_lines "$name" LivingTangle "$none" "$dir/os-log-show.txt" "$dir/os-log.txt"
