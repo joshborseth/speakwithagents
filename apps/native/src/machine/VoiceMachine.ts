@@ -428,8 +428,14 @@ const micUnavailableCaption = (error: NativeCallError) =>
  */
 const startListening = Effect.gen(function*() {
   const rt = yield* VoiceRuntime
+  // Native sends audio as soon as the microphone runs, before `startCapture`
+  // resolves: the uplink keeps it for the session opened below.
+  yield* rt.mic.arm
   const started = yield* Effect.result(rt.audio.startCapture)
-  if (started._tag === "Failure") return micUnavailableCaption(started.failure)
+  if (started._tag === "Failure") {
+    yield* rt.mic.disarm
+    return micUnavailableCaption(started.failure)
+  }
   const ctx = yield* SubscriptionRef.get(rt.store)
   const sessionId = yield* rt.newSessionId
   yield* rt.mic.start({ sessionId, focusAgentId: ctx.focusedAgentId, handsFree: ctx.handsFree })
