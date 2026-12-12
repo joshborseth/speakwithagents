@@ -93,6 +93,8 @@ public final class SWAAudioBridge: RCTEventEmitter {
   private var lastOutputLevelEmit: CFTimeInterval = 0
   /// PCM bytes queued in the current run of playback, for the end-to-end log.
   private var playbackRunBytes = 0
+  /// Keeps timers on time while an end-to-end test clip plays (see `startClipCapture`).
+  private var clipActivity: NSObjectProtocol?
 
   private let listenerLock = NSLock()
   private var listenersActive = false
@@ -525,19 +527,39 @@ public final class SWAAudioBridge: RCTEventEmitter {
     isCapturing = true
     emit("swaAudioState", body: ["capturing": true, "sampleRate": 16_000])
     SWAE2E.log("capture: started from the mic clip (\(clip.count) bytes)")
-    emitClipChunk(clip, offset: 0, generation: captureGeneration)
+    // A background app's timers are throttled (App Nap on a CI Mac); the clip must keep real time.
+    endClipActivity()
+    clipActivity = ProcessInfo.processInfo.beginActivity(
+      options: [.userInitiated, .latencyCritical],
+      reason: "End-to-end test microphone clip"
+    )
+    emitClipChunks(clip, offset: 0, startedAt: CACurrentMediaTime(), generation: captureGeneration)
   }
 
-  /// Emits the clip's next 100 ms and schedules the one after. `finishCapture` (or a new capture)
-  /// bumps `captureGeneration`, which stops the chain.
-  private func emitClipChunk(_ clip: Data, offset: Int, generation: UInt64) {
+  /// Emits every 100 ms chunk of the clip that is due by now (catching up if the timer ran late),
+  /// then schedules the next tick. `finishCapture` (or a new capture) bumps `captureGeneration`,
+  /// which stops the chain.
+  private func emitClipChunks(_ clip: Data, offset: Int, startedAt: CFTimeInterval, generation: UInt64) {
     guard isCapturing, generation == captureGeneration else { return }
-    guard offset < clip.count else {
+    let bytesPerChunk = 3_200
+    let due = min(clip.count, Int((CACurrentMediaTime() - startedAt) / 0.1 + 1) * bytesPerChunk)
+    var next = offset
+    while next < due {
+      let end = min(clip.count, next + bytesPerChunk)
+      emitClipChunk(clip.subdata(in: (clip.startIndex + next)..<(clip.startIndex + end)))
+      next = end
+    }
+    guard next < clip.count else {
       SWAE2E.log("capture: mic clip done after \(captureChunkSeq) chunks; silence until stopCapture")
+      endClipActivity()
       return
     }
-    let end = min(clip.count, offset + 3_200)
-    let chunk = clip.subdata(in: (clip.startIndex + offset)..<(clip.startIndex + end))
+    audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      self?.emitClipChunks(clip, offset: next, startedAt: startedAt, generation: generation)
+    }
+  }
+
+  private func emitClipChunk(_ chunk: Data) {
     var sumSquares: Double = 0
     chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
       for i in 0..<(chunk.count / 2) {
@@ -561,8 +583,12 @@ public final class SWAAudioBridge: RCTEventEmitter {
     )
     emit("SWAAudioLevel", body: ["level": level, "source": "input"])
     emit("swaInputLevel", body: ["level": level])
-    audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-      self?.emitClipChunk(clip, offset: end, generation: generation)
+  }
+
+  private func endClipActivity() {
+    if let activity = clipActivity {
+      ProcessInfo.processInfo.endActivity(activity)
+      clipActivity = nil
     }
   }
 
@@ -570,6 +596,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
   /// dropped), then emits the capture's single `final` chunk. Safe to call repeatedly.
   private func finishCapture(error: String?) {
     removeInputTap()
+    endClipActivity()
     guard isCapturing else { return }
     isCapturing = false
     captureChunkSeq += 1

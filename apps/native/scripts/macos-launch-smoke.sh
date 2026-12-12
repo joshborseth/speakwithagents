@@ -215,8 +215,8 @@ launch_gateway_e2e() {
     screencapture -x -o -l "$wid" "$dir/$name-reply.png" >/dev/null 2>&1 || true
   fi
   e2e_wait_line "$report" ' DONE$' "$E2E_TIMEOUT" || true
-  # At least 90% of the clip must reach the gateway.
-  e2e_gateway_check "$name" "$dir" voice --timeout 20 --min-mic-bytes $(($(wc -c <"$E2E_CLIP") * 9 / 10))
+  # All of the clip must reach the gateway: losing the start or end of what was said is a bug.
+  e2e_gateway_check "$name" "$dir" voice --timeout 20 --min-mic-bytes "$(wc -c <"$E2E_CLIP" | tr -d ' ')"
 
   if kill -0 "$pid" 2>/dev/null; then
     smoke_record pass "$name: still running after the voice turn" "pid $pid"
