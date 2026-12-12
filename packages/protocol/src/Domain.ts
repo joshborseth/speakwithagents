@@ -55,8 +55,11 @@ export class Persona extends Schema.Class<Persona>("swa/Persona")({
 export class PendingQuestion extends Schema.Class<PendingQuestion>("swa/PendingQuestion")({
   requestId: Schema.String,
   kind: Schema.Literals(["approval", "user_input"]),
+  /** Safe to show and speak: an approval's is "Wants to <action>", never the raw request. */
   summary: Schema.String,
-  options: Schema.Array(Schema.String)
+  options: Schema.Array(Schema.String),
+  /** An approval's raw request (the agent's command or path, untrusted): shown, never spoken. */
+  detail: Schema.optional(Schema.String)
 }) {}
 
 export class Agent extends Schema.Class<Agent>("swa/Agent")({

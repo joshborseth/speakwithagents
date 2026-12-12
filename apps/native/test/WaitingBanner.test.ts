@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Agent, AgentId, PendingQuestion, personaById } from "@swa/protocol"
-import { bannerChoices, bannerTitle } from "../src/components/WaitingBanner.ts"
+import { bannerChoices, bannerSummary, bannerTitle } from "../src/components/WaitingBanner.ts"
 
 const agent = (pending: PendingQuestion | null, status: "waiting" | "working" = "waiting") =>
   new Agent({
@@ -44,6 +44,20 @@ describe("WaitingBanner title and chips", () => {
 
   it("the gateway's placeholder request offers no chips", () => {
     expect(labels(agent(question("approval", [], "pending")))).toEqual([])
+  })
+
+  it("an approval's second line says what it is for; the placeholder says nothing", () => {
+    const write = new PendingQuestion({
+      requestId: "req-1",
+      kind: "approval",
+      summary: "Wants to write a file in the .claude folder",
+      options: [],
+      detail: ".claude/swa-smoke.txt"
+    })
+    expect(bannerSummary(agent(write))).toBe("Wants to write a file in the .claude folder")
+    expect(bannerSummary(agent(new PendingQuestion({ ...write, summary: "Waiting for your input" })))).toBeNull()
+    expect(bannerSummary(new Agent({ ...agent(write), unheardSummary: "George wants to write a file." })))
+      .toBe("George wants to write a file.")
   })
 
   it("an agent with nothing pending has an update", () => {

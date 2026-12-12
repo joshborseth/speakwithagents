@@ -53,6 +53,19 @@ export const bannerTitle = (agent: Agent): string => {
   return agent.pending.kind === "approval" ? `${name} needs your approval` : `${name} has a question`
 }
 
+/** The gateway's summary when it has not yet learned what an agent waits on. */
+const PLACEHOLDER_SUMMARY = "Waiting for your input"
+
+/**
+ * The banner's second line: the words HearWaiting will play when the gateway sent them, else
+ * what the agent waits on ("Wants to write a file in the .claude folder", or its question).
+ */
+export const bannerSummary = (agent: Agent): string | null => {
+  if (agent.unheardSummary) return agent.unheardSummary
+  const pending = agent.status === "waiting" ? agent.pending : null
+  return pending && pending.summary !== PLACEHOLDER_SUMMARY ? pending.summary : null
+}
+
 /**
  * Floating Nocturne glass banner shown when an agent needs user input or approval.
  * Tapping immediately routes the waiting agent to speak its question.
@@ -65,8 +78,7 @@ export const WaitingBanner = <Msg>(h: Native.H<Msg>, props: WaitingBannerProps<M
 
   const choices = bannerChoices(agent)
   const title = bannerTitle(agent)
-  // The exact words HearWaiting will play, when the gateway sent them.
-  const summary = agent.unheardSummary ?? null
+  const summary = bannerSummary(agent)
   const choiceRow = choices.length === 0 ? null : h.view
     .prop("testID", "waiting-banner-choices")
     .style({ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8, paddingHorizontal: 4 })

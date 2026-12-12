@@ -266,6 +266,33 @@ const failureReason = (exit: Exit.Exit<unknown, unknown>) => {
   return fail && fail._tag === "Fail" && fail.error instanceof GatewayUnavailable ? fail.error.reason : null
 }
 
+const APPROVAL_REQ = "runtime-request:provider:claudeAgent:native-request:toolu_01Write:5cc3df22"
+
+/** Activity like T3's capture: a Write call waiting on its approval, one per request id. */
+const approvalActivity = (requestIds: ReadonlyArray<string>) =>
+  requestIds.flatMap((requestId, i) => [
+    {
+      position: 2 * i + 2,
+      itemId: `turn-item:provider:claudeAgent:native-item:toolu_01Write${i || ""}`,
+      runId: RUN,
+      type: "file_change",
+      status: "running",
+      title: null,
+      text: "/w/scratch/.claude/swa-smoke.txt",
+      updatedAt: "2026-12-12T04:55:01.641Z"
+    },
+    {
+      position: 2 * i + 3,
+      itemId: `turn-item:runtime-request:${encodeURIComponent(requestId)}`,
+      runId: RUN,
+      type: "approval_request",
+      status: "waiting",
+      title: null,
+      text: ".claude/swa-smoke.txt\nClaude requested permissions to edit /w/scratch/.claude/swa-smoke.txt which is a sensitive file.",
+      updatedAt: "2026-12-12T04:55:01.652Z"
+    }
+  ])
+
 describe("live T3 client: tool calls", () => {
   it.effect("lists threads with project names, newest first, mapping status and pending", () => {
     const server = new FakeT3Server()
@@ -504,6 +531,66 @@ describe("live T3 client: tool calls", () => {
       expect(server.callsOf("t3_pending_request")).toEqual([{ action: "read", threadId: THREAD, requestId: "req-q" }])
     }).pipe(Effect.provide(liveLayer(server)))
   })
+  it.effect("describes an approval from the thread's activity, taking its request id from the same item", () => {
+    const server = new FakeT3Server()
+    server.tools.t3_thread_read = (args) =>
+      args.view === "activity"
+        ? { structured: threadRead({ status: "waiting" }, approvalActivity([APPROVAL_REQ])) }
+        : { structured: threadRead({ status: "waiting", pendingRequestCount: 1, pendingQuestionRequestIds: [] }) }
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const t = yield* t3.getThread(AgentId.make(THREAD))
+      expect(t.status).toBe("waiting")
+      expect(t.pending).toMatchObject({
+        requestId: APPROVAL_REQ,
+        kind: "approval",
+        summary: "Wants to write a file in the .claude folder",
+        options: []
+      })
+      expect(t.pending?.detail).toContain("which is a sensitive file")
+      expect(server.callsOf("t3_thread_read")[1]).toEqual({
+        threadId: THREAD,
+        view: "activity",
+        limit: 40,
+        maxCharsPerItem: 1000
+      })
+      // Described once: the next listing reuses it without reading the activity again.
+      yield* t3.getThread(AgentId.make(THREAD))
+      expect(server.callsOf("t3_thread_read").filter((c) => c.view === "activity")).toHaveLength(1)
+      // The id came from the item that was described, so answering it goes to T3.
+      yield* t3.respondApproval({ threadId: AgentId.make(THREAD), requestId: APPROVAL_REQ, decision: "decline" })
+      expect(server.wsFrames[0]).toMatchObject({ payload: { requestId: APPROVAL_REQ, decision: "decline" } })
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
+  it.effect("with two approvals waiting and no id announced, neither is guessed", () => {
+    const server = new FakeT3Server()
+    server.tools.t3_thread_read = (args) =>
+      args.view === "activity"
+        ? { structured: threadRead({ status: "waiting" }, approvalActivity([APPROVAL_REQ, `${APPROVAL_REQ}-2`])) }
+        : { structured: threadRead({ status: "waiting", pendingRequestCount: 2, pendingQuestionRequestIds: [] }) }
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const t = yield* t3.getThread(AgentId.make(THREAD))
+      expect(t.pending).toMatchObject({ requestId: UNKNOWN_REQUEST_ID, kind: "approval", summary: "Waiting for your input" })
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
+  it.effect("an activity read that fails leaves the placeholder", () => {
+    const server = new FakeT3Server()
+    server.tools.t3_thread_read = (args) =>
+      args.view === "activity"
+        ? { error: { code: "internal", message: "boom" } }
+        : { structured: threadRead({ status: "waiting", pendingRequestCount: 1, pendingQuestionRequestIds: [] }) }
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const t = yield* t3.getThread(AgentId.make(THREAD))
+      expect(t.pending).toMatchObject({ requestId: UNKNOWN_REQUEST_ID, kind: "approval", summary: "Waiting for your input" })
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
 })
 
 describe("live T3 client: speaking to a busy agent interrupts it", () => {
@@ -724,6 +811,8 @@ describe("live T3 client: milestones", () => {
       structured: { threads: [threadListItem({ status: "waiting", settled: false, waitingForInput: true })] }
     })
     server.tools.t3_pending_request = () => ({ structured: { requestIds: [] } })
+    // A newer approval waits too; only the announced request is described.
+    server.tools.t3_thread_read = () => ({ structured: threadRead({ status: "waiting" }, approvalActivity(["other-req", REQ])) })
     return Effect.gen(function*() {
       const t3 = yield* T3Client
       const announced: Array<T3MilestoneEvent> = []
@@ -740,7 +829,7 @@ describe("live T3 client: milestones", () => {
 
       const [thread] = yield* t3.listThreads()
       expect(thread?.status).toBe("waiting")
-      expect(thread?.pending).toMatchObject({ requestId: REQ, kind: "approval" })
+      expect(thread?.pending).toMatchObject({ requestId: REQ, kind: "approval", summary: "Wants to write a file in the .claude folder" })
 
       // The placeholder id is never swapped for a cached request the user may not have heard.
       const stale = yield* Effect.exit(
