@@ -40,6 +40,7 @@ import { GatewayConfig } from "../config/GatewayConfig.ts"
 import { type SpeechEntry, SpeechJournal } from "../eventlog/SpeechJournal.ts"
 import { Stt } from "../speech/Stt.ts"
 import { Tts } from "../speech/Tts.ts"
+import { approvalSentence, pendingDetailAttachment } from "../t3/ApprovalDescription.ts"
 import {
   HOST_THREAD_TITLE,
   HostRouter,
@@ -776,13 +777,19 @@ export const GatewayHubLive: Layer.Layer<
           const gateEpoch = matches ? awaitedEpoch : null
           const wantsNow = !replay && (matches || handsFree)
           const immediate = wantsNow && (yield* maySpeakMilestone(startEpoch, gateEpoch))
-          const summary = agent.pending?.summary
+          const pending = agent.pending
+          const summary = pending?.summary
           const spokenPrompt = summary && summary !== PLACEHOLDER_SUMMARY
-            ? `${agent.persona.name} asks: ${summary}`
+            ? pending?.kind === "approval"
+              ? approvalSentence(agent.persona.name, summary)
+              : `${agent.persona.name} asks: ${summary}`
             : milestone.kind === "approval"
             ? `${agent.persona.name} needs your approval on ${agent.title}.`
             : `${agent.persona.name} has a question on ${agent.title}.`
-          const narration = sanitizeForSpeech(spokenPrompt)
+          // The approval's raw request (a command or path) is shown, never spoken.
+          const detail = pendingDetailAttachment(pending)
+          const spoken = sanitizeForSpeech(spokenPrompt)
+          const narration = detail ? { ...spoken, attachments: [detail, ...spoken.attachments] } : spoken
           yield* Effect.annotateCurrentSpan({ turnId, immediate, wantsNow })
           if (
             immediate &&

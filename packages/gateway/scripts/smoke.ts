@@ -593,9 +593,23 @@ const scenarios: ReadonlyArray<Scenario> = [
 
 const approvalScenario = (ctx: Context, name: string, said: string, summary: RegExp) =>
   Effect.gen(function*() {
+    const from = ctx.mark()
     const started = yield* ctx.startSmokeThread(name, PROMPTS.approval)
     const waiting = yield* ctx.waitAgent(started.id, "the approval request", (a) => a.pending?.kind === "approval")
     log(`  asks: "${waiting.pending?.summary}"`)
+    // The approval says what it is for ("Wants to write a file in the .claude folder"), from T3's
+    // activity, not the placeholder; the raw request is kept apart as detail.
+    const described = waiting.pending?.summary ?? ""
+    yield* check(/^Wants to /.test(described), `the approval was not described ("${described}")`)
+    const announced = yield* ctx.waitEvent(
+      "the approval announcement",
+      from,
+      (e): e is Extract<GatewayEvent, { _tag: "AgentWaiting" }> => e._tag === "AgentWaiting" && e.agent.id === started.id
+    )
+    log(`  announced: "${announced.spokenPrompt}"`)
+    const problems = speechProblems(announced.spokenPrompt)
+    yield* check(problems.length === 0, `the announcement breaks the speech rules (${problems.join(", ")})`)
+    yield* check(!/swa-smoke/.test(announced.spokenPrompt), "the announcement reads the file path aloud")
     const res = yield* ctx.sayTo(waiting, said)
     yield* check(
       res.receipt?.kind === "approved" && summary.test(res.receipt.summary),

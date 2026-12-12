@@ -8,6 +8,7 @@ import {
 } from "@swa/protocol"
 import { Clock, Context, Effect, Layer, Option, Ref, Schema, Semaphore } from "effect"
 import { GatewayStore } from "../store/GatewayStore.ts"
+import { approvalSentence, pendingDetailAttachment } from "./ApprovalDescription.ts"
 import { PLACEHOLDER_SUMMARY, randomUuid, T3Client, type T3ModelSelection } from "./T3Client.ts"
 import {
   findNamedAgent,
@@ -772,7 +773,7 @@ export const HostRouterLive = (
             ? `${agent.persona.name} needs your approval to continue.`
             : `${agent.persona.name} has a question for you.`
         }
-        if (p.kind === "approval") return `${agent.persona.name} needs your approval: ${p.summary}`
+        if (p.kind === "approval") return approvalSentence(agent.persona.name, p.summary)
         const options = p.options.length > 0
           ? ` The options are ${p.options.slice(0, -1).join(", ")}${p.options.length > 1 ? " or " : ""}${p.options.at(-1)}.`
           : ""
@@ -792,7 +793,10 @@ export const HostRouterLive = (
           const raw = question
             ? `${question}\n\n${latest?.text ?? ""}`
             : latest?.text ?? `${agent.title} is ${agent.status}.`
-          const narration = sanitizeForSpeech(raw)
+          const spoken = sanitizeForSpeech(raw)
+          // The approval's raw request (a command or path) is shown with the reply, never spoken.
+          const detail = question ? pendingDetailAttachment(agent.pending) : null
+          const narration = detail ? { ...spoken, attachments: [detail, ...spoken.attachments] } : spoken
           yield* rememberDetail(agent, narration, summaryOptions?.markSpoken ?? true)
           return narration
         }).pipe(Effect.withSpan("host.summarizeAgent"))

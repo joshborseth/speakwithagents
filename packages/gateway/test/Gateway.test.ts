@@ -143,6 +143,39 @@ describe("GatewayHub", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
   )
 
+  it.live("demo: a fake approval says what it asks for, keeping the path out of speech", () =>
+    Effect.gen(function*() {
+      const hub = yield* GatewayHub
+      const t3 = yield* T3Client
+      const collected: Array<GatewayEvent> = []
+      const listener = yield* collectUntil(hub, (e) => e._tag === "AgentWaiting", collected)
+      yield* Effect.yieldNow
+      // The smoke scenarios' approval prompt: the demo T3 opens the approval a real agent would.
+      yield* t3.sendMessage({
+        threadId: AgentId.make("thread-michael"),
+        message: "Use the Write tool to create the file .claude/swa-smoke.txt containing hi, then say done.",
+        mode: "restart"
+      })
+      yield* Fiber.join(listener)
+      const waiting = collected.find((e) => e._tag === "AgentWaiting")
+      expect(waiting?._tag).toBe("AgentWaiting")
+      if (waiting?._tag !== "AgentWaiting") return
+      expect(waiting.spokenPrompt).toBe("Michael wants to write a file in the dot claude folder.")
+      expect(waiting.agent.pending).toMatchObject({
+        kind: "approval",
+        summary: "Wants to write a file in the .claude folder",
+        detail: ".claude/swa-smoke.txt\nThe agent asked to edit .claude/swa-smoke.txt, which is a sensitive file."
+      })
+      expect(waiting.spokenPrompt).not.toContain("swa-smoke")
+
+      // The seeded demo approval is a shell command; the command itself is never part of the line.
+      const agents = yield* hub.listAgents()
+      const george = agents.find((a) => a.id === "thread-george")
+      expect(george?.pending?.summary).toBe("Wants to run a shell command")
+      expect(george?.pending?.detail).toContain("session token migration")
+    }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
+  )
+
   it.live("lists agents with unique persona names", () =>
     Effect.gen(function*() {
       const hub = yield* GatewayHub

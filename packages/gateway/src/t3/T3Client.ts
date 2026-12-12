@@ -24,6 +24,7 @@ import {
 import { Sse } from "effect/encoding"
 import { FetchHttpClient, HttpClient, HttpClientRequest, type HttpClientResponse } from "effect/http"
 import { Socket } from "effect/socket"
+import { type ActivityItem, approvalItemId, type DescribedApproval, waitingApprovals } from "./ApprovalDescription.ts"
 
 export interface T3ProjectSummary {
   readonly projectId: string
@@ -271,6 +272,19 @@ const ThreadReadOut = Schema.Struct({
   items: Schema.Array(TimelineItem)
 })
 
+/** `t3_thread_read` with `view: "activity"`: every item, approvals included. */
+const ThreadActivityOut = Schema.Struct({
+  items: Schema.Array(Schema.Struct({
+    position: Schema.Number,
+    itemId: Schema.String,
+    runId: NullableString,
+    type: Schema.String,
+    status: Schema.String,
+    title: NullableString,
+    text: NullableString
+  }))
+})
+
 const ThreadLaunchOut = Schema.Struct({ threadId: Schema.String, runId: NullableString })
 
 const ThreadSendOut = Schema.Struct({ runId: Schema.String, status: Schema.String, delivery: Schema.String })
@@ -375,6 +389,9 @@ const BOOTSTRAP_MAX_AGE_MS = 12 * 60 * 60 * 1000
 /** Replies that settled while the gateway was down are offered for this long after the fact. */
 const RUN_SETTLED_BOOTSTRAP_MAX_AGE_MS = 6 * 60 * 60 * 1000
 const PROJECT_CACHE_MS = 60_000
+/** Activity items read to find a waiting approval (it is among the newest: the run is blocked on it). */
+const APPROVAL_ACTIVITY_LIMIT = 40
+const APPROVAL_ACTIVITY_CHARS = 1_000
 const SEEN_EVENT_IDS = 1_000
 
 export const PLACEHOLDER_SUMMARY = "Waiting for your input"
@@ -738,7 +755,7 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
       return used?.providerInstanceId && used.model ? { instanceId: used.providerInstanceId, model: used.model } : null
     })
 
-  // ----- pending requests (approvals are only ever named by needs_input milestones) -----
+  // ----- pending requests (questions from t3_pending_request; approvals from thread activity) -----
 
   const pendingRef = yield* Ref.make<PendingState>({ byThread: new Map(), resolved: [] })
 
@@ -760,6 +777,44 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
       Effect.map((q) => questionToPending(q.requestId, q.questions))
     )
 
+  const approvalToPending = (a: DescribedApproval) =>
+    new PendingQuestion({
+      requestId: a.requestId,
+      kind: "approval",
+      summary: a.summary,
+      options: [],
+      ...(a.detail === null ? {} : { detail: a.detail })
+    })
+
+  /**
+   * Describes a waiting approval from the thread's activity (`t3_pending_request` does not list
+   * approvals). With a known request id, only that request is described. Without one (an approval
+   * that started before this gateway was watching), only a sole waiting approval is taken: its id
+   * and its description come from the same item, so what is announced is what an answer approves.
+   */
+  const describeApproval = (threadId: string, known: PendingQuestion | undefined) =>
+    callTool("t3_thread_read", {
+      threadId,
+      view: "activity",
+      limit: APPROVAL_ACTIVITY_LIMIT,
+      maxCharsPerItem: APPROVAL_ACTIVITY_CHARS
+    }, ThreadActivityOut).pipe(
+      Effect.map((out): PendingQuestion | null => {
+        const items: ReadonlyArray<ActivityItem> = out.items.map((i) => ({
+          ...i,
+          runId: i.runId ?? null,
+          title: i.title ?? null,
+          text: i.text ?? null
+        }))
+        const approvals = waitingApprovals(items)
+        if (known !== undefined && known.requestId !== UNKNOWN_REQUEST_ID) {
+          const match = approvals.find((a) => a.requestId === known.requestId)
+          return match ? approvalToPending(match) : null
+        }
+        return approvals.length === 1 ? approvalToPending(approvals[0]!) : null
+      })
+    )
+
   /** The pending request of a thread T3 reports as waiting for input. */
   const resolvePending = (
     threadId: AgentId,
@@ -774,12 +829,12 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
       const cached = (yield* Ref.get(pendingRef)).byThread.get(threadId)
       if (cached && cached.summary !== PLACEHOLDER_SUMMARY) return cached
       const lookup = Effect.gen(function*() {
-        if (cached?.kind === "approval") return cached
+        if (cached?.kind === "approval") return (yield* describeApproval(threadId, cached)) ?? cached
         const ids = questionIds ??
           (yield* callTool("t3_pending_request", { action: "list", threadId }, PendingListOut)).requestIds
         const questionId = cached?.kind === "user_input" ? cached.requestId : ids[0]
         // No user-input request although T3 says it waits: an approval this gateway never saw.
-        if (questionId === undefined) return cached ?? null
+        if (questionId === undefined) return (yield* describeApproval(threadId, undefined)) ?? cached ?? null
         return (yield* readQuestion(threadId, questionId)) ?? cached ?? null
       })
       const found = yield* lookup.pipe(
@@ -1397,6 +1452,44 @@ export const FAKE_TRIGGERS = {
   busy: /\bnumbers 1 to \d{3,}\b/i
 } as const
 
+/**
+ * A demo approval, described the way a live one is: from the activity T3 would show for the tool
+ * call the prompt asks for (a file write, or a shell command).
+ */
+export const fakeApproval = (requestId: string, prompt: string): PendingQuestion => {
+  const write = /\bWrite tool\b/i.test(prompt)
+  const path = prompt.match(/\bfile\s+([^\s,]+?)[.,]?(?:\s|$)/)?.[1] ?? "notes.txt"
+  const runId = "run-fake"
+  const items: ReadonlyArray<ActivityItem> = [
+    {
+      position: 0,
+      itemId: "turn-item:provider:fake:native-item:toolu_fake",
+      runId,
+      type: write ? "file_change" : "command_execution",
+      status: "running",
+      title: null,
+      text: write ? path : `$ ${prompt}`
+    },
+    {
+      position: 1,
+      itemId: approvalItemId(`runtime-request:provider:fake:native-request:toolu_fake:${requestId}`),
+      runId,
+      type: "approval_request",
+      status: "waiting",
+      title: null,
+      text: write ? `${path}\nThe agent asked to edit ${path}, which is a sensitive file.` : prompt
+    }
+  ]
+  const described = waitingApprovals(items)[0]!
+  return new PendingQuestion({
+    requestId,
+    kind: "approval",
+    summary: described.summary,
+    options: ["Approve", "Decline"],
+    ...(described.detail === null ? {} : { detail: described.detail })
+  })
+}
+
 export const FakeT3ClientLayer = (
   environment: "personal" | "work" = "personal"
 ): Layer.Layer<T3Client> =>
@@ -1475,12 +1568,7 @@ export const FakeT3ClientLayer = (
                 projectName: projectName0,
                 title: "Auth refactor",
                 status: "waiting",
-                pending: new PendingQuestion({
-                  requestId: "req-george-1",
-                  kind: "approval",
-                  summary: "Run session token migration on staging?",
-                  options: ["Approve", "Decline"]
-                }),
+                pending: fakeApproval("req-george-1", "Use the Bash tool to run the session token migration on staging."),
                 updatedAtMs: now0 - 10_000,
                 ...LIVE_FLAGS
               }
@@ -1606,12 +1694,7 @@ export const FakeT3ClientLayer = (
             yield* setActiveRun(threadId, runId)
             yield* patchThread(threadId, {
               status: "waiting",
-              pending: new PendingQuestion({
-                requestId,
-                kind: "approval",
-                summary: "Write a file in the workspace?",
-                options: ["Approve", "Decline"]
-              })
+              pending: fakeApproval(requestId, message)
             })
             yield* PubSub.publish(pubsub, { _tag: "NeedsInput", threadId, requestId, kind: "approval" })
           } else if (FAKE_TRIGGERS.question.test(message)) {
