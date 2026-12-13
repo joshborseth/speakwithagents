@@ -575,13 +575,24 @@ const openWindow = (owner: Environment | null) =>
     })
   )
 
-/** Starts the microphone in the background; a failure comes back as `CaptureFailed`. */
+/**
+ * Starts the microphone in the background; a failure comes back as `CaptureFailed`.
+ *
+ * Native takes a moment to open it. A mute (or a session that no longer listens) in that
+ * moment sends its stop before there is anything to stop, so the start checks again once it
+ * is through and stops what it opened: the microphone is never left open behind a mute.
+ */
 const startCapture = VoiceRuntime.use((rt) =>
   Effect.gen(function*() {
     const now = yield* Clock.currentTimeMillis
     yield* updateStore((s) => ({ ...s, capturing: true, captureStartedAtMs: now }))
     yield* Effect.forkIn(
       rt.audio.startCapture.pipe(
+        Effect.andThen(
+          Effect.gen(function*() {
+            if (!(yield* SubscriptionRef.get(rt.store)).capturing) yield* rt.audio.stopCapture
+          })
+        ),
         Effect.catch((error) => rt.sendSelf(VoiceEvent.CaptureFailed({ code: error.code, message: error.message })))
       ),
       rt.scope

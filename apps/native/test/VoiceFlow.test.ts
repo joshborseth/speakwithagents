@@ -448,6 +448,32 @@ describe("always listening (live gateway)", () => {
 })
 
 describe("mute", () => {
+  it.effect("a mute while the microphone is still starting never leaves it open", () =>
+    Effect.gen(function*() {
+      const h = yield* harness
+      // Native takes a moment to open the microphone; the mute's stop arrives before it has.
+      yield* h.audio.slowCapture("200 millis")
+      yield* Effect.gen(function*() {
+        const session = yield* VoiceSession
+        yield* flush
+        expect((yield* h.audio.state).capturing).toBe(false)
+        yield* session.send(VoiceEvent.ToggledMute)
+        yield* flush
+        expect((yield* session.snapshot).muted).toBe(true)
+        yield* TestClock.adjust("300 millis")
+        yield* flush
+        expect((yield* h.audio.state).capturing).toBe(false)
+
+        // Unmuting opens it again, and this time it stays open.
+        yield* session.send(VoiceEvent.ToggledMute)
+        yield* flush
+        yield* TestClock.adjust("300 millis")
+        yield* flush
+        expect((yield* session.snapshot).muted).toBe(false)
+        expect((yield* h.audio.state).capturing).toBe(true)
+      }).pipe(Effect.provide(h.sessionLayer))
+    }))
+
   it.effect("a tap mutes: microphone off, nothing plays or chimes, gateways told; a tap unmutes", () =>
     Effect.gen(function*() {
       const h = yield* harness
