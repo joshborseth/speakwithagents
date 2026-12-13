@@ -13,7 +13,7 @@ export type StorageKind = "keychain" | "preferences" | "memory"
  * The app was launched for the end-to-end test (`-swa.e2e.gatewayUrl`, see
  * `SWAE2E` in SWAGatewaySettings.swift): connect to `gatewayUrl` (a loopback
  * gateway; native checked the host) for this launch only, and, with `talk`,
- * hold the talk button once (the microphone plays a test clip).
+ * follow one voice turn (the microphone plays a test clip when capture starts).
  */
 export interface E2ELaunch {
   readonly gatewayUrl: string
@@ -155,7 +155,8 @@ export interface PasteboardFakeHandle {
 
 /**
  * Reads plain text from the system clipboard (UIPasteboard / NSPasteboard)
- * through `SWAGatewaySettings`, for the settings screen's Paste buttons.
+ * through `SWAGatewaySettings`, for the settings screen's Paste buttons and the first-run
+ * screen's pairing by itself (native reads nothing when the clipboard holds no text).
  */
 export class Pasteboard extends Context.Service<Pasteboard, {
   readonly readText: Effect.Effect<string | null, GatewaySettingsStoreError>

@@ -26,6 +26,9 @@ else {
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.usesLanguageCorrection = false
+// The app's row of agent names is 12 pt: under 2% of a window or phone screen's height, below
+// Vision's default minimum (1/32 of the image height). 0.008 still reads 7 pt text.
+request.minimumTextHeight = 0.008
 do {
   try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
 } catch {

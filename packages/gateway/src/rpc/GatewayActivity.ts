@@ -10,6 +10,8 @@ export interface ClientActivity {
   readonly snapshots: number
   /** `UtteranceStarted` events delivered to this client. */
   readonly utterances: number
+  /** Of those, the ones nobody asked for (an agent speaking up, a catch-up). */
+  readonly announcements: number
   /** Bytes of `UtteranceAudio` (TTS PCM) delivered to this client. */
   readonly audioBytes: number
   readonly micSessions: number
@@ -30,10 +32,12 @@ export interface ActivitySnapshot {
     readonly closed: number
     readonly chunks: number
     readonly bytes: number
-    /** Sessions whose transcription came back with words. */
+    /** Sessions whose words were answered. */
     readonly transcribed: number
     /** Sessions that transcribed to nothing. */
     readonly empty: number
+    /** Sessions with words that were left alone (not addressed, an echo, a duplicate...). */
+    readonly ignored: number
   }
   readonly clients: Readonly<Record<string, ClientActivity>>
 }
@@ -43,6 +47,7 @@ const EMPTY_CLIENT: ClientActivity = {
   subscribed: 0,
   snapshots: 0,
   utterances: 0,
+  announcements: 0,
   audioBytes: 0,
   micSessions: 0
 }
@@ -66,7 +71,7 @@ export class GatewayActivity extends Context.Service<GatewayActivity, {
     const state = yield* Ref.make<ActivitySnapshot>({
       startedAtMs,
       rpcs: {},
-      mic: { opened: 0, closed: 0, chunks: 0, bytes: 0, transcribed: 0, empty: 0 },
+      mic: { opened: 0, closed: 0, chunks: 0, bytes: 0, transcribed: 0, empty: 0, ignored: 0 },
       clients: {}
     })
 
@@ -94,7 +99,11 @@ export class GatewayActivity extends Context.Service<GatewayActivity, {
           case "AgentsSnapshot":
             return updateClient(clientId, (c) => ({ ...c, snapshots: c.snapshots + 1 }))
           case "UtteranceStarted":
-            return updateClient(clientId, (c) => ({ ...c, utterances: c.utterances + 1 }))
+            return updateClient(clientId, (c) => ({
+              ...c,
+              utterances: c.utterances + 1,
+              announcements: c.announcements + (event.unprompted === true ? 1 : 0)
+            }))
           case "UtteranceAudio":
             return updateClient(clientId, (c) => ({ ...c, audioBytes: c.audioBytes + event.chunk.pcm16.byteLength }))
           default:
@@ -111,7 +120,11 @@ export class GatewayActivity extends Context.Service<GatewayActivity, {
         result.partial
           ? Effect.void
           : updateMic((m) =>
-            result.text.trim().length > 0 ? { ...m, transcribed: m.transcribed + 1 } : { ...m, empty: m.empty + 1 }
+            result.text.trim().length > 0
+              ? { ...m, transcribed: m.transcribed + 1 }
+              : result.ignoredReason !== undefined
+              ? { ...m, ignored: m.ignored + 1 }
+              : { ...m, empty: m.empty + 1 }
           ),
       snapshot: Ref.get(state)
     })

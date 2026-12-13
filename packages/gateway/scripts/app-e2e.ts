@@ -13,8 +13,11 @@
  *
  *     connected: an app client (clientId starting with --client-prefix) holds a SubscribeEvents
  *                stream and got its agents snapshot; it read the speech history.
- *     voice:     a mic session was opened, carried at least --min-mic-bytes of PCM, was closed
- *                and transcribed, and the app client was sent a spoken reply with audio.
+ *     voice:     the always-listening app opened a mic session on its own (no talk button),
+ *                carried at least --min-mic-bytes of PCM, closed it, and the gateway answered
+ *                it: the demo gateway's speech-to-text hears "Nova, how is everyone doing?",
+ *                which is addressed to the orchestrator even as ambient speech. The app client
+ *                was then sent a spoken reply with audio.
  *
  * The token is read from the file (or SWA_GATEWAY_TOKEN) and never printed.
  */
@@ -105,9 +108,9 @@ const stages: Record<string, (activity: ActivitySnapshot, prefix: string, minMic
         detail: `${mic.bytes} bytes in ${mic.chunks} PushAudio call(s) (at least ${minMicBytes} expected)`
       },
       {
-        name: "mic session closed and transcribed",
+        name: "mic session closed and answered",
         ok: mic.closed > 0 && mic.transcribed > 0,
-        detail: `CloseMic ${mic.closed}, transcribed ${mic.transcribed}, empty ${mic.empty}`
+        detail: `CloseMic ${mic.closed}, answered ${mic.transcribed}, left alone ${mic.ignored ?? 0}, empty ${mic.empty}`
       },
       {
         name: "spoken reply sent to the app",

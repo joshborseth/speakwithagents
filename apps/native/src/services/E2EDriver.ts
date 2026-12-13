@@ -1,6 +1,6 @@
 import * as Native from "@effect/ui-native/Native"
 import { Cause, Context, Duration, Effect, Layer, Ref, Stream } from "effect"
-import { type VoiceSnapshot, VoiceEvent, VoiceSession } from "../machine/VoiceMachine.ts"
+import { VoiceEvent, type VoiceSnapshot, VoiceSession } from "../machine/VoiceMachine.ts"
 import { redactTokens } from "../settings/gatewayUrl.ts"
 import { AudioBridge } from "./AudioBridge.ts"
 import { GatewayClient, type GatewayStatus } from "./GatewayClient.ts"
@@ -63,15 +63,12 @@ export class PlaybackProbe extends Context.Service<PlaybackProbe, {
 export interface E2ETiming {
   /** Pause after the agents show, so the test can take its screenshot. */
   readonly screenshotPause: Duration.Input
-  /** How long the talk button is held (the test clip is about 1.6 s). */
-  readonly hold: Duration.Input
   readonly connectTimeout: Duration.Input
   readonly stepTimeout: Duration.Input
 }
 
 export const DEFAULT_E2E_TIMING: E2ETiming = {
   screenshotPause: "4 seconds",
-  hold: "2400 millis",
   connectTimeout: "60 seconds",
   stepTimeout: "30 seconds"
 }
@@ -81,17 +78,22 @@ const describeStatus = (status: GatewayStatus): string => {
   return p._tag === "Failed" ? `Failed (attempt ${p.attempt}): ${p.reason}` : p._tag
 }
 
-const isResting = (s: VoiceSnapshot) => s.phase === "Idle" || s.phase === "Waiting"
 const isSpeaking = (s: VoiceSnapshot) => s.phase === "HostSpeaking" || s.phase === "AgentSpeaking"
 
 /**
  * The script of the end-to-end test, run inside the real app: it reports
  * whether the app connected to the test gateway and shows its agents, then
- * (with `talk`) holds the talk button once, as the button does, and reports
- * the mic session, the spoken reply and its playback. Each step logs one
- * `PASS <step>: <detail>` or `FAIL <step>: <detail>` line; the last line is
- * `DONE`. The test (apps/native/scripts/lib/gateway-e2e.sh) checks the same
- * things from the gateway's side and on screenshots.
+ * (with `talk`) follows one voice turn with no button: the always-on
+ * microphone hears the test clip (native plays it when capture starts, then
+ * silence, so the endpointer ends the utterance by itself), the gateway
+ * handles it, and the reply plays. Native starts the clip whenever capture
+ * starts, so the driver keeps the app muted until its agents show and then
+ * unmutes: the clip plays once, from its start, to a connected app. (Native
+ * leads the clip with a second of silence, longer than the pause in listening
+ * that follows the unmute cue.) Each step logs one `PASS <step>: <detail>`
+ * or `FAIL <step>: <detail>` line; the last line is `DONE`. The test
+ * (apps/native/scripts/lib/gateway-e2e.sh) checks the same things from the
+ * gateway's side and on screenshots.
  */
 export const runE2E = (launch: E2ELaunch, timing: E2ETiming = DEFAULT_E2E_TIMING) =>
   Effect.gen(function*() {
@@ -116,7 +118,7 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
     const seen: Array<VoiceSnapshot> = []
     yield* session.snapshots.pipe(Stream.runForEach((s) => Effect.sync(() => void seen.push(s))), Effect.forkScoped)
     const latest = Effect.map(session.snapshot, (s) => seen[seen.length - 1] ?? s)
-    /** Waits for a snapshot after `from` that matches; null on timeout. */
+    /** Waits for a snapshot from index `from` on that matches; null on timeout. */
     const waitFor = (from: number, match: (s: VoiceSnapshot) => boolean, timeout: Duration.Input) =>
       Effect.gen(function*() {
         const found = () => seen.slice(from).find(match) ?? null
@@ -127,6 +129,19 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
           return found()!
         }).pipe(Effect.timeoutOption(timeout), Effect.map((o) => (o._tag === "Some" ? o.value : null)))
       })
+    const done = reporter.log("DONE")
+    /**
+     * Mutes and waits until the app says it is muted. A session reset (the first pairing
+     * starts live) can undo a mute, so this is checked again before the clip is wanted.
+     */
+    const ensureMuted = Effect.gen(function*() {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if ((yield* session.snapshot).muted) return
+        const from = seen.length
+        yield* session.send(VoiceEvent.ToggledMute)
+        yield* waitFor(from, (s) => s.muted, "500 millis")
+      }
+    })
 
     yield* reporter.log(`START talk=${launch.talk} gateway=${redactTokens(launch.gatewayUrl)}`)
 
@@ -136,6 +151,8 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
       Effect.timeoutOption("10 seconds")
     )
     yield* report(live._tag === "Some", "live mode", live._tag === "Some" ? "using the test gateway" : "settings never switched to live")
+    // Muted until connected, so the clip is not spent on an app that cannot send it yet.
+    if (launch.talk) yield* ensureMuted
 
     const connected = yield* gateway.status.pipe(
       Stream.filter((s) => s.personal._tag === "Connected"),
@@ -144,49 +161,61 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
     )
     if (connected._tag === "None") {
       yield* report(false, "connected", describeStatus(yield* gateway.currentStatus))
-      return yield* reporter.log("DONE")
+      return yield* done
     }
     yield* report(true, "connected", "Personal gateway connected over /rpc")
 
     const withAgents = yield* waitFor(0, (s) => s.agents.length > 0, timing.stepTimeout)
     if (withAgents === null) {
       yield* report(false, "agents", "the gateway's agents never showed")
-      return yield* reporter.log("DONE")
+      return yield* done
     }
     yield* report(
       true,
       "agents",
       `${withAgents.agents.length}: ${withAgents.agents.map((a) => `${a.persona.name} (${a.title}, ${a.status})`).join("; ")}`
     )
-    if (!launch.talk) return yield* reporter.log("DONE")
+    if (!launch.talk) return yield* done
 
-    yield* Effect.sleep(timing.screenshotPause)
-    const resting = yield* waitFor(0, isResting, timing.stepTimeout)
-    if (resting === null) {
-      yield* report(false, "ready to talk", `phase ${(yield* latest).phase}`)
-      return yield* reporter.log("DONE")
-    }
-
-    const pressedAt = seen.length
-    yield* session.send(VoiceEvent.PressedTalk)
-    const listening = yield* waitFor(pressedAt, (s) => s.phase === "Listening", "10 seconds")
+    // Unmuting opens the microphone, which starts the clip. Its first chunk can turn
+    // Listening into Hearing at once, so either counts as the microphone being open.
+    yield* ensureMuted
+    const unmutedAt = seen.length
+    yield* session.send(VoiceEvent.ToggledMute)
+    const listening = yield* waitFor(
+      unmutedAt,
+      (s) => !s.muted && (s.phase === "Listening" || s.phase === "Hearing"),
+      timing.stepTimeout
+    )
     yield* report(
       listening !== null,
       "listening",
-      listening !== null ? "talk pressed, microphone (test clip) on" : `phase ${(yield* latest).phase}: ${(yield* latest).caption}`
+      listening !== null ? "microphone open (test clip)" : `phase ${(yield* latest).phase}: ${(yield* latest).caption}`
     )
-    if (listening === null) return yield* reporter.log("DONE")
+    if (listening === null) return yield* done
 
-    yield* Effect.sleep(timing.hold)
-    const releasedAt = seen.length
-    yield* session.send(VoiceEvent.ReleasedTalk)
-    yield* reporter.log("released talk")
+    // The clip is heard (Hearing), then handled: Thinking, or straight to the reply.
+    const listeningAt = seen.indexOf(listening)
+    const hearing = yield* waitFor(Math.max(0, listeningAt), (s) => s.phase === "Hearing", timing.stepTimeout)
+    const heard = hearing === null
+      ? null
+      : yield* waitFor(seen.indexOf(hearing), (s) => s.phase === "Thinking" || isSpeaking(s), timing.stepTimeout)
+    if (heard === null) {
+      const now = yield* latest
+      yield* report(
+        false,
+        "heard",
+        hearing === null ? `no speech heard; phase ${now.phase}` : `not handled; phase ${now.phase}, caption "${now.caption}"`
+      )
+      return yield* done
+    }
+    yield* report(true, "heard", `${heard.phase}: "${heard.caption}"`)
 
-    const speaking = yield* waitFor(releasedAt, isSpeaking, timing.stepTimeout)
+    const speaking = yield* waitFor(seen.indexOf(heard), isSpeaking, timing.stepTimeout)
     if (speaking === null) {
       const now = yield* latest
       yield* report(false, "reply", `no reply; phase ${now.phase}, caption "${now.caption}"`)
-      return yield* reporter.log("DONE")
+      return yield* done
     }
     yield* report(true, "reply", `${speaking.activeSpeaker.name} (${speaking.phase}): "${speaking.caption}"`)
 
@@ -202,17 +231,16 @@ const script = (reporter: E2EReporter["Service"], launch: E2ELaunch, timing: E2E
         : "no audio reached playback"
     )
 
-    const spokenAt = seen.indexOf(speaking)
-    const settled = yield* waitFor(spokenAt + 1, isResting, timing.stepTimeout)
+    const settled = yield* waitFor(seen.indexOf(speaking) + 1, (s) => s.phase === "Listening", timing.stepTimeout)
     const total = yield* probe.played
     yield* report(
       settled !== null,
       "settled",
       settled !== null
-        ? `back to ${settled.phase} after the reply (${total.bytes} bytes played in all)`
+        ? `back to Listening after the reply (${total.bytes} bytes played in all)`
         : `still ${(yield* latest).phase}`
     )
-    yield* reporter.log("DONE")
+    yield* done
   })
 
 /**

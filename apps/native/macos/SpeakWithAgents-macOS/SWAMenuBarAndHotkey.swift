@@ -16,7 +16,7 @@ private struct SWAWaitingAgentItem: Identifiable, Hashable {
 
 @MainActor
 private final class SWAMenuBarStore: ObservableObject {
-  @Published var statusText: String = "Ready"
+  @Published var statusText: String = "Starting"
   @Published var waitingCount: Int = 0
   @Published var handsFree: Bool = false
   @Published var isHoldingHotkey: Bool = false
@@ -27,6 +27,7 @@ private final class SWAMenuBarStore: ObservableObject {
   var onToggleHandsFree: ((Bool) -> Void)?
   var onOpenWindow: (() -> Void)?
   var onOpenSettings: (() -> Void)?
+  var onOpenTranscript: (() -> Void)?
 }
 
 // MARK: - App entry points
@@ -48,6 +49,10 @@ enum SWAMacApp {
 
   static func openSettings() {
     SWAMacControlsCoordinator.shared.openSettings()
+  }
+
+  static func openTranscript() {
+    SWAMacControlsCoordinator.shared.openTranscript()
   }
 }
 
@@ -87,9 +92,9 @@ private final class SWAMacControlsCoordinator: NSObject {
 
   func updateMenuBar(payload: NSDictionary) {
     setupIfNeeded()
-    let status = (payload["status"] as? String) ?? "Ready"
     let waitingCount = (payload["waitingCount"] as? NSNumber)?.intValue ?? 0
     let handsFree = (payload["handsFree"] as? NSNumber)?.boolValue
+    let status = (payload["status"] as? String) ?? (handsFree == false ? "Muted" : "Listening")
     let colorHex = (payload["colorHex"] as? String)
     let rawAgents = (payload["waitingAgents"] as? [[String: Any]])
 
@@ -132,6 +137,12 @@ private final class SWAMacControlsCoordinator: NSObject {
     broadcast(name: "SWAHotkeyEvent", body: ["type": "openSettings"])
   }
 
+  /// Brings the window forward and asks JS to show the transcript.
+  func openTranscript() {
+    bringMainWindowForward()
+    broadcast(name: "SWAHotkeyEvent", body: ["type": "openTranscript"])
+  }
+
   private func bringMainWindowForward() {
     popover?.performClose(nil)
     if let show = SWAMacApp.showMainWindow {
@@ -161,6 +172,9 @@ private final class SWAMacControlsCoordinator: NSObject {
     menuStore.onOpenSettings = { [weak self] in
       self?.openSettings()
     }
+    menuStore.onOpenTranscript = { [weak self] in
+      self?.openTranscript()
+    }
     store = menuStore
 
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -169,12 +183,12 @@ private final class SWAMacControlsCoordinator: NSObject {
       button.imagePosition = .imageLeading
       button.target = self
       button.action = #selector(togglePopover(_:))
-      button.toolTip = "SpeakWithAgents — Hold ⌥ Space to talk"
+      button.toolTip = "SpeakWithAgents — Mute or unmute — ⌥ Space"
     }
     statusItem = item
 
     let pop = NSPopover()
-    pop.contentSize = NSSize(width: 320, height: 330)
+    pop.contentSize = NSSize(width: 320, height: 360)
     pop.behavior = .transient
     pop.animates = true
     // The popover is always dark, like the app: its chrome and arrow, and any system control
@@ -192,7 +206,10 @@ private final class SWAMacControlsCoordinator: NSObject {
     guard let button = statusItem?.button else { return }
     button.title = waitingCount > 0 ? " \(waitingCount)" : ""
     let handsFree = store?.handsFree ?? false
-    var tip = handsFree ? "SpeakWithAgents — hands-free is on" : "SpeakWithAgents — Hold ⌥ Space to talk"
+    // A dimmed glyph shows at a glance that the microphone is muted.
+    button.appearsDisabled = !handsFree
+    var tip = handsFree ? "SpeakWithAgents — listening" : "SpeakWithAgents — muted"
+    tip += " · Mute or unmute — ⌥ Space"
     if waitingCount > 0 {
       tip += waitingCount == 1 ? " · 1 agent waiting" : " · \(waitingCount) agents waiting"
     }
@@ -209,10 +226,11 @@ private final class SWAMacControlsCoordinator: NSObject {
     }
   }
 
-  // MARK: - Global ⌥ Space Hold-to-Talk Hotkey (Carbon RegisterEventHotKey)
+  // MARK: - Global ⌥ Space Mute Hotkey (Carbon RegisterEventHotKey)
   //
-  // Carbon hot keys need no Accessibility permission, report both press and release (so
-  // hold-to-talk works), and swallow the key combination system-wide while registered.
+  // Carbon hot keys need no Accessibility permission and swallow the key combination
+  // system-wide while registered. Both press (`down`, which JS treats as mute or unmute) and
+  // release (`up`, which JS ignores) are sent, with key repeat filtered out.
   // Registration fails when another app already owns Option-Space; the app then runs
   // without the hotkey instead of failing.
 
@@ -341,8 +359,8 @@ private final class SWAMacControlsCoordinator: NSObject {
 
 // MARK: - React Native Bridges
 
-/// Manages the macOS menu-bar status item (constellation glyph + waiting badge),
-/// Nocturne popover controls, and the global `⌥ Space` hold-to-talk hotkey.
+/// Manages the macOS menu-bar status item (constellation glyph, dimmed while muted, plus the
+/// waiting badge), Nocturne popover controls, and the global `⌥ Space` mute hotkey.
 @objc(SWAMacControlsBridge)
 open class SWAMacControlsBridge: RCTEventEmitter {
   private var hasListeners = false
@@ -428,7 +446,7 @@ private struct SWAMenuBarPopoverView: View {
           .font(.system(size: 13, weight: .semibold))
           .foregroundColor(.white)
         Spacer()
-        Text(store.isHoldingHotkey ? "Listening" : store.statusText)
+        Text(store.statusText)
           .font(.system(size: 11.5, weight: .medium))
           .foregroundColor(Color.white.opacity(0.65))
       }
@@ -484,7 +502,7 @@ private struct SWAMenuBarPopoverView: View {
       Divider().background(Color.white.opacity(0.1))
 
       HStack {
-        Text("Hold to talk")
+        Text("Mute or unmute")
           .font(.system(size: 12.5))
           .foregroundColor(.white)
         Spacer()
@@ -499,7 +517,7 @@ private struct SWAMenuBarPopoverView: View {
       .padding(.horizontal, 4)
 
       HStack {
-        Text("Hands-free")
+        Text("Listening")
           .font(.system(size: 12.5))
           .foregroundColor(.white)
         Spacer()
@@ -528,6 +546,27 @@ private struct SWAMenuBarPopoverView: View {
             .foregroundColor(.white)
           Spacer()
           Text("⌘ ,")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.08))
+            .foregroundColor(.white)
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 3)
+      }
+      .buttonStyle(.plain)
+
+      Button {
+        store.onOpenTranscript?()
+      } label: {
+        HStack {
+          Text("Transcript")
+            .font(.system(size: 12.5))
+            .foregroundColor(.white)
+          Spacer()
+          Text("⌘ T")
             .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .padding(.horizontal, 6)
             .padding(.vertical, 2)

@@ -37,10 +37,16 @@ Requires macOS 14 or later.
 4. When asked, allow microphone access. If you dismissed the prompt, turn it on in
    **System Settings → Privacy & Security → Microphone**.
 
-The app asks for the microphone the first time you talk, not at launch. Closing its window keeps
-it running in the menu bar, so **Option-Space** (hold to talk) keeps working; reopen the window
-from the menu-bar icon, the Dock icon or **⌘O**, and quit with **⌘Q**. If another app already
-uses Option-Space, the hotkey is unavailable and the rest of the app works normally.
+The app asks for the microphone once it has connected to a gateway, because from then on it
+listens all the time unless you mute it. **Option-Space** mutes and unmutes from any app, and the
+menu-bar icon dims while the app is muted. Closing the window keeps the app running (and
+listening) in the menu bar; reopen the window from the menu-bar icon, the Dock icon or **⌘O**,
+open the transcript with **⌘T** or from the menu bar, and quit with **⌘Q**. If another app
+already uses Option-Space, the hotkey is unavailable and the rest of the app works normally.
+
+While it listens, Apple's echo cancellation (which keeps the app from hearing its own agents)
+lowers other apps' audio slightly. With Bluetooth headphones an open microphone switches them to
+call quality, so mute the app when you want full-quality music.
 
 The downloaded Mac app is signed ad hoc, which gives it no Keychain entitlement, so it saves the
 gateway URLs (and the tokens in them) in its preferences file in your home folder instead of the
@@ -96,7 +102,10 @@ AltStore works the same way with AltServer running on a computer on the same net
    your Apple ID under Developer App, and tap **Trust**.
 2. If iOS asks for Developer Mode, turn it on in **Settings → Privacy & Security → Developer
    Mode** and restart the phone when asked.
-3. Allow microphone access when SpeakWithAgents asks.
+3. Allow microphone access when SpeakWithAgents asks. It listens continuously while it is not
+   muted; tap the screen to mute or unmute. If a phone call or another app takes the microphone,
+   the app takes it back by itself; if it cannot (iOS does not let an app start listening from
+   the background), it says so aloud and resumes when you open it.
 
 ## Connecting the app to your gateway
 
@@ -146,9 +155,24 @@ elsewhere) and different token file paths before running `connect-t3`.
    bun src/main.ts pair --public-url wss://<your-machine>.<your-tailnet>.ts.net:5443/rpc
    ```
 
-3. In the app, open **Gateway settings** (shown at first launch, or the gear on the main screen),
-   paste the URL into **Personal gateway** (and a second gateway's URL into **Work gateway** if
-   you run one), and tap **Save & connect**.
+3. Copy the URL (for a second gateway, such as a Work one, copy both URLs together, one per
+   line) and open the app. At first launch it reads the clipboard and pairs by itself; iOS may
+   ask you to allow the paste. You can also paste by hand: open the pairing screen (shown at
+   first launch; on a Mac also from the menu bar or **⌘,**), paste the URL into **Gateway**
+   (and the second one into **Second gateway**), and tap **Save**.
+
+Once connected, just talk: start with "Nova" (the orchestrator), for example "Nova, how's
+everyone doing?" or "Nova, tell George to run the tests". For a few seconds after anything is
+spoken to you, you can answer or name an agent without it. "Nova, go quiet" silences everything
+until you say "Nova" again, and "Nova, show me" puts the transcript on screen. To reach these
+settings again later,
+press and hold anywhere on the main screen (on a Mac, also the menu bar or **⌘,**). The
+orchestrator's name is the gateway setting
+`SWA_ORCHESTRATOR_NAME` (default `Nova`), with other spellings speech-to-text produces for it in
+`SWA_ORCHESTRATOR_ALIASES`; see `.env.example` and the README for how listening works.
+
+The app and its gateways speak one protocol, so update them together: when you install a new app
+build, update both the Personal and the Work gateway to the same commit and restart them.
 
 ## Building from source in Xcode (fallback)
 

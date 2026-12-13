@@ -12,7 +12,7 @@ import { Agent, AgentId, ALL_AGENT_PERSONAS, GatewayUnavailable, PendingQuestion
 import { Effect, Layer } from "effect"
 import { HOST_THREAD_TITLE, HostRouter } from "../src/t3/HostRouter.ts"
 import { answerForQuestion, T3Client } from "../src/t3/T3Client.ts"
-import { isInstruction, isQuestion, parseCommand } from "../src/t3/VoiceCommands.ts"
+import { isInstruction, isNotAnAnswer, isQuestion, parseCommand, parseOrchestratorIntent } from "../src/t3/VoiceCommands.ts"
 import { hostOptions, Recorder, recordingT3Layer, routerLayer } from "./helpers.ts"
 
 type Pending = { kind: "approval" | "user_input"; summary?: string; options?: Array<string> }
@@ -87,7 +87,7 @@ const runRow = (row: Omit<Row, "acts">) =>
               if (v === null) return Effect.fail(new GatewayUnavailable({ reason: "T3 t3_pending_request failed (no_matching_option)" }))
               acts.push(`ANSWER ${a.threadId} <- ${JSON.stringify(v)}`)
             } else acts.push(`ANSWER ${a.threadId} <- ${JSON.stringify(a.answer)}`)
-            return Effect.void
+            return Effect.succeed({ _tag: "Sent" } as const)
           },
           interruptThread: (id, reason) => {
             if (!ids.has(id)) return inner.interruptThread(id, reason)
@@ -583,7 +583,7 @@ describe("more explicit commands and things that must do nothing", () => {
         expect(r.acts).toHaveLength(1)
         expect(r.hostAsked).toBe(false)
       }
-      const r = yield* runRow({ text: "how is everyone", roster: W, host: d("host_reply", null, { spoken: "All fine." }) })
+      const r = yield* runRow({ text: "anything I should worry about", roster: W, host: d("host_reply", null, { spoken: "All fine." }) })
       expect(r.hostAsked).toBe(true)
     }))
 })
@@ -784,7 +784,7 @@ describe("what is spoken is what happened", () => {
         expect(r.spoken).toMatch(/^George needs your approval/)
       }
       // A status that merely mentions a past event is not a claim.
-      const ok = yield* runRow({ text: "what's new", roster: R1, host: d("host_reply", null, { spoken: "Emma hit an error and stopped." }) })
+      const ok = yield* runRow({ text: "anything else I should know", roster: R1, host: d("host_reply", null, { spoken: "Emma hit an error and stopped." }) })
       expect(ok.spoken).toBe("Emma hit an error and stopped.")
     }))
 
@@ -802,4 +802,120 @@ describe("what is spoken is what happened", () => {
       expect(r.acts).toEqual([])
       expect(r.spoken).toBe("Bella is asking: Keep compact tile or weekly forecast? Say Bella, then Compact or Weekly forecast.")
     }))
+})
+
+describe("the orchestrator's own requests", () => {
+  const names = ["George", "Michael", "Emma", "Heart"]
+  const rows: ReadonlyArray<readonly [string, unknown]> = [
+    ["how's everyone doing?", { _tag: "Status", scope: "all" }],
+    ["how is everyone doing", { _tag: "Status", scope: "all" }],
+    ["how are my agents", { _tag: "Status", scope: "all" }],
+    ["how are my agents doing?", { _tag: "Status", scope: "all" }],
+    ["Status.", { _tag: "Status", scope: "all" }],
+    ["status report please", { _tag: "Status", scope: "all" }],
+    ["what's everyone up to", { _tag: "Status", scope: "all" }],
+    ["whats going on", { _tag: "Status", scope: "all" }],
+    ["give me an update", { _tag: "Status", scope: "all" }],
+    ["roll call", { _tag: "Status", scope: "all" }],
+    ["who needs me?", { _tag: "Status", scope: "needsYou" }],
+    ["does anyone need me", { _tag: "Status", scope: "needsYou" }],
+    ["what's George up to?", { _tag: "AboutAgent", name: "george" }],
+    ["how's Michael doing", { _tag: "AboutAgent", name: "michael" }],
+    ["George, status", { _tag: "AboutAgent", name: "george" }],
+    ["Emma, what are you working on?", { _tag: "AboutAgent", name: "emma" }],
+    ["how's Heart doing", { _tag: "AboutAgent", name: "heart" }],
+    ["go quiet", { _tag: "Presence", presence: "muted" }],
+    ["mute", { _tag: "Presence", presence: "muted" }],
+    ["okay, go to sleep", { _tag: "Presence", presence: "muted" }],
+    ["stop listening", { _tag: "Presence", presence: "muted" }],
+    ["stand by", { _tag: "Presence", presence: "muted" }],
+    ["hold updates", { _tag: "Presence", presence: "focus" }],
+    ["focus mode", { _tag: "Presence", presence: "focus" }],
+    ["do not disturb", { _tag: "Presence", presence: "focus" }],
+    ["quiet mode", { _tag: "Presence", presence: "focus" }],
+    ["resume updates", { _tag: "Presence", presence: "live" }],
+    ["I'm back", { _tag: "Presence", presence: "live" }],
+    ["updates on", { _tag: "Presence", presence: "live" }],
+    // Every way of going quiet.
+    ["quiet", { _tag: "Presence", presence: "muted" }],
+    ["be quiet", { _tag: "Presence", presence: "muted" }],
+    ["mute yourself", { _tag: "Presence", presence: "muted" }],
+    ["sleep", { _tag: "Presence", presence: "muted" }],
+    ["go to sleep please", { _tag: "Presence", presence: "muted" }],
+    ["stay quiet", { _tag: "Presence", presence: "muted" }],
+    // Waking up.
+    ["wake up", { _tag: "Presence", presence: "live" }],
+    ["unmute", { _tag: "Presence", presence: "live" }],
+    ["resume", { _tag: "Presence", presence: "live" }],
+    ["start listening", { _tag: "Presence", presence: "live" }],
+    ["you can talk", { _tag: "Presence", presence: "live" }],
+    ["you can talk now", { _tag: "Presence", presence: "live" }],
+    ["I'm here", { _tag: "Presence", presence: "live" }],
+    // Showing and hiding the transcript.
+    ["show me", { _tag: "View", view: "transcript" }],
+    ["show me that", { _tag: "View", view: "transcript" }],
+    ["show me the code", { _tag: "View", view: "transcript" }],
+    ["show me the diff, please", { _tag: "View", view: "transcript" }],
+    ["show the transcript", { _tag: "View", view: "transcript" }],
+    ["open the history", { _tag: "View", view: "transcript" }],
+    ["put it on screen", { _tag: "View", view: "transcript" }],
+    ["let me see it", { _tag: "View", view: "transcript" }],
+    ["hide it", { _tag: "View", view: "main" }],
+    ["close that", { _tag: "View", view: "main" }],
+    ["close the transcript", { _tag: "View", view: "main" }],
+    ["put it away", { _tag: "View", view: "main" }],
+    ["catch me up", { _tag: "CatchUp" }],
+    ["what did I miss?", { _tag: "CatchUp" }],
+    ["any updates?", { _tag: "CatchUp" }],
+    ["what's new", { _tag: "CatchUp" }],
+    // Near-misses: the whole utterance must be the request.
+    ["mute the notifications in the settings page", null],
+    ["George, mute the notifications in the settings page", null],
+    ["George, status of the PR?", null],
+    ["what's the status of the PR", null],
+    ["how is everyone supposed to log in", null],
+    ["don't go quiet on me", null],
+    ["I'm back to the login bug", null],
+    ["what's Sam up to", null],
+    ["hold updates until the build finishes and then tell George", null],
+    ["sleep on it", null],
+    ["quiet down the logging in the worker", null],
+    ["wake up the staging server", null],
+    ["show me how the login flow works", null],
+    ["show me the code for the billing webhook", null],
+    ["open the transcript of the meeting in Notion", null],
+    ["let me see if the build passes", null],
+    ["hide the API key in the env file", null],
+    ["close the issue on GitHub", null]
+  ]
+  for (const [text, want] of rows) {
+    it(`${JSON.stringify(text)} -> ${want === null ? "nothing" : JSON.stringify(want)}`, () => {
+      expect(parseOrchestratorIntent(text, names)).toEqual(want)
+    })
+  }
+
+  it.effect("words for a named agent that contain a request word still go to that agent", () =>
+    Effect.gen(function*() {
+      const mute = yield* runRow({ text: "George, mute the notifications in the settings page", roster: R1 })
+      expect(mute.acts).toEqual(['SEND thread-george <- "mute the notifications in the settings page"'])
+      const status = yield* runRow({ text: "Michael, what's the status of the PR?", roster: R1 })
+      expect(status.acts).toEqual([`SEND thread-michael <- "what's the status of the PR?"`])
+      const quiet = yield* runRow({ text: "go quiet", roster: R1 })
+      expect(quiet.acts).toEqual([])
+    }))
+})
+
+describe("what is not an answer to an agent's question", () => {
+  const notAnswers = [
+    "um", "uh", "hmm", "hang on", "hold on a second", "one sec", "wait", "let me think", "hmm, let me think about it",
+    "I don't know", "I don't know yet", "not sure yet", "I'm not sure", "no idea", "what?", "what", "sorry?",
+    "say that again", "okay", "got it", "thanks", "maybe the blue one", "should I say blue?", ""
+  ]
+  for (const text of notAnswers) {
+    it(`${JSON.stringify(text)} is not an answer`, () => expect(isNotAnAnswer(text)).toBe(true))
+  }
+  const answers = ["Paper Lantern", "call it the autumn release", "yes", "no", "sure", "use Postgres", "blue"]
+  for (const text of answers) {
+    it(`${JSON.stringify(text)} may be an answer`, () => expect(isNotAnAnswer(text)).toBe(false))
+  }
 })

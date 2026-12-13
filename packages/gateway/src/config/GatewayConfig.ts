@@ -1,6 +1,6 @@
 import { homedir } from "node:os"
 import { MODEL_IDS, type ModelId } from "@kitlangton/hex"
-import type { Environment } from "@swa/protocol"
+import { type Environment, HOST_PERSONA } from "@swa/protocol"
 import { Config, Context, Effect, Layer, Option, Path, Schema } from "effect"
 
 export type TraceMode = "off" | "console" | "otlp"
@@ -34,8 +34,20 @@ export interface GatewaySettings {
   readonly hexLanguage: string
   readonly kokoroPython: string
   readonly kokoroModelDir: string
-  /** How long a pending delivery waits for the user to ask to hear it (SWA_HEAR_TIMEOUT_S). */
+  /**
+   * How long an unheard agent update is kept (SWA_HEAR_TIMEOUT_S). Updates are held while the
+   * user is muted or in focus, so this covers a long mute.
+   */
   readonly hearTimeoutSeconds: number
+  /** What the user calls the orchestrator (SWA_ORCHESTRATOR_NAME); its spoken name in the app. */
+  readonly orchestratorName: string
+  /**
+   * Lower-case words that address the orchestrator: its name and the spellings speech-to-text
+   * produces for it (SWA_ORCHESTRATOR_ALIASES). Always includes the name itself.
+   */
+  readonly orchestratorAliases: ReadonlyArray<string>
+  /** How long the floor must be quiet (no capture, no speech) before an agent speaks up unasked. */
+  readonly announceGapMs: number
   readonly demoMode: boolean
 }
 
@@ -49,6 +61,27 @@ export const DEFAULT_TOKEN_FILE = "~/.config/speakwithagents/gateway-token"
 export const DEFAULT_HEX_BIN = "~/.cache/speakwithagents/bin/hex"
 export const DEFAULT_DB = "./data/gateway.sqlite"
 export const DEFAULT_PORT = 8787
+export const DEFAULT_HEAR_TIMEOUT_S = 8 * 60 * 60
+export const DEFAULT_ANNOUNCE_GAP_MS = 1_500
+
+/**
+ * The words that address the orchestrator when none are configured. For the default name these
+ * are the spellings speech-to-text produces for "Nova"; no real names that merely sound close
+ * ("Noah"), which would wake the orchestrator for someone else. Another name gets itself and its
+ * possessive.
+ */
+export const defaultOrchestratorAliases = (name: string): ReadonlyArray<string> => {
+  const lower = name.trim().toLowerCase()
+  return lower === "nova" ? ["nova", "novah", "nova's"] : [lower, `${lower}'s`]
+}
+
+/** Lower-cased, trimmed, de-duplicated aliases, always including the name. */
+export const orchestratorAliases = (name: string, configured: string | undefined): ReadonlyArray<string> => {
+  const list = configured === undefined
+    ? defaultOrchestratorAliases(name)
+    : configured.split(",").map((a) => a.trim().toLowerCase()).filter((a) => a.length > 0)
+  return [...new Set([name.trim().toLowerCase(), ...list])]
+}
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
 
@@ -86,7 +119,9 @@ export const GatewayEnvConfig = Config.all({
   hexLanguage: string("HEX_LANGUAGE", "en"),
   kokoroPython: string("KOKORO_PYTHON", "~/.cache/kokoro-trial/.venv/bin/python"),
   kokoroModelDir: string("KOKORO_MODEL_DIR", "~/.cache/kokoro-trial/models"),
-  hearTimeoutSeconds: Config.schema(PositiveInt, "SWA_HEAR_TIMEOUT_S").pipe(Config.withDefault(900)),
+  hearTimeoutSeconds: Config.schema(PositiveInt, "SWA_HEAR_TIMEOUT_S").pipe(Config.withDefault(DEFAULT_HEAR_TIMEOUT_S)),
+  orchestratorName: string("SWA_ORCHESTRATOR_NAME", HOST_PERSONA.name),
+  orchestratorAliases: optionalString("SWA_ORCHESTRATOR_ALIASES"),
   home: string("HOME", homedir())
 })
 
@@ -128,6 +163,9 @@ export const loadGatewaySettings = Effect.fn("GatewayConfig.load")(function*(cli
     kokoroPython: expand(c.kokoroPython),
     kokoroModelDir: expand(c.kokoroModelDir),
     hearTimeoutSeconds: c.hearTimeoutSeconds,
+    orchestratorName: c.orchestratorName.trim() || HOST_PERSONA.name,
+    orchestratorAliases: orchestratorAliases(c.orchestratorName.trim() || HOST_PERSONA.name, c.orchestratorAliases),
+    announceGapMs: DEFAULT_ANNOUNCE_GAP_MS,
     demoMode: cli.demo ?? false
   }
   return settings

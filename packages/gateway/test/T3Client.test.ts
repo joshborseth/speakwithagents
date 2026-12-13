@@ -61,11 +61,14 @@ class FakeT3Server {
   tools: Record<string, (args: Record<string, unknown>, n: number) => ToolReply> = {}
   streams: Record<string, Array<StreamScript>> = {}
   wsExit: Record<string, unknown> = { _tag: "Success", value: { sequence: 1 } }
+  /** Real milliseconds each tool reply waits (so calls in flight together overlap). */
+  toolDelayMs = 0
   private toolCounts = new Map<string, number>()
 
   readonly client = HttpClient.make((request) =>
     Effect.promise(async () => {
       const body = request.body._tag === "Uint8Array" ? JSON.parse(new TextDecoder().decode(request.body.body)) : null
+      if (this.toolDelayMs > 0 && body?.method === "tools/call") await new Promise((r) => setTimeout(r, this.toolDelayMs))
       return HttpClientResponse.fromWeb(request, this.handle(request.url, request.headers, body))
     })
   )
@@ -349,6 +352,28 @@ describe("live T3 client: tool calls", () => {
     }).pipe(Effect.provide(liveLayer(server)))
   })
 
+  it.effect("reads the activity view capped and oldest first, every item kind kept", () => {
+    const server = new FakeT3Server()
+    server.tools.t3_thread_read = () => ({
+      // T3 lists the newest first.
+      structured: threadRead({}, [
+        { position: 2, itemId: "i2", runId: RUN, type: "command_execution", status: "running", title: null, text: "$ bun test", textTruncated: false, updatedAt: "2026-12-10T18:15:52.885Z" },
+        { position: 1, itemId: "i1", runId: RUN, type: "reasoning", status: "completed", title: "Thinking", text: "I'm checking the tests.", textTruncated: false, updatedAt: "2026-12-10T18:15:45.000Z" },
+        { position: 0, itemId: "i0", runId: null, type: "user_message", status: "completed", title: null, text: "fix it", textTruncated: false, updatedAt: "2026-12-10T18:15:44.055Z" }
+      ])
+    })
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const items = yield* t3.readThreadActivity(AgentId.make(THREAD), { limit: 500, maxChars: 300 })
+      expect(server.callsOf("t3_thread_read")).toEqual([{ threadId: THREAD, view: "activity", limit: 100, maxCharsPerItem: 300 }])
+      expect(items.map((i) => [i.position, i.type, i.runId])).toEqual([
+        [0, "user_message", null],
+        [1, "reasoning", RUN],
+        [2, "command_execution", RUN]
+      ])
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
   it.effect("launches with project, model, mode and a client request id; scratch launches omit the project", () => {
     const server = new FakeT3Server()
     server.tools.t3_thread_launch = () => ({
@@ -469,22 +494,112 @@ describe("live T3 client: tool calls", () => {
     }).pipe(Effect.provide(liveLayer(server)))
   })
 
-  it.effect("a request with several questions is never answered with one spoken answer", () => {
+  it.effect("a request with several questions is answered one question at a time, then sent together", () => {
     const server = new FakeT3Server()
-    const q = (id: string, question: string) => ({
-      id,
-      header: id,
-      question,
-      options: [{ label: "Yes", description: "y" }, { label: "No", description: "n" }]
+    const questions = [
+      { id: "q1", header: "Ship", question: "Ship it?", options: [{ label: "Yes", description: "y" }, { label: "No", description: "n" }] },
+      { id: "q2", header: "Name", question: "What should the release be called?", options: [] }
+    ]
+    server.tools.t3_thread_read = () => ({
+      structured: threadRead({ status: "waiting", pendingRequestCount: 1, pendingQuestionRequestIds: ["req-2q"] })
     })
+    server.tools.t3_project_list = () => ({ structured: projectList })
     server.tools.t3_pending_request = (args) =>
-      args.action === "read"
-        ? { structured: { requestId: "req-2q", questions: [q("q1", "Ship it?"), q("q2", "Delete the old table?")] } }
-        : { structured: { sequence: 1 } }
+      args.action === "read" ? { structured: { requestId: "req-2q", questions } } : { structured: { sequence: 1 } }
     return Effect.gen(function*() {
       const t3 = yield* T3Client
-      const exit = yield* Effect.exit(t3.answerQuestion({ threadId: AgentId.make(THREAD), requestId: "req-2q", answer: "yes" }))
-      expect(failureReason(exit)).toContain("multiple_questions")
+      const thread = AgentId.make(THREAD)
+      expect((yield* t3.getThread(thread)).pending?.summary).toBe("Ship it?")
+      // The first answer is kept, not sent; the gateway now shows (and asks) the second question.
+      const first = yield* t3.answerQuestion({ threadId: thread, requestId: "req-2q", answer: "yes" })
+      expect(first._tag).toBe("Next")
+      if (first._tag !== "Next") return
+      expect(first.next).toMatchObject({ questionId: "q2", freeText: true, index: 2, total: 2 })
+      expect(first.next.pending.summary).toBe("What should the release be called?")
+      expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([])
+      expect((yield* t3.getThread(thread)).pending?.summary).toBe("What should the release be called?")
+      expect((yield* t3.currentQuestion({ threadId: thread, requestId: "req-2q" }))?.index).toBe(2)
+      // The second question has no options: any words answer it, and then all are sent at once.
+      const last = yield* t3.answerQuestion({ threadId: thread, requestId: "req-2q", answer: "Autumn launch" })
+      expect(last._tag).toBe("Sent")
+      expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([
+        { action: "respond", threadId: THREAD, requestId: "req-2q", answers: { q1: "Yes", q2: "Autumn launch" } }
+      ])
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
+  it.effect("an answer for a question already answered is not filed under the next one, even two at once", () => {
+    const server = new FakeT3Server()
+    const questions = [
+      { id: "q1", header: "A", question: "Red or blue?", options: [{ label: "Red", description: "r" }, { label: "Blue", description: "b" }] },
+      { id: "q2", header: "B", question: "What name?", options: [] }
+    ]
+    server.tools.t3_thread_read = () => ({
+      structured: threadRead({ status: "waiting", pendingRequestCount: 1, pendingQuestionRequestIds: ["req-r"] })
+    })
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    server.tools.t3_pending_request = (args) =>
+      args.action === "read" ? { structured: { requestId: "req-r", questions } } : { structured: { sequence: 1 } }
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const thread = AgentId.make(THREAD)
+      yield* t3.getThread(thread)
+      // Each read takes a moment, so the two answers below are in flight together.
+      server.toolDelayMs = 20
+      // Two devices hear one question and both answer it at once: one answer takes q1, the
+      // other finds q1 answered and is applied to nothing (q2 is asked again, not answered).
+      const both = yield* Effect.all([
+        t3.answerQuestion({ threadId: thread, requestId: "req-r", answer: "red", questionId: "q1" }),
+        t3.answerQuestion({ threadId: thread, requestId: "req-r", answer: "blue", questionId: "q1" })
+      ], { concurrency: "unbounded" })
+      expect(both.map((o) => o._tag).sort()).toEqual(["Next", "NotCurrent"])
+      const stale = both.find((o) => o._tag === "NotCurrent")
+      expect(stale?._tag === "NotCurrent" ? stale.current?.questionId : null).toBe("q2")
+      expect((yield* t3.currentQuestion({ threadId: thread, requestId: "req-r" }))?.questionId).toBe("q2")
+      // Words meant for q1 that arrive after it was answered (talking over "Next question"): nothing is filed.
+      const late = yield* t3.answerQuestion({ threadId: thread, requestId: "req-r", answer: "Paper Lantern", questionId: "q1" })
+      expect(late._tag).toBe("NotCurrent")
+      expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([])
+      // The answer to q2, heard as q2, sends both.
+      expect((yield* t3.answerQuestion({ threadId: thread, requestId: "req-r", answer: "Paper Lantern", questionId: "q2" }))._tag)
+        .toBe("Sent")
+      const sent = server.callsOf("t3_pending_request").filter((c) => c.action === "respond")
+      expect(sent).toHaveLength(1)
+      expect((sent[0]!.answers as Record<string, string>).q2).toBe("Paper Lantern")
+    }).pipe(Effect.provide(liveLayer(server)))
+  })
+
+  it.effect("kept answers go when the request does: it starts again from the first question", () => {
+    const server = new FakeT3Server()
+    let waiting = true
+    const questions = [
+      { id: "q1", header: "A", question: "Red or blue?", options: [{ label: "Red", description: "r" }, { label: "Blue", description: "b" }] },
+      { id: "q2", header: "B", question: "Big or small?", options: [{ label: "Big", description: "b" }, { label: "Small", description: "s" }] }
+    ]
+    server.tools.t3_thread_read = () => ({
+      structured: threadRead(
+        waiting
+          ? { status: "waiting", pendingRequestCount: 1, pendingQuestionRequestIds: ["req-x"] }
+          : { status: "idle", pendingRequestCount: 0 }
+      )
+    })
+    server.tools.t3_project_list = () => ({ structured: projectList })
+    server.tools.t3_pending_request = (args) =>
+      args.action === "read" ? { structured: { requestId: "req-x", questions } } : { structured: { sequence: 1 } }
+    return Effect.gen(function*() {
+      const t3 = yield* T3Client
+      const thread = AgentId.make(THREAD)
+      yield* t3.getThread(thread)
+      // "not red" names no option: nothing is kept, the same question stays.
+      expect(failureReason(yield* Effect.exit(t3.answerQuestion({ threadId: thread, requestId: "req-x", answer: "not red" }))))
+        .toContain("no_matching_option")
+      expect((yield* t3.currentQuestion({ threadId: thread, requestId: "req-x" }))?.index).toBe(1)
+      yield* t3.answerQuestion({ threadId: thread, requestId: "req-x", answer: "blue" })
+      expect((yield* t3.currentQuestion({ threadId: thread, requestId: "req-x" }))?.index).toBe(2)
+      // Answered in T3 (or withdrawn): the listing no longer shows it waiting.
+      waiting = false
+      expect((yield* t3.getThread(thread)).pending).toBeNull()
+      expect((yield* t3.currentQuestion({ threadId: thread, requestId: "req-x" }))?.index).toBe(1)
       expect(server.callsOf("t3_pending_request").filter((c) => c.action === "respond")).toEqual([])
     }).pipe(Effect.provide(liveLayer(server)))
   })

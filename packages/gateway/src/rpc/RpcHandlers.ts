@@ -35,11 +35,11 @@ export const RpcHandlersLive = GatewayRpcs.toLayer(
           )
         ),
 
-      OpenMic: ({ clientId, focusAgentId, handsFree, sessionId }) =>
+      OpenMic: ({ attention, clientId, focusAgentId, handsFree, peers, primary, sessionId }) =>
         Stream.unwrap(
           count("OpenMic").pipe(
             Effect.andThen(activity.micOpened(clientId)),
-            Effect.andThen(hub.openMic({ sessionId, focusAgentId, handsFree, clientId }))
+            Effect.andThen(hub.openMic({ sessionId, focusAgentId, handsFree, clientId, attention, primary, peers }))
           )
         ).pipe(Stream.tap(activity.micResult)),
 
@@ -67,6 +67,9 @@ export const RpcHandlersLive = GatewayRpcs.toLayer(
 
       SetHandsFree: ({ clientId, enabled }) =>
         counted("SetHandsFree", hub.setHandsFree(clientId, enabled)).pipe(Effect.map((handsFree) => ({ handsFree }))),
+
+      SetPresence: ({ clientId, presence }) =>
+        counted("SetPresence", hub.setPresence(clientId, presence)).pipe(Effect.map((effective) => ({ presence: effective }))),
 
       ListSpeechHistory: ({ limit }) => counted("ListSpeechHistory", history.recent(limit))
     })

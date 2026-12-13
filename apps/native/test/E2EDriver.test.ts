@@ -14,7 +14,6 @@ const E2E_URL = "ws://127.0.0.1:18931/rpc?token=e2e-secret-token-000000001"
 
 const FAST: E2ETiming = {
   screenshotPause: "10 millis",
-  hold: "100 millis",
   connectTimeout: "2 seconds",
   stepTimeout: "4 seconds"
 }
@@ -50,6 +49,17 @@ const hostLine = (utteranceId: string): GatewayEvent => ({
   attachments: []
 })
 
+/** 20 ms of 16 kHz microphone audio at a fixed amplitude. */
+const micChunk = (seq: number, amplitude: number) => {
+  const pcm16 = new Uint8Array(640)
+  for (let i = 0; i < 320; i++) {
+    const v = (i % 2 === 0 ? amplitude : -amplitude) & 0xffff
+    pcm16[2 * i] = v & 0xff
+    pcm16[2 * i + 1] = v >> 8
+  }
+  return new AudioChunk({ seq, pcm16, sampleRate: 16_000, final: false })
+}
+
 /** Polls on the real clock until `check` holds. */
 const until = <E, R>(check: Effect.Effect<boolean, E, R>) =>
   Effect.gen(function*() {
@@ -79,19 +89,25 @@ describe("end-to-end driver", () => {
     Effect.gen(function*() {
       const h = yield* harness
       yield* Effect.gen(function*() {
-        yield* h.gateway.setSttResults([new SttResult({ text: "What's everyone up to?", partial: false, durationMs: 5 })])
+        yield* h.gateway.setSttResults([new SttResult({ text: "Nova, how is everyone doing?", partial: false, durationMs: 5 })])
         const driver = yield* Effect.forkChild(runE2E({ gatewayUrl: E2E_URL, talk: true }, FAST))
 
         yield* Effect.sleep("20 millis")
         yield* h.gateway.setConnected({ personalConnected: true, workConnected: false })
         yield* h.gateway.emitEvent({ _tag: "AgentsSnapshot", environment: "personal", agents: [puckAgent] })
 
-        // The talk button is held: the microphone (here the fake) sends audio, then its final chunk on release.
-        yield* until(Effect.map(h.gateway.calls, (calls) => calls.some((c) => c._tag === "OpenMic")))
-        yield* h.audio.emitChunk(new AudioChunk({ seq: 1, pcm16: new Uint8Array(6_400), sampleRate: 16_000, final: false }))
-        yield* until(Effect.map(h.audio.state, (s) => s.captureStopped > 0))
-        yield* h.audio.emitChunk(new AudioChunk({ seq: 2, pcm16: new Uint8Array(0), sampleRate: 16_000, final: true }))
+        // The driver held the app muted until its agents showed; unmuting starts capture.
+        // Native plays the test clip once capture starts, then silence: the endpointer
+        // closes the utterance by itself.
+        yield* until(Effect.map(h.reporter.lines, (lines) => lines.some((l) => l.startsWith("PASS listening"))))
+        expect((yield* h.audio.state).captureStarted).toBeGreaterThan(0)
+        // Unmuting plays a cue, and the microphone ignores audio for a moment after one;
+        // native leads the clip with a second of silence for the same reason.
+        yield* Effect.sleep("500 millis")
+        for (let seq = 1; seq <= 20; seq++) yield* h.audio.emitChunk(micChunk(seq, 3_000))
+        for (let seq = 21; seq <= 80; seq++) yield* h.audio.emitChunk(micChunk(seq, 0))
         yield* until(Effect.map(h.gateway.calls, (calls) => calls.some((c) => c._tag === "CloseMic")))
+        yield* Effect.sleep("50 millis")
 
         // The gateway's spoken reply, then native says it played out.
         yield* h.gateway.emitEvent(hostLine("utt-1"))
@@ -113,12 +129,14 @@ describe("end-to-end driver", () => {
           "PASS connected",
           "PASS agents",
           "PASS listening",
+          "PASS heard",
           "PASS reply",
           "PASS reply audio",
           "PASS settled"
         ])
         expect(lines).toContain("PASS agents: 1: Puck (Home dashboard tiles, done)")
-        expect(lines).toContain("PASS reply: Host (HostSpeaking): \"Puck is done.\"")
+        expect(lines).toContain("PASS heard: Thinking: \"“Nova, how is everyone doing?”\"")
+        expect(lines).toContain("PASS reply: Nova (HostSpeaking): \"Puck is done.\"")
         expect(lines).toContain("PASS reply audio: 4800 bytes in 1 chunk(s) handed to native playback")
         expect(lines.at(-1)).toBe("DONE")
         // The audio really went to the (fake) native bridge.

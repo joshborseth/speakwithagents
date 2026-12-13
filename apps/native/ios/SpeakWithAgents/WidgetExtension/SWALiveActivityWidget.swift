@@ -20,7 +20,7 @@ public struct SWALiveActivityWidget: Widget {
       return DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
           HStack(spacing: 8) {
-            SWAMiniTangleGlyph(tint: tint, active: context.state.phase != "idle")
+            SWAMiniTangleGlyph(tint: tint, active: context.state.isActive)
               .frame(width: 24, height: 24)
             VStack(alignment: .leading, spacing: 2) {
               Text(context.state.agentName)
@@ -58,7 +58,7 @@ public struct SWALiveActivityWidget: Widget {
             .padding(.top, 4)
         }
       } compactLeading: {
-        SWAMiniTangleGlyph(tint: tint, active: context.state.phase != "idle")
+        SWAMiniTangleGlyph(tint: tint, active: context.state.isActive)
           .frame(width: 18, height: 18)
       } compactTrailing: {
         if context.state.waitingCount > 0 {
@@ -75,7 +75,7 @@ public struct SWALiveActivityWidget: Widget {
             .frame(width: 7, height: 7)
         }
       } minimal: {
-        SWAMiniTangleGlyph(tint: tint, active: context.state.phase != "idle")
+        SWAMiniTangleGlyph(tint: tint, active: context.state.isActive)
           .frame(width: 16, height: 16)
       }
       .keylineTint(tint)
@@ -105,7 +105,7 @@ private struct SWALockScreenBannerView: View {
       ZStack {
         Circle()
           .fill(tint.opacity(0.16))
-        SWAMiniTangleGlyph(tint: tint, active: state.phase != "idle")
+        SWAMiniTangleGlyph(tint: tint, active: state.isActive)
           .frame(width: 28, height: 28)
       }
       .frame(width: 42, height: 42)
@@ -241,14 +241,29 @@ private extension SWAVoiceActivityAttributes.ContentState {
     return waitingCount > 1 ? "\(name) +\(waitingCount - 1)" : "\(name) waiting"
   }
 
-  /// The lower-case phase token from the app, for display ("handsfree" -> "Hands-free").
+  /// The lower-case phase token from the app, for display ("hearing" -> "Hearing you").
   var phaseLabel: String {
     switch phase {
-    case "handsfree":
-      return "Hands-free"
+    case "listening":
+      return "Listening"
+    case "hearing":
+      return "Hearing you"
+    case "thinking":
+      return "Thinking"
+    case "hostspeaking", "agentspeaking":
+      return "Speaking"
+    case "muted":
+      return "Muted"
+    case "offline":
+      return "Offline"
     default:
       return phase.capitalized
     }
+  }
+
+  /// Whether the microphone is open: the glyph is brighter unless muted or offline.
+  var isActive: Bool {
+    phase != "muted" && phase != "offline"
   }
 }
 

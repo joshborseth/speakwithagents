@@ -1,12 +1,14 @@
 import {
-  type ActionReceipt,
   type Agent,
   type AgentId,
+  type Attention,
   AudioChunk,
   type Environment,
+  type Events,
   type GatewayEvent,
   GatewayRpcs,
-  type Events,
+  PeerAgent,
+  type Presence,
   type SessionId,
   type SttResult
 } from "@swa/protocol"
@@ -15,12 +17,14 @@ import {
   Clock,
   Context,
   Data,
+  Deferred,
   Duration,
   Effect,
   Exit,
   Layer,
   Predicate,
   PubSub,
+  Queue,
   Ref,
   Schedule,
   Schema,
@@ -73,37 +77,84 @@ export class GatewayCallError extends Data.TaggedError("GatewayCallError")<{
   readonly reason: string
 }> {}
 
-export interface RespondPendingParams {
-  readonly agentId: AgentId
-  readonly requestId: string
-  readonly kind: "approval" | "user_input"
-  readonly decision: "accept" | "decline"
-  readonly answer: string | null
-  readonly heardText: string
+/** The attention level an utterance carries to each gateway. */
+export interface AttentionByEnvironment {
+  readonly personal: Attention
+  readonly work: Attention
+}
+
+/**
+ * What came of one utterance sent to every connected gateway:
+ * - `Heard`: a gateway handled it (the first one that did, with the words it heard).
+ * - `Ignored`: the gateways heard words and left them alone (not addressed to them).
+ * - `NothingHeard`: no gateway heard words in it.
+ * - `Failed`: every gateway failed (`reason` is the first one's).
+ */
+export type MicResult =
+  | { readonly _tag: "Heard"; readonly environment: Environment; readonly text: string }
+  | { readonly _tag: "Ignored" }
+  | { readonly _tag: "NothingHeard"; readonly reason: string | null }
+  | { readonly _tag: "Failed"; readonly reason: string }
+
+const failedWith = (reason: string): MicResult => ({ _tag: "Failed", reason })
+
+/** One gateway's answer from the transcription results its `OpenMic` stream carried. */
+export const micResultOf = (environment: Environment, results: ReadonlyArray<SttResult>): MicResult => {
+  let text = ""
+  let ignored = false
+  for (const result of results) {
+    if (result.handled === false) ignored = true
+    else if (result.text.trim().length > 0) text = result.text
+  }
+  if (text.length > 0) return { _tag: "Heard", environment, text }
+  return ignored ? { _tag: "Ignored" } : { _tag: "NothingHeard", reason: null }
+}
+
+/**
+ * The outcome once every gateway has answered: a gateway that handled it wins, a failed gateway
+ * counts only when every gateway failed, and words left alone anywhere make it `Ignored`.
+ */
+export const combineMicResults = (results: ReadonlyArray<MicResult>): MicResult => {
+  const heard = results.find((r) => r._tag === "Heard")
+  if (heard !== undefined) return heard
+  const answered = results.filter((r) => r._tag !== "Failed")
+  if (answered.length === 0) {
+    const failed = results.find((r) => r._tag === "Failed")
+    return { _tag: "Failed", reason: failed?._tag === "Failed" ? failed.reason : "No gateway connected" }
+  }
+  if (answered.some((r) => r._tag === "Ignored")) return { _tag: "Ignored" }
+  return answered.find((r) => r._tag === "NothingHeard") ?? { _tag: "NothingHeard", reason: null }
+}
+
+/** An open utterance on the gateways. */
+export interface MicSession {
+  /** The outcome: as soon as one gateway handles it, else once every gateway has answered. */
+  readonly outcome: Effect.Effect<MicResult>
+  /** Every gateway has answered (or failed). Close the session's scope after this, not before. */
+  readonly settled: Effect.Effect<void>
 }
 
 export type GatewayCall =
   | {
     readonly _tag: "OpenMic"
     readonly sessionId: SessionId
-    readonly focusAgentId: AgentId | null
-    readonly handsFree: boolean
+    readonly attention: AttentionByEnvironment
   }
   | { readonly _tag: "PushAudio"; readonly sessionId: SessionId; readonly seq: number; readonly byteLength: number }
   | { readonly _tag: "CloseMic"; readonly sessionId: SessionId }
-  | { readonly _tag: "SendSpokenText"; readonly text: string; readonly focusAgentId: AgentId | null }
-  | { readonly _tag: "RequestMore"; readonly agentId: AgentId | null }
-  | { readonly _tag: "HearWaiting"; readonly agentId: AgentId }
+  | { readonly _tag: "SetPresence"; readonly presence: Presence }
   | {
-    readonly _tag: "Interrupt"
-    readonly agentId: AgentId | null
-    readonly interruptThread: boolean
-    readonly exceptMicSession: SessionId | null
+    readonly _tag: "Speak"
+    readonly environment: Environment
+    readonly voice: string
+    readonly lang: SpeakLang
+    readonly text: string
   }
-  | ({ readonly _tag: "RespondPending" } & RespondPendingParams)
-  | { readonly _tag: "SetHandsFree"; readonly enabled: boolean }
   | { readonly _tag: "ListSpeechHistory"; readonly environment: Environment }
   | { readonly _tag: "Resync" }
+
+/** The languages `Speak` takes. */
+export type SpeakLang = "en-us" | "en-gb"
 
 export interface GatewayFakeHandle {
   readonly layer: Layer.Layer<GatewayClient>
@@ -115,18 +166,22 @@ export interface GatewayFakeHandle {
   readonly clearCalls: Effect.Effect<void>
   /** Every `configure` call, oldest first. */
   readonly configs: Effect.Effect<ReadonlyArray<GatewayConfig>>
-  /** What the next mic sessions' `OpenMic` streams return when `CloseMic` arrives. Default: one empty result. */
-  readonly setSttResults: (results: ReadonlyArray<SttResult>) => Effect.Effect<void>
-  /** The receipt `RespondPending` returns, or a failure reason. */
-  readonly setRespondResult: (result: ActionReceipt | string) => Effect.Effect<void>
+  /**
+   * What the next mic sessions' gateway answers when `CloseMic` arrives, as one gateway
+   * (`environment`, Personal by default). Default: one empty result (nothing heard).
+   */
+  readonly setSttResults: (results: ReadonlyArray<SttResult>, environment?: Environment) => Effect.Effect<void>
   /** What `ListSpeechHistory` returns for an environment, or a failure reason. Default: no lines. */
   readonly setHistory: (environment: Environment, result: ReadonlyArray<Events.SpeechHistoryEntry> | string) => Effect.Effect<void>
-  /** Makes `RequestMore` / `HearWaiting` fail with this reason (null: succeed). */
-  readonly failCalls: (reason: string | null) => Effect.Effect<void>
-  /** Makes `openMic` (the session can't open) or `closeMic` (routing failed) fail with `reason`; `null` clears it. */
+  /** Makes `openMic` (no gateway can take it) or `closeMic` (the gateway failed) fail with `reason`; `null` clears it. */
   readonly failMic: (stage: "open" | "close", reason: string | null) => Effect.Effect<void>
   /** Holds each `openMic` until `gate` completes (a slow link); `null` lets them through. */
   readonly holdOpenMic: (gate: Effect.Effect<void> | null) => Effect.Effect<void>
+  /**
+   * Holds each gateway answer that `closeMic` gives until `gate` completes (a gateway routing
+   * a follow-up before it answers); `null` answers at once.
+   */
+  readonly holdAnswers: (gate: Effect.Effect<void> | null) => Effect.Effect<void>
 }
 
 export interface GatewayLiveOptions {
@@ -139,11 +194,26 @@ export interface GatewayLiveOptions {
   readonly retryMax?: Duration.Input | undefined
   /** How long to wait for a socket to open. Default 10 seconds. */
   readonly openTimeout?: Duration.Input | undefined
+  /** How long the other gateways get after the first one answers an utterance. Default 5 seconds. */
+  readonly outcomeGrace?: Duration.Input | undefined
+  /** How long a gateway has to answer after the app returns to the foreground. Default 5 seconds. */
+  readonly resyncTimeout?: Duration.Input | undefined
 }
 
 interface EnvClientEntry {
   readonly environment: Environment
   readonly client: RpcClient.FromGroup<typeof GatewayRpcs, unknown>
+}
+
+/** One gateway's part of an open utterance; `answer` completes with its result. */
+interface MicRoute {
+  readonly entry: EnvClientEntry
+  readonly answer: Deferred.Deferred<MicResult>
+  /**
+   * Queues a call for this gateway only. Each gateway's calls run in order on their own fiber,
+   * so a gateway that stops answering never holds back the other's audio or `CloseMic`.
+   */
+  readonly send: (call: Effect.Effect<void>) => Effect.Effect<void>
 }
 
 const messageOf = (value: unknown): string | undefined => {
@@ -233,16 +303,78 @@ const callReason = (error: unknown): string =>
 
 const ENVIRONMENTS: ReadonlyArray<Environment> = ["personal", "work"]
 
-/** How many recent mic sessions remember their gateway. */
-const MIC_ENVIRONMENT_MEMORY = 16
-
-/** How long a gateway has to answer after the app returns to the foreground. */
-const RESYNC_TIMEOUT = "5 seconds"
-
-const offlineReason = (environment: Environment) =>
-  `The ${environment === "personal" ? "Personal" : "Work"} gateway is offline`
 
 const MIC_SAMPLE_RATE = 16_000
+
+/** An agent as the other gateway sees it: data only. */
+export const toPeerAgent = (agent: Agent): PeerAgent =>
+  new PeerAgent({
+    name: agent.persona.name,
+    environment: agent.environment,
+    title: agent.title,
+    projectName: agent.projectName,
+    status: agent.status,
+    ...(agent.pending !== null ? { pendingSummary: agent.pending.summary } : {}),
+    ...(agent.activity !== undefined ? { activity: agent.activity } : {}),
+    ...(agent.task !== undefined ? { task: agent.task } : {})
+  })
+
+/**
+ * After the first gateway answers without handling an utterance, the others get this long
+ * before the outcome counts them as having heard nothing: a half-dead gateway (its socket
+ * still looks open until the ping timeout) must not hold the app in Hearing.
+ */
+const OUTCOME_GRACE = "5 seconds"
+
+/**
+ * A gateway that never answers at all is let go after this long, so the session's scope (its
+ * `OpenMic` calls) closes. Long enough for any real routing.
+ */
+const SETTLE_LIMIT = "60 seconds"
+
+/**
+ * Waits for each gateway's answer: the outcome resolves at the first `Heard`, else with every
+ * answer combined, else `grace` after the first answer with the silent ones as `NothingHeard`.
+ * `settled` waits for every real answer (a slow gateway may still be routing). Runs in the
+ * caller's scope.
+ */
+const collectAnswers = (
+  answers: ReadonlyArray<Deferred.Deferred<MicResult>>,
+  grace: Duration.Input = OUTCOME_GRACE
+) =>
+  Effect.gen(function*() {
+    const outcome = yield* Deferred.make<MicResult>()
+    const settled = yield* Deferred.make<void>()
+    const results: Array<MicResult | undefined> = answers.map(() => undefined)
+    let answered = 0
+    const nothingHeard: MicResult = { _tag: "NothingHeard", reason: null }
+    const graceTimer = Effect.sleep(grace).pipe(
+      Effect.andThen(Effect.suspend(() => Deferred.succeed(outcome, combineMicResults(results.map((r) => r ?? nothingHeard))))),
+      Effect.forkScoped
+    )
+    yield* Effect.forEach(
+      answers,
+      (answer, i) =>
+        Deferred.await(answer).pipe(
+          Effect.flatMap((result) => {
+            results[i] = result
+            answered++
+            if (result._tag === "Heard") return Deferred.succeed(outcome, result)
+            if (answered === answers.length) {
+              return Deferred.succeed(outcome, combineMicResults(results.filter((r) => r !== undefined)))
+            }
+            return answered === 1 ? graceTimer : Effect.void
+          })
+        ),
+      { concurrency: "unbounded", discard: true }
+    ).pipe(
+      Effect.timeoutOption(SETTLE_LIMIT),
+      Effect.andThen(Effect.suspend(() => Deferred.succeed(outcome, combineMicResults(results.map((r) => r ?? nothingHeard))))),
+      Effect.andThen(Deferred.succeed(settled, undefined)),
+      Effect.forkScoped
+    )
+    return { outcome: Deferred.await(outcome), settled: Deferred.await(settled) } satisfies MicSession
+  })
 
 type GatewayShape = Context.Service.Shape<typeof GatewayClient>
 
@@ -252,6 +384,9 @@ type GatewayShape = Context.Service.Shape<typeof GatewayClient>
  * any earlier connections. Event streams from every configuration feed one
  * long-lived `events` stream. Each connection retries with backoff and reports
  * its state through `status`.
+ *
+ * The app is always listening and sends every utterance to every connected
+ * gateway; each gateway decides whether it is its own to answer.
  */
 export class GatewayClient extends Context.Service<GatewayClient, {
   /** Replaces the current connections. An empty config disconnects. */
@@ -261,58 +396,54 @@ export class GatewayClient extends Context.Service<GatewayClient, {
   /** The current status, then each change. */
   readonly status: Stream.Stream<GatewayStatus>
   readonly currentStatus: Effect.Effect<GatewayStatus>
-  readonly listAgents: Effect.Effect<ReadonlyArray<Agent>>
   readonly events: Stream.Stream<GatewayEvent>
   /** Connected flags on each status change (no initial value). */
   readonly connections: Stream.Stream<GatewayConnectionStatus>
   /**
-   * Opens a mic session on one gateway (the focused agent's, else the first
-   * connected one) and pins the session to it, so `pushAudio` and `closeMic`
-   * reach the same gateway. The stream carries the transcription once
-   * `closeMic` runs, then ends.
+   * Opens an utterance on every connected gateway, each with its own `attention`, whether it
+   * is the primary (Personal when connected, else Work), and the other gateway's agents as
+   * peers. `pushAudio` and `closeMic` then reach all of them.
    *
-   * It returns once the `OpenMic` request has been handed to the socket, so
-   * `pushAudio` calls made afterwards reach the gateway after it. Closing the
-   * scope cancels the session. It fails when no gateway can take the session
-   * (none connected, or the focused agent's gateway is offline).
+   * It returns once every `OpenMic` request has been handed to its socket, so `pushAudio`
+   * calls made afterwards reach the gateways after it. Closing the scope cancels the session
+   * on every gateway. It fails only when no gateway is connected.
+   *
+   * The outcome does not wait on a gateway that stays silent: a few seconds after the first
+   * gateway answered, the silent one counts as having heard nothing.
    */
   readonly openMic: (params: {
     readonly sessionId: SessionId
-    readonly focusAgentId: AgentId | null
-    readonly handsFree: boolean
-  }) => Effect.Effect<Stream.Stream<SttResult, GatewayCallError>, GatewayCallError, Scope.Scope>
+    readonly attention: AttentionByEnvironment
+  }) => Effect.Effect<MicSession, GatewayCallError, Scope.Scope>
+  /**
+   * Sends audio of an open utterance to every gateway that has it, in order per gateway.
+   * Returns once the audio is queued: one gateway's slow socket never holds back the other.
+   */
   readonly pushAudio: (params: {
     readonly sessionId: SessionId
     readonly chunk: AudioChunk
   }) => Effect.Effect<void>
   /**
-   * Ends a mic session. The gateway transcribes and routes it inside this
-   * call, so a routing failure fails it.
+   * Ends an utterance on every gateway that has it, after the audio queued for it. Each gateway
+   * transcribes and routes it inside its `CloseMic`; one that fails there counts as failed in
+   * the outcome. Returns once queued, like `pushAudio`.
    */
-  readonly closeMic: (params: { readonly sessionId: SessionId }) => Effect.Effect<void, GatewayCallError>
-  readonly sendSpokenText: (params: {
+  readonly closeMic: (params: { readonly sessionId: SessionId }) => Effect.Effect<void>
+  /**
+   * Tells every connected gateway how present the user is. Re-sent whenever a gateway
+   * (re)subscribes. A gateway without `SetPresence` gets `SetHandsFree` instead.
+   */
+  readonly setPresence: (presence: Presence) => Effect.Effect<void>
+  /**
+   * Has one connected gateway say `text` in `voice` (`Speak`): its audio, as the gateway
+   * synthesises it. For what the app itself must say, such as that it can't hear the user.
+   */
+  readonly speak: (params: {
+    readonly environment: Environment
+    readonly voice: string
+    readonly lang: SpeakLang
     readonly text: string
-    readonly focusAgentId: AgentId | null
-  }) => Effect.Effect<void>
-  readonly requestMore: (agentId: AgentId | null) => Effect.Effect<void, GatewayCallError>
-  readonly hearWaiting: (agentId: AgentId) => Effect.Effect<void, GatewayCallError>
-  /**
-   * Stops what the gateways are speaking. `exceptMicSession` skips the
-   * gateway holding that mic session: its `OpenMic` already barged in there,
-   * and an `Interrupt` handled after it would mark the session's reply stale.
-   */
-  readonly interrupt: (params: {
-    readonly agentId: AgentId | null
-    readonly interruptThread: boolean
-    readonly exceptMicSession?: SessionId | undefined
-  }) => Effect.Effect<void>
-  /** Approves, declines or answers an agent's pending request on its own gateway. */
-  readonly respondPending: (params: RespondPendingParams) => Effect.Effect<ActionReceipt, GatewayCallError>
-  /**
-   * Tells every connected gateway whether hands-free is on, so agent updates
-   * are spoken at once. Gateways learn it from `OpenMic` too.
-   */
-  readonly setHandsFree: (enabled: boolean) => Effect.Effect<void>
+  }) => Stream.Stream<AudioChunk, GatewayCallError>
   /**
    * The latest spoken lines of one gateway, oldest first (`ListSpeechHistory`).
    * A gateway without that RPC fails with a reason containing "Unknown request tag".
@@ -324,7 +455,7 @@ export class GatewayClient extends Context.Service<GatewayClient, {
   /**
    * After the app comes back to the foreground: lists each connected
    * gateway's agents again (published as `AgentsSnapshot`), and reconnects at
-   * once when a gateway doesn't answer or isn't connected.
+   * once each gateway that doesn't answer or isn't connected (only that one).
    */
   readonly resync: Effect.Effect<void>
 }>()("swa/GatewayClient") {
@@ -336,21 +467,20 @@ export class GatewayClient extends Context.Service<GatewayClient, {
       const configRef = yield* SubscriptionRef.make<GatewayConfig>({})
       const callsRef = yield* Ref.make<ReadonlyArray<GatewayCall>>([])
       const configsRef = yield* Ref.make<ReadonlyArray<GatewayConfig>>([])
-      const sttRef = yield* Ref.make<ReadonlyArray<SttResult>>([{ text: "", partial: false, durationMs: 0 }])
-      const respondRef = yield* Ref.make<ActionReceipt | string>("No receipt configured")
+      const sttRef = yield* Ref.make<{ readonly results: ReadonlyArray<SttResult>; readonly environment: Environment }>({
+        results: [{ text: "", partial: false, durationMs: 0 }],
+        environment: "personal"
+      })
       const historyRef = yield* Ref.make<
         ReadonlyMap<Environment, ReadonlyArray<Events.SpeechHistoryEntry> | string>
       >(new Map())
-      const callFailure = yield* Ref.make<string | null>(null)
       const micFailures = yield* Ref.make<{ readonly open: string | null; readonly close: string | null }>({
         open: null,
         close: null
       })
       const openMicGate = yield* Ref.make<Effect.Effect<void> | null>(null)
-      const maybeFail = (rpc: string) =>
-        Effect.flatMap(Ref.get(callFailure), (reason) =>
-          reason === null ? Effect.void : Effect.fail(new GatewayCallError({ rpc, reason })))
-      const micResults = yield* Ref.make<ReadonlyMap<SessionId, PubSub.PubSub<SttResult | null>>>(new Map())
+      const answerGate = yield* Ref.make<Effect.Effect<void> | null>(null)
+      const micAnswers = yield* Ref.make<ReadonlyMap<SessionId, Deferred.Deferred<MicResult>>>(new Map())
       const record = (call: GatewayCall) => Ref.update(callsRef, (list) => [...list, call])
 
       const setStatus = (status: GatewayStatus) =>
@@ -371,49 +501,39 @@ export class GatewayClient extends Context.Service<GatewayClient, {
         config: SubscriptionRef.changes(configRef),
         status: SubscriptionRef.changes(statusRef),
         currentStatus: SubscriptionRef.get(statusRef),
-        listAgents: Effect.succeed([]),
         events: Stream.fromPubSub(eventPubSub),
         connections: Stream.fromPubSub(connPubSub),
-        openMic: ({ focusAgentId, handsFree, sessionId }) =>
+        openMic: ({ attention, sessionId }) =>
           Effect.gen(function*() {
             const gate = yield* Ref.get(openMicGate)
             if (gate !== null) yield* gate
-            yield* record({ _tag: "OpenMic", sessionId, focusAgentId, handsFree })
+            yield* record({ _tag: "OpenMic", sessionId, attention })
             const openFailure = (yield* Ref.get(micFailures)).open
             if (openFailure !== null) return yield* new GatewayCallError({ rpc: "OpenMic", reason: openFailure })
-            const results = yield* PubSub.unbounded<SttResult | null>({ replay: 16 })
-            yield* Ref.update(micResults, (m) => new Map(m).set(sessionId, results))
-            return Stream.fromPubSub(results).pipe(
-              Stream.takeWhile((r): r is SttResult => r !== null)
-            )
+            const answer = yield* Deferred.make<MicResult>()
+            yield* Ref.update(micAnswers, (m) => new Map(m).set(sessionId, answer))
+            return yield* collectAnswers([answer])
           }),
         pushAudio: ({ chunk, sessionId }) =>
           record({ _tag: "PushAudio", sessionId, seq: chunk.seq, byteLength: chunk.pcm16.byteLength }),
         closeMic: ({ sessionId }) =>
           Effect.gen(function*() {
             yield* record({ _tag: "CloseMic", sessionId })
-            const results = (yield* Ref.get(micResults)).get(sessionId)
-            if (results === undefined) return
-            for (const result of yield* Ref.get(sttRef)) yield* PubSub.publish(results, result)
-            yield* PubSub.publish(results, null)
+            const answer = (yield* Ref.get(micAnswers)).get(sessionId)
+            if (answer === undefined) return
             const closeFailure = (yield* Ref.get(micFailures)).close
-            if (closeFailure !== null) return yield* new GatewayCallError({ rpc: "CloseMic", reason: closeFailure })
+            const stt = yield* Ref.get(sttRef)
+            const result = closeFailure !== null ? failedWith(closeFailure) : micResultOf(stt.environment, stt.results)
+            const gate = yield* Ref.get(answerGate)
+            if (gate === null) return yield* Deferred.succeed(answer, result)
+            yield* gate.pipe(Effect.andThen(Deferred.succeed(answer, result)), Effect.forkDetach)
           }),
-        sendSpokenText: ({ focusAgentId, text }) => record({ _tag: "SendSpokenText", text, focusAgentId }),
-        requestMore: (agentId) => record({ _tag: "RequestMore", agentId }).pipe(Effect.andThen(maybeFail("RequestMore"))),
-        hearWaiting: (agentId) => record({ _tag: "HearWaiting", agentId }).pipe(Effect.andThen(maybeFail("HearWaiting"))),
-        interrupt: ({ agentId, exceptMicSession, interruptThread }) =>
-          record({ _tag: "Interrupt", agentId, interruptThread, exceptMicSession: exceptMicSession ?? null }),
-        respondPending: (params) =>
-          Effect.gen(function*() {
-            yield* record({ _tag: "RespondPending", ...params })
-            const result = yield* Ref.get(respondRef)
-            if (Predicate.isString(result)) {
-              return yield* new GatewayCallError({ rpc: "RespondPending", reason: result })
-            }
-            return result
-          }),
-        setHandsFree: (enabled) => record({ _tag: "SetHandsFree", enabled }),
+        setPresence: (presence) => record({ _tag: "SetPresence", presence }),
+        speak: (params) =>
+          Stream.unwrap(Effect.as(
+            record({ _tag: "Speak", ...params }),
+            Stream.make(new AudioChunk({ seq: 0, pcm16: new Uint8Array(24 * 200 * 2), sampleRate: 24_000, final: false }))
+          )),
         listSpeechHistory: (environment) =>
           Effect.gen(function*() {
             yield* record({ _tag: "ListSpeechHistory", environment })
@@ -440,13 +560,12 @@ export class GatewayClient extends Context.Service<GatewayClient, {
         calls: Ref.get(callsRef),
         clearCalls: Ref.set(callsRef, []),
         configs: Ref.get(configsRef),
-        setSttResults: (results) => Ref.set(sttRef, results),
-        setRespondResult: (result) => Ref.set(respondRef, result),
+        setSttResults: (results, environment = "personal") => Ref.set(sttRef, { results, environment }),
         setHistory: (environment, result) => Ref.update(historyRef, (m) => new Map(m).set(environment, result)),
-        failCalls: (reason) => Ref.set(callFailure, reason),
         failMic: (stage, reason) =>
           Ref.update(micFailures, (f) => (stage === "open" ? { ...f, open: reason } : { ...f, close: reason })),
-        holdOpenMic: (gate) => Ref.set(openMicGate, gate)
+        holdOpenMic: (gate) => Ref.set(openMicGate, gate),
+        holdAnswers: (gate) => Ref.set(answerGate, gate)
       }
     })
 
@@ -480,20 +599,25 @@ export class GatewayClient extends Context.Service<GatewayClient, {
         })
       ).pipe(Layer.provide(options.webSocketConstructor ?? Socket.layerWebSocketConstructorGlobal))
 
-      const agentEnvMap = yield* Ref.make<ReadonlyMap<AgentId, Environment>>(new Map())
+      /** Each gateway's agents as last seen, for the other gateway's `peers`. */
+      const agentsRef = yield* Ref.make<ReadonlyMap<Environment, ReadonlyMap<AgentId, Agent>>>(new Map())
       const statusRef = yield* SubscriptionRef.make<GatewayStatus>(UNCONFIGURED_STATUS)
       const configRef = yield* SubscriptionRef.make<GatewayConfig>({})
       const connPubSub = yield* PubSub.sliding<GatewayConnectionStatus>(8)
       const eventPubSub = yield* PubSub.unbounded<GatewayEvent>()
       const entriesRef = yield* Ref.make<ReadonlyArray<EnvClientEntry>>([])
-      const micRoutes = yield* Ref.make<ReadonlyMap<SessionId, EnvClientEntry>>(new Map())
-      /** Which gateway each recent mic session went to, kept after it closes (for `interrupt`). */
-      const micEnvironments = yield* Ref.make<ReadonlyMap<SessionId, Environment>>(new Map())
-      /** Hands-free as the app last set it; gateways forget it when a subscription ends. */
-      const handsFreeRef = yield* Ref.make(false)
+      const micRoutes = yield* Ref.make<ReadonlyMap<SessionId, ReadonlyArray<MicRoute>>>(new Map())
+      /** Presence as the app last set it; gateways forget it when a subscription ends. */
+      const presenceRef = yield* Ref.make<Presence | null>(null)
       const envClientId = (environment: Environment) => `${clientId}-${environment}`
-      const generationRef = yield* Ref.make(0)
+      const outcomeGrace = options.outcomeGrace ?? OUTCOME_GRACE
+      const resyncTimeout = options.resyncTimeout ?? "5 seconds"
+      /** Each environment's connection generation: updates from a replaced connection are ignored. */
+      const generationRef = yield* Ref.make<Record<Environment, number>>({ personal: 0, work: 0 })
+      /** Holds every connection of the current configuration. */
       const currentScopeRef = yield* Ref.make<Scope.Closeable | null>(null)
+      /** Each environment's own connection, inside the configuration's scope. */
+      const envScopes = new Map<Environment, Scope.Closeable>()
       const configureLock = yield* Semaphore.make(1)
 
       yield* Effect.addFinalizer(() =>
@@ -509,7 +633,7 @@ export class GatewayClient extends Context.Service<GatewayClient, {
         f: (current: EnvConnectionState) => EnvConnectionState
       ): Effect.Effect<void> =>
         Effect.gen(function*() {
-          if ((yield* Ref.get(generationRef)) !== generation) return
+          if ((yield* Ref.get(generationRef))[environment] !== generation) return
           const next = yield* SubscriptionRef.updateAndGet(statusRef, (s) =>
             environment === "personal" ? { ...s, personal: f(s.personal) } : { ...s, work: f(s.work) })
           yield* PubSub.publish(connPubSub, toConnectionStatus(next))
@@ -521,17 +645,43 @@ export class GatewayClient extends Context.Service<GatewayClient, {
       const markFailed = (generation: number, environment: Environment, reason: string) =>
         updateEnv(generation, environment, (s) => ({ _tag: "Failed", reason, attempt: attemptOf(s) + 1 }))
 
-      const indexAgents = (agents: ReadonlyArray<Agent>) =>
-        Ref.update(agentEnvMap, (prev) => {
-          const next = new Map(prev)
-          for (const agent of agents) next.set(agent.id, agent.environment)
-          return next
+      const indexEvent = (event: GatewayEvent): Effect.Effect<void> =>
+        Ref.update(agentsRef, (all) => {
+          switch (event._tag) {
+            case "AgentsSnapshot":
+              return new Map(all).set(event.environment, new Map(event.agents.map((a) => [a.id, a])))
+            case "AgentUpdated":
+            case "AgentWaiting": {
+              const agent = event.agent
+              const mine = new Map(all.get(agent.environment) ?? []).set(agent.id, agent)
+              return new Map(all).set(agent.environment, mine)
+            }
+            default:
+              return all
+          }
         })
 
-      const indexEvent = (event: GatewayEvent): Effect.Effect<void> => {
-        if (event._tag === "AgentsSnapshot") return indexAgents(event.agents)
-        if (event._tag === "AgentUpdated" || event._tag === "AgentWaiting") return indexAgents([event.agent])
-        return Effect.void
+      const logFailure = (rpc: string) => (error: unknown) =>
+        Effect.logWarning(`[gateway] ${rpc} failed: ${callReason(error)}`)
+
+      /** `SetPresence`, or `SetHandsFree` for a gateway that predates it. */
+      const pushPresence = (entry: EnvClientEntry, presence: Presence) => {
+        const id = envClientId(entry.environment)
+        return entry.client.SetPresence({ clientId: id, presence }).pipe(
+          Effect.asVoid,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.interrupt
+              : entry.client.SetHandsFree({ clientId: id, enabled: presence !== "muted" }).pipe(
+                Effect.asVoid,
+                Effect.catchCause((fallback) =>
+                  Cause.hasInterruptsOnly(fallback)
+                    ? Effect.interrupt
+                    : logFailure("SetPresence")(Cause.squash(fallback))
+                )
+              )
+          )
+        )
       }
 
       const connectEnv = (generation: number, environment: Environment, url: string, scope: Scope.Scope) =>
@@ -558,24 +708,18 @@ export class GatewayClient extends Context.Service<GatewayClient, {
             Effect.provide(context),
             Scope.provide(scope)
           )
+          const entry: EnvClientEntry = { environment, client }
 
           // Resubscribe whenever the event stream ends or fails (the socket
           // reconnects underneath), backing off while it keeps failing.
           const subscribeOnce = Effect.gen(function*() {
             const exit = yield* client.SubscribeEvents({ clientId: envClientId(environment) }).pipe(
               Stream.tap(indexEvent),
-              // Each (re)subscription starts with a snapshot: tell this gateway hands-free is still on.
+              // Each (re)subscription starts with a snapshot: tell this gateway the presence again.
               Stream.tap((event) =>
                 event._tag === "AgentsSnapshot"
-                  ? Effect.flatMap(Ref.get(handsFreeRef), (on) =>
-                    on
-                      ? Effect.forkIn(
-                        client.SetHandsFree({ clientId: envClientId(environment), enabled: true }).pipe(
-                          Effect.catch((error) => Effect.logWarning(`[gateway] SetHandsFree failed: ${callReason(error)}`))
-                        ),
-                        scope
-                      )
-                      : Effect.void)
+                  ? Effect.flatMap(Ref.get(presenceRef), (presence) =>
+                    presence === null ? Effect.void : Effect.forkIn(pushPresence(entry, presence), scope))
                   : Effect.void
               ),
               Stream.runForEach((event) => PubSub.publish(eventPubSub, event)),
@@ -595,19 +739,49 @@ export class GatewayClient extends Context.Service<GatewayClient, {
             Effect.forever,
             Effect.forkIn(scope)
           )
-          return { environment, client } satisfies EnvClientEntry
+          return entry
         })
+
+      const bumpGeneration = (environment: Environment) =>
+        Ref.modify(generationRef, (g): [number, Record<Environment, number>] => {
+          const next = g[environment] + 1
+          return [next, { ...g, [environment]: next }]
+        })
+
+      /** Sets one environment's state as the current connection's (no generation check). */
+      const setEnv = (environment: Environment, state: EnvConnectionState) =>
+        SubscriptionRef.updateAndGet(statusRef, (s) => ({ ...s, [environment]: state })).pipe(
+          Effect.flatMap((next) => PubSub.publish(connPubSub, toConnectionStatus(next))),
+          Effect.asVoid
+        )
+
+      /** Connects one environment in its own scope under `parent`; `null` when that failed at once. */
+      const startEnv = (parent: Scope.Scope, environment: Environment, url: string) =>
+        Effect.gen(function*() {
+          const generation = yield* bumpGeneration(environment)
+          const scope = yield* Scope.fork(parent)
+          envScopes.set(environment, scope)
+          const exit = yield* Effect.exit(connectEnv(generation, environment, url, scope))
+          if (Exit.isSuccess(exit)) return exit.value
+          yield* markFailed(generation, environment, describeGatewayError(Cause.squash(exit.cause)))
+          return null
+        })
+
+      /** Entries in the primary's order: Personal first. */
+      const byEnvironment = (entries: ReadonlyArray<EnvClientEntry>) =>
+        ENVIRONMENTS.flatMap((env) => entries.filter((e) => e.environment === env))
 
       const configure = (config: GatewayConfig): Effect.Effect<void> =>
         configureLock.withPermits(1)(
           Effect.gen(function*() {
-            const generation = yield* Ref.updateAndGet(generationRef, (n) => n + 1)
+            for (const environment of ENVIRONMENTS) yield* bumpGeneration(environment)
             const previous = yield* Ref.getAndSet(currentScopeRef, null)
             yield* Ref.set(entriesRef, [])
             yield* Ref.set(micRoutes, new Map())
             closeReasons.clear()
+            envScopes.clear()
             if (previous !== null) yield* Scope.close(previous, Exit.void)
-            yield* Ref.set(agentEnvMap, new Map())
+            yield* Ref.set(agentsRef, new Map())
 
             const urls: Record<Environment, string | null> = {
               personal: config.personalUrl || null,
@@ -626,45 +800,44 @@ export class GatewayClient extends Context.Service<GatewayClient, {
             for (const environment of ENVIRONMENTS) {
               const url = urls[environment]
               if (url === null) continue
-              const exit = yield* Effect.exit(connectEnv(generation, environment, url, scope))
-              if (Exit.isSuccess(exit)) {
-                entries.push(exit.value)
-              } else {
-                yield* markFailed(generation, environment, describeGatewayError(Cause.squash(exit.cause)))
-              }
+              const entry = yield* startEnv(scope, environment, url)
+              if (entry !== null) entries.push(entry)
             }
             yield* Ref.set(entriesRef, entries)
             yield* SubscriptionRef.set(configRef, { personalUrl: urls.personal, workUrl: urls.work })
           })
         )
 
-      /** Entries whose socket is open, so a call never waits on a dead gateway. */
+      /**
+       * Replaces one environment's connection with a fresh one; the other environment's
+       * connection, and everything on it, goes on untouched.
+       */
+      const reconnectEnv = (environment: Environment): Effect.Effect<void> =>
+        configureLock.withPermits(1)(
+          Effect.gen(function*() {
+            const parent = yield* Ref.get(currentScopeRef)
+            const config = yield* SubscriptionRef.get(configRef)
+            const url = environment === "personal" ? config.personalUrl : config.workUrl
+            if (parent === null || !url) return
+            // The old connection's hooks report nothing from here on.
+            yield* bumpGeneration(environment)
+            yield* Ref.update(entriesRef, (entries) => entries.filter((e) => e.environment !== environment))
+            const previous = envScopes.get(environment)
+            envScopes.delete(environment)
+            closeReasons.delete(url)
+            if (previous !== undefined) yield* Scope.close(previous, Exit.void)
+            yield* setEnv(environment, { _tag: "Connecting", attempt: 0 })
+            const entry = yield* startEnv(parent, environment, url)
+            if (entry !== null) yield* Ref.update(entriesRef, (entries) => byEnvironment([...entries, entry]))
+          })
+        )
+
+      /** Entries whose socket is open (Personal first), so a call never waits on a dead gateway. */
       const connectedEntries = Effect.gen(function*() {
         const entries = yield* Ref.get(entriesRef)
         const status = yield* SubscriptionRef.get(statusRef)
         return entries.filter((e) => status[e.environment]._tag === "Connected")
       })
-
-      /**
-       * The gateway a call about `agentId` goes to: the agent's own, or the
-       * first connected one for no agent (or one not seen yet). A string says
-       * why there is none. An agent's call never goes to the other gateway,
-       * which doesn't know it.
-       */
-      const resolveEntry = (agentId: AgentId | null): Effect.Effect<EnvClientEntry | string> =>
-        Effect.gen(function*() {
-          const entries = yield* connectedEntries
-          if (agentId !== null) {
-            const env = (yield* Ref.get(agentEnvMap)).get(agentId)
-            if (env !== undefined) {
-              return entries.find((e) => e.environment === env) ?? offlineReason(env)
-            }
-          }
-          return entries[0] ?? "No gateway connected"
-        })
-
-      const logFailure = (rpc: string) => (error: unknown) =>
-        Effect.logWarning(`[gateway] ${rpc} failed: ${callReason(error)}`)
 
       const onEach = (rpc: string, f: (entry: EnvClientEntry) => Effect.Effect<unknown, unknown>) =>
         connectedEntries.pipe(
@@ -676,139 +849,103 @@ export class GatewayClient extends Context.Service<GatewayClient, {
           )
         )
 
-      const onOne = (
-        rpc: string,
-        agentId: AgentId | null,
-        f: (entry: EnvClientEntry) => Effect.Effect<unknown, unknown>
-      ) =>
-        resolveEntry(agentId).pipe(
-          Effect.flatMap((entry) =>
-            Predicate.isString(entry)
-              ? Effect.logWarning(`[gateway] ${rpc} skipped: ${entry}`)
-              : f(entry).pipe(Effect.catch(logFailure(rpc)), Effect.asVoid)
-          )
-        )
-
-      /** Like `onOne`, but the caller learns of a failure (no gateway, or the call failed). */
-      const onOneOrFail = (
-        rpc: string,
-        agentId: AgentId | null,
-        f: (entry: EnvClientEntry) => Effect.Effect<unknown, unknown>
-      ): Effect.Effect<void, GatewayCallError> =>
-        resolveEntry(agentId).pipe(
-          Effect.flatMap((entry) =>
-            Predicate.isString(entry)
-              ? Effect.fail(new GatewayCallError({ rpc, reason: entry }))
-              : f(entry).pipe(
-                Effect.asVoid,
-                Effect.catchCause((cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? Effect.interrupt
-                    : Effect.fail(new GatewayCallError({ rpc, reason: callReason(Cause.squash(cause)) }))
-                ),
-                Effect.tapError(logFailure(rpc))
-              )
-          )
-        )
-
-      const micEntry = (sessionId: SessionId) =>
-        Effect.map(Ref.get(micRoutes), (routes) => routes.get(sessionId))
+      const routesOf = (sessionId: SessionId) =>
+        Effect.map(Ref.get(micRoutes), (routes) => routes.get(sessionId) ?? [])
 
       const service: GatewayShape = {
         configure,
         config: SubscriptionRef.changes(configRef),
         status: SubscriptionRef.changes(statusRef),
         currentStatus: SubscriptionRef.get(statusRef),
-        listAgents: connectedEntries.pipe(
-          Effect.flatMap((entries) =>
-            Effect.forEach(
-              entries,
-              (entry) =>
-                entry.client.ListAgents(void 0).pipe(
-                  Effect.tap(indexAgents),
-                  Effect.catch(() => Effect.succeed<ReadonlyArray<Agent>>([]))
-                ),
-              { concurrency: "unbounded" }
-            )
-          ),
-          Effect.map((lists) => lists.flat())
-        ),
         events: Stream.fromPubSub(eventPubSub),
         connections: Stream.fromPubSub(connPubSub),
-        openMic: ({ focusAgentId, handsFree, sessionId }) =>
+        openMic: ({ attention, sessionId }) =>
           Effect.gen(function*() {
-            const entry = yield* resolveEntry(focusAgentId)
-            if (Predicate.isString(entry)) {
-              return yield* new GatewayCallError({ rpc: "OpenMic", reason: entry })
+            const entries = yield* connectedEntries
+            if (entries.length === 0) {
+              return yield* new GatewayCallError({ rpc: "OpenMic", reason: "No gateway connected" })
             }
-            yield* Ref.update(micRoutes, (routes) => new Map(routes).set(sessionId, entry))
-            yield* Ref.update(micEnvironments, (envs) => {
-              const next = new Map(envs).set(sessionId, entry.environment)
-              // Only the last few matter: a barge-in names the session it just opened.
-              for (const key of next.keys()) {
-                if (next.size <= MIC_ENVIRONMENT_MEMORY) break
-                next.delete(key)
-              }
-              return next
-            })
-            // `asQueue` sends the request now (not when the stream is first
-            // pulled), so the session exists on the gateway before any audio.
-            const results = yield* entry.client.OpenMic(
-              { sessionId, focusAgentId, handsFree, clientId: envClientId(entry.environment) },
-              { asQueue: true }
+            const primary = entries[0]!.environment
+            const agents = yield* Ref.get(agentsRef)
+            const routes: Array<MicRoute> = []
+            for (const entry of entries) {
+              const answer = yield* Deferred.make<MicResult>()
+              const calls = yield* Queue.unbounded<Effect.Effect<void>>()
+              yield* Queue.take(calls).pipe(Effect.flatten, Effect.forever, Effect.forkScoped)
+              routes.push({ entry, answer, send: (call) => Queue.offer(calls, call).pipe(Effect.asVoid) })
+              const peers = entries
+                .filter((other) => other.environment !== entry.environment)
+                .flatMap((other) => [...(agents.get(other.environment)?.values() ?? [])].map(toPeerAgent))
+              // `asQueue` sends the request now (not when the stream is first
+              // pulled), so the session exists on the gateway before any audio.
+              const results = yield* entry.client.OpenMic(
+                {
+                  sessionId,
+                  focusAgentId: null,
+                  handsFree: true,
+                  clientId: envClientId(entry.environment),
+                  attention: attention[entry.environment],
+                  primary: entry.environment === primary,
+                  peers
+                },
+                { asQueue: true }
+              )
+              yield* Stream.fromQueue(results).pipe(
+                Stream.runCollect,
+                Effect.map((collected) => micResultOf(entry.environment, Array.from(collected))),
+                Effect.catchCause((cause): Effect.Effect<MicResult> =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.interrupt
+                    : Effect.succeed(failedWith(callReason(Cause.squash(cause))))
+                ),
+                Effect.flatMap((result) => Deferred.succeed(answer, result)),
+                Effect.forkScoped
+              )
+            }
+            yield* Ref.update(micRoutes, (all) => new Map(all).set(sessionId, routes))
+            yield* Effect.addFinalizer(() =>
+              Ref.update(micRoutes, (all) => {
+                const next = new Map(all)
+                next.delete(sessionId)
+                return next
+              })
             )
-            return Stream.fromQueue(results).pipe(
-              Stream.mapError((error) => new GatewayCallError({ rpc: "OpenMic", reason: callReason(error) }))
-            )
+            return yield* collectAnswers(routes.map((r) => r.answer), outcomeGrace)
           }),
+        // Both return once the call is queued for each gateway: a gateway that stops answering
+        // holds back only its own later calls.
         pushAudio: ({ chunk, sessionId }) =>
-          micEntry(sessionId).pipe(
-            Effect.flatMap((entry) =>
-              entry === undefined
-                ? Effect.void
-                : entry.client.PushAudio({ sessionId, chunk }).pipe(Effect.catch(logFailure("PushAudio")))
+          routesOf(sessionId).pipe(
+            Effect.flatMap((routes) =>
+              Effect.forEach(
+                routes,
+                ({ entry, send }) =>
+                  send(entry.client.PushAudio({ sessionId, chunk }).pipe(Effect.catch(logFailure("PushAudio")), Effect.asVoid)),
+                { discard: true }
+              )
             )
           ),
         closeMic: ({ sessionId }) =>
-          micEntry(sessionId).pipe(
-            Effect.flatMap((entry) =>
-              entry === undefined
-                ? Effect.void
-                : entry.client.CloseMic({ sessionId }).pipe(
-                  Effect.catchCause((cause) =>
-                    Cause.hasInterruptsOnly(cause)
-                      ? Effect.interrupt
-                      : Effect.fail(new GatewayCallError({ rpc: "CloseMic", reason: callReason(Cause.squash(cause)) }))
-                  ),
-                  Effect.tapError(logFailure("CloseMic"))
-                )
-            ),
-            Effect.ensuring(Ref.update(micRoutes, (routes) => {
-              const next = new Map(routes)
-              next.delete(sessionId)
-              return next
-            }))
-          ),
-        sendSpokenText: ({ focusAgentId, text }) =>
-          onOne("SendSpokenText", focusAgentId, (entry) => entry.client.SendSpokenText({ text, focusAgentId })),
-        requestMore: (agentId) => onOneOrFail("RequestMore", agentId, (entry) => entry.client.RequestMore({ agentId })),
-        hearWaiting: (agentId) => onOneOrFail("HearWaiting", agentId, (entry) => entry.client.HearWaiting({ agentId })),
-        interrupt: ({ agentId, exceptMicSession, interruptThread }) =>
-          Effect.gen(function*() {
-            const skip = exceptMicSession === undefined
-              ? undefined
-              : (yield* Ref.get(micEnvironments)).get(exceptMicSession)
-            yield* onEach("Interrupt", (entry) =>
-              entry.environment === skip ? Effect.void : entry.client.Interrupt({ agentId, interruptThread }))
-          }),
-        respondPending: (params) =>
-          resolveEntry(params.agentId).pipe(
-            Effect.flatMap((entry) =>
-              Predicate.isString(entry)
-                ? Effect.fail(new GatewayCallError({ rpc: "RespondPending", reason: entry }))
-                : entry.client.RespondPending(params).pipe(
-                  Effect.mapError((error) => new GatewayCallError({ rpc: "RespondPending", reason: callReason(error) }))
-                )
+          routesOf(sessionId).pipe(
+            Effect.flatMap((routes) =>
+              Effect.forEach(
+                routes,
+                ({ answer, entry, send }) =>
+                  send(entry.client.CloseMic({ sessionId }).pipe(
+                    Effect.asVoid,
+                    // The gateway routes what it heard inside CloseMic: a failure there means it
+                    // will not answer, unless it already handled the words.
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.interrupt
+                        : logFailure("CloseMic")(Cause.squash(cause)).pipe(
+                          Effect.andThen(Deferred.succeed(answer, failedWith(callReason(Cause.squash(cause))))),
+                          Effect.asVoid
+                        )
+                    )
+                  )),
+                { discard: true }
+              )
             )
           ),
         listSpeechHistory: (environment, limit) =>
@@ -829,11 +966,25 @@ export class GatewayClient extends Context.Service<GatewayClient, {
               )
             )
           }),
-        setHandsFree: (enabled) =>
-          Ref.set(handsFreeRef, enabled).pipe(
-            Effect.andThen(onEach("SetHandsFree", (entry) =>
-              entry.client.SetHandsFree({ clientId: envClientId(entry.environment), enabled })))
+        setPresence: (presence) =>
+          Ref.set(presenceRef, presence).pipe(
+            Effect.andThen(onEach("SetPresence", (entry) => pushPresence(entry, presence)))
           ),
+        speak: ({ environment, ...payload }) =>
+          Stream.unwrap(Effect.map(connectedEntries, (entries) => {
+            const entry = entries.find((e) => e.environment === environment)
+            if (entry === undefined) {
+              return Stream.fail(new GatewayCallError({ rpc: "Speak", reason: "No gateway connected" }))
+            }
+            return entry.client.Speak(payload).pipe(
+              // An older gateway answers an unknown RPC with a defect, not a typed error.
+              Stream.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Stream.fromEffect(Effect.interrupt)
+                  : Stream.fail(new GatewayCallError({ rpc: "Speak", reason: callReason(Cause.squash(cause)) }))
+              )
+            )
+          })),
         resync: Effect.gen(function*() {
           const config = yield* SubscriptionRef.get(configRef)
           const configured = ENVIRONMENTS.filter((env) => (env === "personal" ? config.personalUrl : config.workUrl))
@@ -842,34 +993,33 @@ export class GatewayClient extends Context.Service<GatewayClient, {
           const entries = yield* Ref.get(entriesRef)
           // A socket the OS froze in the background can look open: ask each gateway something.
           const answered = yield* Effect.forEach(
-            entries,
-            (entry) =>
-              status[entry.environment]._tag !== "Connected"
+            configured,
+            (environment) => {
+              const entry = entries.find((e) => e.environment === environment)
+              return entry === undefined || status[environment]._tag !== "Connected"
                 ? Effect.succeed(false)
                 : entry.client.ListAgents(void 0).pipe(
-                  Effect.timeout(RESYNC_TIMEOUT),
-                  Effect.tap((agents) =>
-                    indexAgents(agents).pipe(
-                      Effect.andThen(PubSub.publish(eventPubSub, {
-                        _tag: "AgentsSnapshot",
-                        environment: entry.environment,
-                        agents
-                      }))
-                    )
-                  ),
+                  Effect.timeout(resyncTimeout),
+                  Effect.flatMap((agents) => {
+                    const snapshot: GatewayEvent = { _tag: "AgentsSnapshot", environment, agents }
+                    return indexEvent(snapshot).pipe(Effect.andThen(PubSub.publish(eventPubSub, snapshot)))
+                  }),
                   Effect.as(true),
                   Effect.catchCause((cause) =>
                     Cause.hasInterruptsOnly(cause)
                       ? Effect.interrupt
                       : logFailure("ListAgents (resync)")(Cause.squash(cause)).pipe(Effect.as(false))
                   )
-                ),
+                )
+            },
             { concurrency: "unbounded" }
           )
-          if (answered.length === configured.length && answered.every((ok) => ok)) return
-          // Reconnect now rather than at the end of a long backoff.
-          yield* Effect.logInfo("[gateway] back in the foreground with a gateway down: reconnecting")
-          yield* configure(config)
+          const down = configured.filter((_, i) => !answered[i])
+          if (down.length === 0) return
+          // Reconnect now rather than at the end of a long backoff: only the gateways that did not
+          // answer, so speech and utterances on the other one go on.
+          yield* Effect.logInfo(`[gateway] back in the foreground with ${down.join(" and ")} down: reconnecting`)
+          yield* Effect.forEach(down, reconnectEnv, { discard: true })
         })
       }
 

@@ -1,10 +1,15 @@
 import * as Native from "@effect/ui-native/Native"
 import { AudioChunk } from "@swa/protocol"
-import { Context, Effect, Layer, PubSub, Ref, Result, Schema, Stream } from "effect"
+import { Context, type Duration, Effect, Layer, PubSub, Ref, Result, Schema, Stream } from "effect"
 import * as Base64 from "effect/encoding/Base64"
 import { callPromise, callVoid, events, NativeCallError } from "./NativeModule.ts"
 
 export interface AudioBridgeState {
+  /** Every `startCapture` call, failed ones included. */
+  /** Whether the (fake) microphone is open right now: started and not stopped since. */
+  readonly capturing: boolean
+  readonly captureAttempts: number
+  /** `startCapture` calls that succeeded. */
   readonly captureStarted: number
   readonly captureStopped: number
   readonly playbackStopped: number
@@ -33,6 +38,8 @@ export interface AudioBridgeFakeHandle {
   readonly emitPlaybackEnded: (reason?: PlaybackEndReason) => Effect.Effect<void>
   /** Makes the next `startCapture` calls fail, like a denied microphone permission. */
   readonly failCapture: (error: NativeCallError | null) => Effect.Effect<void>
+  /** Makes `startCapture` take this long to open the microphone, as native can (null: at once). */
+  readonly slowCapture: (delay: Duration.Input | null) => Effect.Effect<void>
   readonly reset: Effect.Effect<void>
 }
 
@@ -94,6 +101,8 @@ export class AudioBridge extends Context.Service<AudioBridge, {
   static readonly makeFake = (): Effect.Effect<AudioBridgeFakeHandle> =>
     Effect.gen(function*() {
       const initial: AudioBridgeState = {
+        capturing: false,
+        captureAttempts: 0,
         captureStarted: 0,
         captureStopped: 0,
         playbackStopped: 0,
@@ -101,18 +110,23 @@ export class AudioBridge extends Context.Service<AudioBridge, {
       }
       const stateRef = yield* Ref.make<AudioBridgeState>(initial)
       const failRef = yield* Ref.make<NativeCallError | null>(null)
+      const slowRef = yield* Ref.make<Duration.Input | null>(null)
       const levelPubSub = yield* PubSub.sliding<number>(16)
       const chunkPubSub = yield* PubSub.unbounded<CapturedAudio>()
       const endedPubSub = yield* PubSub.unbounded<PlaybackEndReason>()
 
       const service: Context.Service.Shape<typeof AudioBridge> = {
         startCapture: Effect.gen(function*() {
+          yield* Ref.update(stateRef, (s) => ({ ...s, captureAttempts: s.captureAttempts + 1 }))
           const failure = yield* Ref.get(failRef)
           if (failure !== null) return yield* failure
-          yield* Ref.update(stateRef, (s) => ({ ...s, captureStarted: s.captureStarted + 1 }))
+          const slow = yield* Ref.get(slowRef)
+          if (slow !== null) yield* Effect.sleep(slow)
+          yield* Ref.update(stateRef, (s) => ({ ...s, capturing: true, captureStarted: s.captureStarted + 1 }))
         }),
         stopCapture: Ref.update(stateRef, (s) => ({
           ...s,
+          capturing: false,
           captureStopped: s.captureStopped + 1
         })),
         playPcmChunk: (chunk) =>
@@ -151,6 +165,7 @@ export class AudioBridge extends Context.Service<AudioBridge, {
         emitChunk: (chunk, rms) => PubSub.publish(chunkPubSub, { chunk, rms: rms ?? null }).pipe(Effect.asVoid),
         emitPlaybackEnded: (reason = "drained") => PubSub.publish(endedPubSub, reason).pipe(Effect.asVoid),
         failCapture: (error) => Ref.set(failRef, error),
+        slowCapture: (delay) => Ref.set(slowRef, delay),
         reset: Ref.set(stateRef, initial)
       }
     })

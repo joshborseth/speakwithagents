@@ -5,9 +5,12 @@ import {
   Agent,
   AgentId,
   AgentNotFound,
+  Attention,
   AudioChunk,
   GatewayEvent,
   GatewayUnavailable,
+  PeerAgent,
+  Presence,
   SessionId,
   SpeechError,
   SttResult
@@ -27,10 +30,14 @@ export const SubscribeEvents = Rpc.make("SubscribeEvents", {
 })
 
 /**
- * Push-to-talk / hands-free audio input over Effect RPC:
- * OpenMic starts a transcription session, PushAudio streams 16kHz PCM frames,
- * CloseMic finishes capture, runs embedded Hex STT, routes through the T3 Host
- * thread (or targets focusAgentId directly), and emits spoken audio via SubscribeEvents.
+ * One spoken utterance over Effect RPC: OpenMic starts a transcription session, PushAudio
+ * streams 16kHz PCM frames, CloseMic finishes capture, runs embedded Hex STT, decides whether the
+ * words were meant for the agents (`attention`), routes them through the orchestrator (or to
+ * `focusAgentId` directly), and emits spoken audio via SubscribeEvents.
+ *
+ * The app is always listening, so it opens a session for every utterance it hears and, with two
+ * gateways, sends the same audio to both. Each gateway answers only what is its own to answer;
+ * the `SttResult` says whether it did (`handled`).
  */
 export const OpenMic = Rpc.make("OpenMic", {
   payload: {
@@ -41,7 +48,17 @@ export const OpenMic = Rpc.make("OpenMic", {
      * The `clientId` this app passed to `SubscribeEvents`. When present, `handsFree` updates
      * that client's hands-free state (as `SetHandsFree` does). Older apps omit it.
      */
-    clientId: Schema.optionalKey(Schema.String)
+    clientId: Schema.optionalKey(Schema.String),
+    /** How sure the app is that this is meant for the agents. Older apps omit it (`direct`). */
+    attention: Schema.optionalKey(Attention),
+    /**
+     * Whether this gateway answers for the orchestrator. With two gateways the app names one
+     * primary; the other only answers utterances that name one of its own agents (or follow its
+     * own speech). Older apps omit it (true).
+     */
+    primary: Schema.optionalKey(Schema.Boolean),
+    /** The agents on the app's other gateway, for status reports and to leave their names alone. */
+    peers: Schema.optionalKey(Schema.Array(PeerAgent))
   },
   success: SttResult,
   error: SpeechError,
@@ -60,6 +77,22 @@ export const SetHandsFree = Rpc.make("SetHandsFree", {
     enabled: Schema.Boolean
   },
   success: Schema.Struct({ handsFree: Schema.Boolean })
+})
+
+/**
+ * Says how present the user is on one client (the `clientId` it passed to `SubscribeEvents`):
+ * `live`, `focus` or `muted`. The gateway acts on the most present client it has: it speaks
+ * agent updates as they arrive while one is `live`, only what needs the user while the best is
+ * `focus`, and holds everything while all are `muted`. Going from held to `live` gets a short
+ * catch-up of what was held. A client's presence is dropped when its last `SubscribeEvents`
+ * stream ends. Returns the gateway-wide effective presence. Replaces `SetHandsFree`.
+ */
+export const SetPresence = Rpc.make("SetPresence", {
+  payload: {
+    clientId: Schema.String,
+    presence: Presence
+  },
+  success: Schema.Struct({ presence: Presence })
 })
 
 export const PushAudio = Rpc.make("PushAudio", {
@@ -170,5 +203,6 @@ export class GatewayRpcs extends RpcGroup.make(
   RespondPending,
   Speak,
   SetHandsFree,
+  SetPresence,
   ListSpeechHistory
 ) {}

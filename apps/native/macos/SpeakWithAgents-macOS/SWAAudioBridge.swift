@@ -42,8 +42,10 @@ import React
 ///
 /// End-to-end test: when the app is launched with `-swa.e2e.micClip` (see `SWAE2E`),
 /// `startCapture` opens no microphone and asks for no permission; it emits that 16 kHz PCM16
-/// clip as `SWAAudioChunk` events, 100 ms per chunk in real time, then nothing until
-/// `stopCapture` sends the usual `final` chunk. Everything after the event (JavaScript, the mic
+/// clip as `SWAAudioChunk` events, 100 ms per chunk in real time, with one second of silence
+/// before it (the app ignores the microphone briefly after its own unmute cue) and silent
+/// chunks after it (as a quiet microphone would send, so the app hears the utterance end)
+/// until `stopCapture` sends the usual `final` chunk. Everything after the event (JavaScript, the mic
 /// session, the gateway) runs as for the microphone. Playback is unchanged, and logs to `E2E`.
 ///
 /// Threading: all engine, session and playback state is touched only on `audioQueue`. The input
@@ -533,7 +535,10 @@ public final class SWAAudioBridge: RCTEventEmitter {
       options: [.userInitiated, .latencyCritical],
       reason: "End-to-end test microphone clip"
     )
-    emitClipChunks(clip, offset: 0, startedAt: CACurrentMediaTime(), generation: captureGeneration)
+    // One second of silence first (16 kHz, 16-bit mono), then the clip.
+    var padded = Data(count: 32_000)
+    padded.append(clip)
+    emitClipChunks(padded, offset: 0, startedAt: CACurrentMediaTime(), generation: captureGeneration)
   }
 
   /// Emits every 100 ms chunk of the clip that is due by now (catching up if the timer ran late),
@@ -551,11 +556,21 @@ public final class SWAAudioBridge: RCTEventEmitter {
     }
     guard next < clip.count else {
       SWAE2E.log("capture: mic clip done after \(captureChunkSeq) chunks; silence until stopCapture")
-      endClipActivity()
+      emitClipSilence(generation: generation)
       return
     }
     audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
       self?.emitClipChunks(clip, offset: next, startedAt: startedAt, generation: generation)
+    }
+  }
+
+  /// After the clip the room is quiet: one 100 ms chunk of zeros every 100 ms until the capture
+  /// ends. The timer activity is kept (it ends in `finishCapture`) so these stay on time too.
+  private func emitClipSilence(generation: UInt64) {
+    guard isCapturing, generation == captureGeneration else { return }
+    emitClipChunk(Data(count: 3_200))
+    audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      self?.emitClipSilence(generation: generation)
     }
   }
 

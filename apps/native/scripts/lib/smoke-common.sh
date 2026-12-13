@@ -16,8 +16,6 @@ SMOKE_NOTES=""
 SMOKE_WAIT_SECONDS="${SWA_SMOKE_WAIT_SECONDS:-15}"
 # Least share of sampled pixels that must change between the two demo screenshots.
 SMOKE_MIN_CHANGE="${SWA_SMOKE_MIN_CHANGE:-0.002}"
-# Least share of near-white pixels in the dock band of the demo screenshot.
-SMOKE_MIN_DOCK_WHITE="${SWA_SMOKE_MIN_DOCK_WHITE:-0.05}"
 # Most share of near-white pixels in the top strip of a macOS window capture.
 SMOKE_MAX_TITLEBAR_WHITE="${SWA_SMOKE_MAX_TITLEBAR_WHITE:-0.2}"
 # Log lines per category and launch copied into summary.md.
@@ -154,23 +152,6 @@ smoke_compare_screenshots() { # label png-a png-b crop-top crop-bottom
     *) smoke_record warn "$label: change between screenshots" "could not compare screenshots: $stats" ;;
   esac
   return 1
-}
-
-# Checks that the hold-to-talk button is drawn: the share of near-white pixels in a band
-# around the bottom dock (fractions of the image). The dock's glass pill is dark; the button
-# inside it is near white (#f4f4f8), so an empty pill, the defect this guards against, scores
-# about zero.
-smoke_check_dock() { # label png x0 x1 y0 y1 [warn|fail]
-  local label="$1" png="$2" x0="$3" x1="$4" y0="$5" y1="$6" severity="${7:-warn}"
-  [[ -s "$png" ]] || return 0
-  local stats status=0
-  stats="$(python3 "$SMOKE_SCRIPTS_DIR/image-stats.py" region "$png" --x0 "$x0" --x1 "$x1" --y0 "$y0" --y1 "$y1" \
-    --min-share "$SMOKE_MIN_DOCK_WHITE")" || status=$?
-  case "$status" in
-    0) smoke_record pass "$label: hold-to-talk button drawn" "$stats" ;;
-    3) smoke_record "$severity" "$label: hold-to-talk button drawn" "too few near-white pixels in the dock band: $stats" ;;
-    *) smoke_record warn "$label: hold-to-talk button drawn" "could not analyze screenshot: $stats" ;;
-  esac
 }
 
 # Fails the run when the top strip of a macOS window capture (the title bar, right of the

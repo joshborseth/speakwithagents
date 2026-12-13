@@ -12,7 +12,7 @@ import { GatewayHub } from "../src/rpc/GatewayHub.ts"
 import { pcm16ToWav, Stt } from "../src/speech/Stt.ts"
 import { Tts } from "../src/speech/Tts.ts"
 import { T3Client, type T3ThreadSummary } from "../src/t3/T3Client.ts"
-import { collectUntil, eventually, hubLayer, JournalRecorder, Recorder } from "./helpers.ts"
+import { collectUntil, eventually, hubLayer, JournalRecorder, presentAs, Recorder } from "./helpers.ts"
 
 const makeTestLayer = (transcript = "What's George up to?", recorder?: Recorder, journal?: JournalRecorder) =>
   hubLayer({ transcript, ...(recorder ? { recorder } : {}), ...(journal ? { journal } : {}) })
@@ -335,13 +335,13 @@ describe("GatewayHub stopped runs", () => {
     }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
   )
 
-  it.live("an interrupted or cancelled run only updates the agent, even hands-free", () =>
+  it.live("an interrupted or cancelled run only updates the agent, even live", () =>
     Effect.gen(function*() {
       const hub = yield* GatewayHub
       const deliveries = yield* TurnDeliveries
       const events: Array<GatewayEvent> = []
       yield* recordAll(hub, events)
-      yield* hub.setHandsFree("phone", true)
+      yield* presentAs(hub, "phone", "live")
       for (const outcome of ["interrupted", "cancelled"]) {
         yield* hub.handleMilestone({ _tag: "RunSettled", threadId: michael, runId: `run-${outcome}`, outcome })
       }
@@ -431,41 +431,6 @@ describe("GatewayHub barge-in", () => {
       yield* hub.interruptActive({ agentId: null, interruptThread: false })
       expect(started.every((id) => endedIds(events).includes(id))).toBe(true)
     }).pipe(Effect.scoped, Effect.provide(hubLayer({ tts: endlessTts })))
-  )
-})
-
-describe("GatewayHub hands-free", () => {
-  it.live("speaks agent updates while a client has hands-free on, and banners them after it turns off", () =>
-    Effect.gen(function*() {
-      const hub = yield* GatewayHub
-      const events: Array<GatewayEvent> = []
-      yield* recordAll(hub, events)
-      const george = AgentId.make("thread-george")
-
-      expect(yield* hub.setHandsFree("phone", true)).toBe(true)
-      yield* hub.handleMilestone({ _tag: "RunSettled", threadId: george, runId: "run-g-1", outcome: "completed" })
-      expect(startedIds(events)).toHaveLength(1)
-
-      expect(yield* hub.setHandsFree("phone", false)).toBe(false)
-      yield* hub.handleMilestone({ _tag: "NeedsInput", threadId: george, requestId: "req-george-1", kind: "approval" })
-      expect(startedIds(events)).toHaveLength(1)
-      const waiting = events.find((e) => e._tag === "AgentWaiting")
-      expect(waiting?._tag === "AgentWaiting" && waiting.agent.unheardSummary).toContain("George")
-    }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
-  )
-
-  it.live("a client's hands-free ends with its last event subscription", () =>
-    Effect.gen(function*() {
-      const hub = yield* GatewayHub
-      const feed = yield* Effect.forkScoped(Stream.runDrain(hub.subscribe("mac")))
-      yield* Effect.sleep("20 millis")
-      expect(yield* hub.setHandsFree("mac", true)).toBe(true)
-      yield* Fiber.interrupt(feed)
-      expect(yield* hub.setHandsFree("other", false)).toBe(false)
-      // A legacy OpenMic (no clientId) still sets hands-free, as released apps expect.
-      yield* hub.openMic({ sessionId: SessionId.make("legacy"), focusAgentId: null, handsFree: true })
-      expect(yield* hub.setHandsFree("other", false)).toBe(true)
-    }).pipe(Effect.scoped, Effect.provide(makeTestLayer()))
   )
 })
 

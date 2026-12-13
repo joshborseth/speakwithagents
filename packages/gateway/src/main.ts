@@ -2,6 +2,7 @@ import { BunHttpServer, BunRuntime, BunServices } from "@effect/platform-bun"
 import { Clock, Config, Console, DateTime, Effect, FileSystem, Layer, Path } from "effect"
 import { Command, Flag } from "effect/cli"
 import { FetchHttpClient, HttpClient, HttpRouter, UrlParams } from "effect/http"
+import { AgentBriefsLive } from "./agents/AgentBriefs.ts"
 import { PersonaRegistryLive } from "./agents/PersonaRegistry.ts"
 import { ensureGatewayToken, GatewayAuthMiddleware, pairingUrl } from "./auth/GatewayToken.ts"
 import {
@@ -110,7 +111,9 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
   }
   const sttLayer = useHex
     ? HexSttLive({ hexBin: settings.hexBin, model: settings.hexModel, language: settings.hexLanguage })
-    : FakeSttLive()
+    // Without Hex, every recording "says" a question to the orchestrator, so the demo and the
+    // app end-to-end test exercise an addressed, always-listening utterance.
+    : FakeSttLive(() => `${settings.orchestratorName}, how is everyone doing?`)
   const ttsLayer = useKokoro
     ? KokoroTtsLive({
       pythonBin: settings.kokoroPython,
@@ -132,9 +135,11 @@ const gatewayLayer = Effect.fn("gatewayLayer")(function*(settings: GatewaySettin
         demoMode: settings.demoMode,
         hostWorkspace: settings.hostWorkspace,
         hostModel: settings.hostModel,
-        hostTimeoutMs: settings.hostTimeoutMs
+        hostTimeoutMs: settings.hostTimeoutMs,
+        orchestratorName: settings.orchestratorName
       })
     ),
+    Layer.provideMerge(AgentBriefsLive),
     Layer.provideMerge(PersonaRegistryLive),
     Layer.provideMerge(t3Layer),
     Layer.provideMerge(sttLayer),

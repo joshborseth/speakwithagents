@@ -1,9 +1,15 @@
 import { describe, expect, it } from "@effect/vitest"
-import { type Agent, AgentId, GatewayEvent, SessionId } from "@swa/protocol"
-import { Effect, Exit, Layer, Option, Schema, Scope, Stream } from "effect"
+import { type Agent, AudioChunk, GatewayEvent, SessionId, SttResult } from "@swa/protocol"
+import { Effect, Layer, Option, Schema, Stream } from "effect"
 import { Socket } from "effect/socket"
 import { DEMO_AGENTS } from "../src/machine/VoiceMachine.ts"
-import { type EnvConnectionState, GatewayClient, type GatewayStatus } from "../src/services/GatewayClient.ts"
+import {
+  combineMicResults,
+  type EnvConnectionState,
+  GatewayClient,
+  type GatewayStatus,
+  micResultOf
+} from "../src/services/GatewayClient.ts"
 
 const PERSONAL = "wss://personal-gateway.example/rpc?token=personal-secret-1234"
 const WORK = "wss://work-gateway.example/rpc?token=work-secret-5678"
@@ -173,48 +179,81 @@ describe("GatewayClient (live, fake WebSocket)", () => {
 })
 
 const encodeEvent = Schema.encodeSync(GatewayEvent)
-const GEORGE = AgentId.make("agent-george")
+const encodeChunk = Schema.encodeSync(Schema.toCodecJson(AudioChunk))
 const workAgents: ReadonlyArray<Agent> = DEMO_AGENTS.filter((a) => a.environment === "work")
 const personalAgents: ReadonlyArray<Agent> = DEMO_AGENTS.filter((a) => a.environment === "personal")
 
+/** What a gateway answers a closed utterance with: transcription results, or a routing failure. */
+type MicAnswer = ReadonlyArray<Record<string, unknown>> | { readonly fail: string }
+
 /** A gateway pair that answers the RPCs the app sends. */
-const rpcServer = (options: { readonly closeMicDefect?: string } = {}) => {
+const rpcServer = (options: {
+  /** Each gateway's answer to `CloseMic` (default: nothing heard). */
+  readonly answers?: Partial<Record<"personal" | "work", MicAnswer>>
+  /** Gateways from before `SetPresence`: they reject it as an unknown request. */
+  readonly withoutPresence?: boolean
+  /** Gateways from before `Speak` streamed (they die on it). */
+  readonly withoutSpeak?: boolean
+  /** Gateways whose socket stays open (pings answered) but who answer no request. */
+  readonly stalled?: ReadonlyArray<"personal" | "work">
+} = {}) => {
   const server = new FakeServer()
   server.accept = true
+  /** Changeable while the test runs. */
+  const stalled = new Set(options.stalled ?? [])
+  /** Each socket's open `OpenMic` stream request ids, by session. */
+  const openMics = new Map<FakeSocket, Map<string, string>>()
   server.rpc = (socket, message) => {
     if (message._tag === "Ping") return socket.deliver({ _tag: "Pong" })
     if (message._tag !== "Request") return
+    const environment = socket.url === WORK ? "work" : "personal"
+    if (stalled.has(environment) && message.tag !== "SubscribeEvents") return
     const exit = (value: unknown) =>
       socket.deliver({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value } })
+    const die = (requestId: string, defect: string) =>
+      socket.deliver({ _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{ _tag: "Die", defect }] } })
     switch (message.tag) {
-      case "SubscribeEvents": {
-        const environment = socket.url === WORK ? "work" : "personal"
-        const agents = environment === "work" ? workAgents : personalAgents
+      case "SubscribeEvents":
         return socket.deliver({
           _tag: "Chunk",
           requestId: message.id,
-          values: [encodeEvent({ _tag: "AgentsSnapshot", environment, agents })]
+          values: [
+            encodeEvent({ _tag: "AgentsSnapshot", environment, agents: environment === "work" ? workAgents : personalAgents })
+          ]
         })
+      case "OpenMic": {
+        // A stream that stays open until CloseMic.
+        const mine = openMics.get(socket) ?? new Map<string, string>()
+        mine.set(message.payload.sessionId, message.id)
+        return void openMics.set(socket, mine)
       }
-      case "OpenMic":
-        return // a stream that stays open until CloseMic
-      case "CloseMic":
-        return options.closeMicDefect === undefined
-          ? exit(null)
-          : socket.deliver({
-            _tag: "Exit",
-            requestId: message.id,
-            exit: { _tag: "Failure", cause: [{ _tag: "Die", defect: options.closeMicDefect }] }
-          })
-      case "Interrupt":
-        return exit({ interrupted: true, receipt: null })
-      case "RequestMore":
-      case "HearWaiting":
-        return exit({ accepted: true })
+      case "CloseMic": {
+        const answer = options.answers?.[environment] ?? [{ text: "", partial: false, durationMs: 0 }]
+        const streamId = openMics.get(socket)?.get(message.payload.sessionId)
+        if ("fail" in answer) return die(message.id, answer.fail)
+        if (streamId !== undefined) {
+          socket.deliver({ _tag: "Chunk", requestId: streamId, values: answer })
+          socket.deliver({ _tag: "Exit", requestId: streamId, exit: { _tag: "Success", value: null } })
+        }
+        return exit(null)
+      }
+      case "SetPresence":
+        return options.withoutPresence === true
+          ? die(message.id, "Unknown request tag: SetPresence")
+          : exit({ presence: message.payload.presence })
       case "SetHandsFree":
         return exit({ handsFree: message.payload.enabled })
+      case "PushAudio":
+        return exit(null)
       case "ListAgents":
         return exit([])
+      case "Speak": {
+        if (options.withoutSpeak === true) return die(message.id, "Unknown request tag: Speak")
+        const chunk = (seq: number) =>
+          encodeChunk(new AudioChunk({ seq, pcm16: new Uint8Array(480), sampleRate: 24_000, final: false }))
+        socket.deliver({ _tag: "Chunk", requestId: message.id, values: [chunk(0), chunk(1)] })
+        return socket.deliver({ _tag: "Exit", requestId: message.id, exit: { _tag: "Success", value: null } })
+      }
     }
   }
   return server
@@ -225,6 +264,8 @@ const makeClient = (server: FakeServer) =>
     retryBase: "20 millis",
     retryMax: "60 millis",
     openTimeout: "1 second",
+    outcomeGrace: "300 millis",
+    resyncTimeout: "300 millis",
     webSocketConstructor: Layer.succeed(Socket.WebSocketConstructor, (url) => new FakeSocket(url, server))
   })
 
@@ -242,72 +283,221 @@ const connectBoth = (client: GatewayClient["Service"], server: FakeServer) =>
   Effect.gen(function*() {
     yield* client.configure({ personalUrl: PERSONAL, workUrl: WORK })
     yield* awaitStatus(client, "both connected", (s) => is("Connected")(s.personal) && is("Connected")(s.work))
-    // The snapshots index each agent's gateway.
     yield* eventually("both subscribed", () =>
       server.open(PERSONAL)[0]?.requests("SubscribeEvents").length === 1 &&
       server.open(WORK)[0]?.requests("SubscribeEvents").length === 1)
+    // Let the snapshots arrive (they carry each gateway's agents, the other's peers).
     yield* Effect.sleep("30 millis")
   })
 
+/** Sends one utterance through the client and returns its outcome. */
+const utterance = (client: GatewayClient["Service"], id: string) =>
+  Effect.gen(function*() {
+    const sessionId = SessionId.make(id)
+    const mic = yield* client.openMic({ sessionId, attention: { personal: "ambient", work: "followUp" } })
+    yield* client.pushAudio({ sessionId, chunk: new AudioChunk({ seq: 0, pcm16: new Uint8Array(640), sampleRate: 16_000, final: false }) })
+    yield* client.closeMic({ sessionId })
+    return yield* mic.outcome.pipe(Effect.timeout("2 seconds"))
+  }).pipe(Effect.scoped)
+
+const heardBy = (text: string) => [{ text, partial: false, durationMs: 5 }]
+const leftAlone = [{ text: "", partial: false, durationMs: 5, handled: false, ignoredReason: "not_addressed" }]
+
 describe("GatewayClient (live, RPC over a fake WebSocket)", () => {
-  it.live("a barge-in's Interrupt skips the gateway holding the new mic session", () =>
+  it.live("sends every utterance to every gateway with its attention, the primary, and the other's agents as peers", () =>
     Effect.gen(function*() {
-      const server = rpcServer()
+      const server = rpcServer({ answers: { work: heardBy("George, rebase onto main"), personal: leftAlone } })
       const client = yield* makeClient(server)
       yield* connectBoth(client, server)
-      const scope = yield* Scope.make()
-      const sessionId = SessionId.make("sess-barge")
-      // Focused on George: the session goes to the work gateway.
-      yield* client.openMic({ sessionId, focusAgentId: GEORGE, handsFree: true }).pipe(Scope.provide(scope))
-      yield* eventually("OpenMic on work", () => server.open(WORK)[0]!.requests("OpenMic").length === 1)
+      const outcome = yield* utterance(client, "sess-1")
+      expect(outcome).toEqual({ _tag: "Heard", environment: "work", text: "George, rebase onto main" })
 
-      yield* client.interrupt({ agentId: GEORGE, interruptThread: false, exceptMicSession: sessionId })
-      // Work got OpenMic (its own barge-in) and no Interrupt, which would mark the session's reply stale.
-      expect(server.open(WORK)[0]!.requests("Interrupt")).toHaveLength(0)
-      expect(server.open(PERSONAL)[0]!.requests("Interrupt")).toHaveLength(1)
-      expect(server.open(PERSONAL)[0]!.requests("OpenMic")).toHaveLength(0)
-
-      // Without a session to spare, every gateway is told.
-      yield* client.interrupt({ agentId: GEORGE, interruptThread: false })
-      expect(server.open(WORK)[0]!.requests("Interrupt")).toHaveLength(1)
-      yield* Scope.close(scope, Exit.void)
+      const personal = server.open(PERSONAL)[0]!.requests("OpenMic")[0].payload
+      const work = server.open(WORK)[0]!.requests("OpenMic")[0].payload
+      expect(personal).toMatchObject({ sessionId: "sess-1", handsFree: true, attention: "ambient", primary: true })
+      expect(work).toMatchObject({ sessionId: "sess-1", handsFree: true, attention: "followUp", primary: false })
+      expect(personal.clientId).toMatch(/-personal$/)
+      expect(work.clientId).toMatch(/-work$/)
+      // Each gateway hears about the other's agents, never its own.
+      expect(personal.peers.map((p: any) => p.name).sort()).toEqual(workAgents.map((a) => a.persona.name).sort())
+      expect(work.peers.map((p: any) => p.name).sort()).toEqual(personalAgents.map((a) => a.persona.name).sort())
+      expect(personal.peers.find((p: any) => p.name === "George")).toMatchObject({
+        environment: "work",
+        status: "waiting",
+        pendingSummary: workAgents.find((a) => a.persona.name === "George")!.pending!.summary,
+        task: "refactor the auth sessions"
+      })
+      // The audio and the close went to both.
+      for (const url of [PERSONAL, WORK]) {
+        expect(server.open(url)[0]!.requests("PushAudio")).toHaveLength(1)
+        expect(server.open(url)[0]!.requests("CloseMic")).toHaveLength(1)
+      }
     }).pipe(Effect.scoped))
 
-  it.live("a call for an agent whose gateway is down fails instead of going to the other gateway", () =>
+  it.live("Ignored when every gateway left it alone, NothingHeard when nobody heard words", () =>
     Effect.gen(function*() {
-      const server = rpcServer()
+      const ignored = rpcServer({ answers: { personal: leftAlone, work: leftAlone } })
+      const a = yield* makeClient(ignored)
+      yield* connectBoth(a, ignored)
+      expect(yield* utterance(a, "sess-a")).toEqual({ _tag: "Ignored" })
+
+      const silent = rpcServer()
+      const b = yield* makeClient(silent)
+      yield* connectBoth(b, silent)
+      expect(yield* utterance(b, "sess-b")).toEqual({ _tag: "NothingHeard", reason: null })
+    }).pipe(Effect.scoped))
+
+  it.live("one gateway failing doesn't break the other; Failed only when every gateway failed", () =>
+    Effect.gen(function*() {
+      const oneDown = rpcServer({
+        answers: { personal: { fail: "routing failed: the host thread is busy" }, work: heardBy("Michael, status") }
+      })
+      const a = yield* makeClient(oneDown)
+      yield* connectBoth(a, oneDown)
+      expect(yield* utterance(a, "sess-a")).toEqual({ _tag: "Heard", environment: "work", text: "Michael, status" })
+
+      const bothDown = rpcServer({ answers: { personal: { fail: "routing failed" }, work: { fail: "routing failed" } } })
+      const b = yield* makeClient(bothDown)
+      yield* connectBoth(b, bothDown)
+      const failed = yield* utterance(b, "sess-b")
+      expect(failed._tag).toBe("Failed")
+      expect(failed._tag === "Failed" && failed.reason).toContain("routing failed")
+    }).pipe(Effect.scoped))
+
+  it.live("a gateway that is down is left out; with none connected, openMic fails", () =>
+    Effect.gen(function*() {
+      const server = rpcServer({ answers: { personal: heardBy("Nova, status") } })
       const client = yield* makeClient(server)
       yield* connectBoth(client, server)
-      // Work drops and can't come back.
       server.accept = false
       server.open(WORK)[0]!.drop()
       yield* awaitStatus(client, "work down", (s) => is("Failed")(s.work) && is("Connected")(s.personal))
+      expect(yield* utterance(client, "sess-1")).toEqual({ _tag: "Heard", environment: "personal", text: "Nova, status" })
+      expect(server.open(PERSONAL)[0]!.requests("OpenMic")[0].payload.primary).toBe(true)
 
-      const more = yield* Effect.flip(client.requestMore(GEORGE))
-      expect(more.reason).toBe("The Work gateway is offline")
-      const opened = yield* Effect.flip(
-        client.openMic({ sessionId: SessionId.make("sess-x"), focusAgentId: GEORGE, handsFree: false }).pipe(Effect.scoped)
+      yield* client.configure({})
+      const error = yield* Effect.flip(
+        client.openMic({ sessionId: SessionId.make("sess-2"), attention: { personal: "ambient", work: "ambient" } }).pipe(
+          Effect.scoped
+        )
       )
-      expect(opened.reason).toBe("The Work gateway is offline")
-      // Nothing about George went to the personal gateway, which doesn't know him.
-      const personal = server.open(PERSONAL)[0]!
-      expect(personal.requests("RequestMore")).toHaveLength(0)
-      expect(personal.requests("OpenMic")).toHaveLength(0)
-      // A call that names no agent still goes to a connected gateway.
-      yield* client.requestMore(null)
-      expect(personal.requests("RequestMore")).toHaveLength(1)
+      expect(error.reason).toBe("No gateway connected")
     }).pipe(Effect.scoped))
 
-  it.live("a routing failure inside CloseMic reaches the caller", () =>
+  it.live("a gateway that stops answering holds back neither the other's audio nor the outcome", () =>
     Effect.gen(function*() {
-      const server = rpcServer({ closeMicDefect: "routing failed: the host thread is busy" })
+      const server = rpcServer({ answers: { work: leftAlone }, stalled: ["personal"] })
       const client = yield* makeClient(server)
-      yield* client.configure({ personalUrl: PERSONAL })
-      yield* awaitStatus(client, "personal connected", (s) => is("Connected")(s.personal))
-      const sessionId = SessionId.make("sess-route")
-      yield* client.openMic({ sessionId, focusAgentId: null, handsFree: false }).pipe(Effect.scoped)
-      const error = yield* Effect.flip(client.closeMic({ sessionId }))
-      expect(error.rpc).toBe("CloseMic")
-      expect(error.reason).toContain("routing failed")
+      yield* connectBoth(client, server)
+      // Personal still looks connected, but answers nothing: Work gets the audio and the close
+      // at once, and the outcome comes a short grace after Work's answer.
+      const outcome = yield* utterance(client, "sess-1")
+      expect(outcome).toEqual({ _tag: "Ignored" })
+      expect(server.open(WORK)[0]!.requests("PushAudio")).toHaveLength(1)
+      expect(server.open(WORK)[0]!.requests("CloseMic")).toHaveLength(1)
     }).pipe(Effect.scoped))
+
+  it.live("back in the foreground, only the gateway that doesn't answer reconnects", () =>
+    Effect.gen(function*() {
+      const server = rpcServer({ stalled: ["work"] })
+      const client = yield* makeClient(server)
+      yield* connectBoth(client, server)
+      const personal = server.open(PERSONAL)[0]!
+      const work = server.open(WORK)[0]!
+      yield* client.resync
+      yield* eventually("work reconnected", () => server.open(WORK)[0] !== undefined && server.open(WORK)[0] !== work)
+      expect(work.closedByClient).toBe(true)
+      // Personal answered: its connection, and whatever it carries, goes on.
+      expect(personal.closedByClient).toBe(false)
+      expect(server.open(PERSONAL)).toEqual([personal])
+      yield* awaitStatus(client, "both connected again", (s) => is("Connected")(s.personal) && is("Connected")(s.work))
+    }).pipe(Effect.scoped))
+
+  it.live("pushes presence to every gateway and again whenever one resubscribes", () =>
+    Effect.gen(function*() {
+      const server = rpcServer()
+      const client = yield* makeClient(server)
+      yield* connectBoth(client, server)
+      yield* client.setPresence("muted")
+      yield* eventually("presence on both", () =>
+        server.open(PERSONAL)[0]!.requests("SetPresence").length === 1 &&
+        server.open(WORK)[0]!.requests("SetPresence").length === 1)
+      expect(server.open(WORK)[0]!.requests("SetPresence")[0].payload).toMatchObject({ presence: "muted" })
+      expect(server.open(WORK)[0]!.requests("SetPresence")[0].payload.clientId).toMatch(/-work$/)
+
+      // The connection drops and comes back: the new subscription hears the presence again.
+      const before = server.open(PERSONAL)[0]!
+      before.drop()
+      yield* eventually("personal back with presence", () => {
+        const now = server.open(PERSONAL)[0]
+        return now !== undefined && now !== before && now.requests("SetPresence").length === 1
+      })
+      expect(server.open(PERSONAL)[0]!.requests("SetPresence")[0].payload.presence).toBe("muted")
+      expect(server.open(PERSONAL)[0]!.requests("SetHandsFree")).toHaveLength(0)
+    }).pipe(Effect.scoped))
+
+  it.live("speak asks one gateway to say a line and streams its audio back", () =>
+    Effect.gen(function*() {
+      const server = rpcServer()
+      const client = yield* makeClient(server)
+      yield* connectBoth(client, server)
+      const line = { voice: "af_nova", lang: "en-us", text: "I can't hear you." } as const
+      const chunks = yield* client.speak({ environment: "work", ...line }).pipe(Stream.runCollect)
+      expect(Array.from(chunks).map((c) => [c.seq, c.sampleRate, c.pcm16.byteLength])).toEqual([
+        [0, 24_000, 480],
+        [1, 24_000, 480]
+      ])
+      expect(server.open(WORK)[0]!.requests("Speak").map((r) => r.payload)).toEqual([line])
+      expect(server.open(PERSONAL)[0]!.requests("Speak")).toHaveLength(0)
+
+      // Not connected, or a gateway that can't: a typed failure, never a defect.
+      yield* client.configure({ personalUrl: PERSONAL })
+      const missing = yield* Effect.flip(client.speak({ environment: "work", ...line }).pipe(Stream.runDrain))
+      expect(missing.reason).toBe("No gateway connected")
+
+      const old = rpcServer({ withoutSpeak: true })
+      const oldClient = yield* makeClient(old)
+      yield* connectBoth(oldClient, old)
+      const refused = yield* Effect.flip(oldClient.speak({ environment: "personal", ...line }).pipe(Stream.runDrain))
+      expect(refused.rpc).toBe("Speak")
+      expect(refused.reason).toContain("Unknown request tag")
+    }).pipe(Effect.scoped))
+
+  it.live("falls back to SetHandsFree on a gateway without SetPresence", () =>
+    Effect.gen(function*() {
+      const server = rpcServer({ withoutPresence: true })
+      const client = yield* makeClient(server)
+      yield* connectBoth(client, server)
+      yield* client.setPresence("muted")
+      yield* client.setPresence("live")
+      yield* eventually("hands-free fallback", () => server.open(PERSONAL)[0]!.requests("SetHandsFree").length === 2)
+      expect(server.open(PERSONAL)[0]!.requests("SetHandsFree").map((r) => r.payload.enabled)).toEqual([false, true])
+    }).pipe(Effect.scoped))
+})
+
+describe("mic results", () => {
+  it("a gateway's answer: handled words, words left alone, or nothing", () => {
+    expect(micResultOf("work", [new SttResult({ text: "George, stop", partial: false, durationMs: 1 })])).toEqual({
+      _tag: "Heard",
+      environment: "work",
+      text: "George, stop"
+    })
+    expect(micResultOf("work", [new SttResult({ text: "", partial: false, durationMs: 1, handled: false })])).toEqual({
+      _tag: "Ignored"
+    })
+    expect(micResultOf("work", [])).toEqual({ _tag: "NothingHeard", reason: null })
+  })
+
+  it("combines answers: failures count only when every gateway failed", () => {
+    expect(combineMicResults([{ _tag: "Failed", reason: "down" }, { _tag: "Ignored" }])).toEqual({ _tag: "Ignored" })
+    expect(combineMicResults([{ _tag: "Failed", reason: "down" }, { _tag: "NothingHeard", reason: null }])).toEqual({
+      _tag: "NothingHeard",
+      reason: null
+    })
+    expect(combineMicResults([{ _tag: "Ignored" }, { _tag: "NothingHeard", reason: null }])).toEqual({ _tag: "Ignored" })
+    expect(combineMicResults([{ _tag: "Failed", reason: "a" }, { _tag: "Failed", reason: "b" }])).toEqual({
+      _tag: "Failed",
+      reason: "a"
+    })
+  })
 })

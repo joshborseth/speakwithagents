@@ -12,17 +12,44 @@ export type Environment = typeof Environment.Type
 export const AgentStatus = Schema.Literals(["idle", "working", "waiting", "done", "error"])
 export type AgentStatus = typeof AgentStatus.Type
 
+/**
+ * What the app is doing, as one word. The app is always listening unless it is `Muted` or
+ * `Offline`; there is no push-to-talk.
+ * - `Listening`: the mic is live and nobody is speaking.
+ * - `Hearing`: the user is speaking (an utterance is being captured).
+ * - `Thinking`: an utterance was accepted and its reply has not started.
+ * - `HostSpeaking` / `AgentSpeaking`: the orchestrator or an agent is speaking.
+ * - `Muted`: the user put the app on standby; the mic is closed and nothing is spoken.
+ */
 export const VoicePhase = Schema.Literals([
-  "Idle",
+  "Offline",
+  "Muted",
   "Listening",
+  "Hearing",
   "Thinking",
   "HostSpeaking",
-  "AgentSpeaking",
-  "Waiting",
-  "HandsFree",
-  "Offline"
+  "AgentSpeaking"
 ])
 export type VoicePhase = typeof VoicePhase.Type
+
+/**
+ * How present the user is, per client. The gateway acts on the most present client it has.
+ * - `live`: listening; agent updates are spoken as they arrive.
+ * - `focus`: listening; only agents that need the user speak up, the rest waits for "catch me up".
+ * - `muted`: not listening and silent; everything waits until the user is back.
+ */
+export const Presence = Schema.Literals(["live", "focus", "muted"])
+export type Presence = typeof Presence.Type
+
+/**
+ * How sure the app is that an utterance is meant for the agents.
+ * - `direct`: the user explicitly asked to talk (typed text, a test driver). Always handled.
+ * - `followUp`: said during the conversation window after this gateway spoke (or over its
+ *   speech). Handled without a name, unless it clearly is not meant for the agents.
+ * - `ambient`: said out of the blue. Handled only when it names the orchestrator or an agent.
+ */
+export const Attention = Schema.Literals(["direct", "followUp", "ambient"])
+export type Attention = typeof Attention.Type
 
 /**
  * Per-agent creature movement signature for the Nocturne Living Tangle.
@@ -78,7 +105,32 @@ export class Agent extends Schema.Class<Agent>("swa/Agent")({
    * delivery the gateway keeps durably, across restarts). `HearWaiting` plays exactly this.
    * Absent when nothing is waiting to be heard, and always absent from older gateways.
    */
-  unheardSummary: Schema.optionalKey(Schema.String)
+  unheardSummary: Schema.optionalKey(Schema.String),
+  /**
+   * What the agent is doing right now, or last did, as one short speakable clause ("running
+   * the test suite", "finished the login fix"). Never code, paths or ids. Absent when unknown.
+   */
+  activity: Schema.optionalKey(Schema.String),
+  /** What the user last asked this agent for, as one short speakable clause. Absent when unknown. */
+  task: Schema.optionalKey(Schema.String)
+}) {}
+
+/**
+ * An agent that lives on another gateway (the app talks to a Personal and a Work gateway). The
+ * app passes these with an utterance so the orchestrator can report on every agent and so a
+ * gateway leaves an utterance alone when it names an agent that is not its own. Data only: a
+ * gateway never acts on a peer agent.
+ */
+export class PeerAgent extends Schema.Class<PeerAgent>("swa/PeerAgent")({
+  name: Schema.String,
+  environment: Environment,
+  title: Schema.String,
+  projectName: Schema.String,
+  status: AgentStatus,
+  /** What it is waiting on the user for, when it is. */
+  pendingSummary: Schema.optionalKey(Schema.String),
+  activity: Schema.optionalKey(Schema.String),
+  task: Schema.optionalKey(Schema.String)
 }) {}
 
 /**
@@ -126,7 +178,17 @@ export class AudioChunk extends Schema.Class<AudioChunk>("swa/AudioChunk")({
 export class SttResult extends Schema.Class<SttResult>("swa/SttResult")({
   text: Schema.String,
   partial: Schema.Boolean,
-  durationMs: Schema.Number
+  durationMs: Schema.Number,
+  /**
+   * False when the gateway heard words but left them alone (not addressed to it, an echo of its
+   * own speech, another device's copy of the same utterance): nothing will be said or done, and
+   * `text` is empty so side speech never reaches the app. Absent from older gateways (handled).
+   */
+  handled: Schema.optionalKey(Schema.Boolean),
+  /** Why it was left alone, for logs and tests. */
+  ignoredReason: Schema.optionalKey(
+    Schema.Literals(["not_addressed", "peer_agent", "not_primary", "echo", "duplicate", "side_speech"])
+  )
 }) {}
 
 export const GatewayEvent = Schema.Union([
@@ -167,7 +229,13 @@ export const GatewayEvent = Schema.Union([
     movement: MovementSignature,
     text: Schema.String,
     canExpandMore: Schema.Boolean,
-    attachments: Schema.Array(NotSpokenAttachment)
+    attachments: Schema.Array(NotSpokenAttachment),
+    /**
+     * True when nobody asked for this: an agent finished or needs the user, or a catch-up after
+     * the user came back. The app plays a soft cue first and never lets it cut off other speech.
+     * Absent (false) for a reply to something the user just said.
+     */
+    unprompted: Schema.optionalKey(Schema.Boolean)
   }),
   Schema.TaggedStruct("UtteranceAudio", {
     utteranceId: Schema.String,
@@ -178,6 +246,22 @@ export const GatewayEvent = Schema.Union([
   }),
   Schema.TaggedStruct("ActionExecuted", {
     receipt: ActionReceipt
+  }),
+  /**
+   * The user asked by voice to change how present they are ("go quiet", "hold updates", "I'm
+   * back"). The app applies it (closing the mic for `muted`) and tells every gateway with
+   * `SetPresence`.
+   */
+  Schema.TaggedStruct("PresenceRequested", {
+    presence: Presence
+  }),
+  /**
+   * The user asked by voice to see something ("show me", "show the code") or to put it away
+   * ("hide it"). `transcript` opens the transcript, where code, diffs and paths that are never
+   * spoken can be read; `main` goes back to the orb.
+   */
+  Schema.TaggedStruct("ViewRequested", {
+    view: Schema.Literals(["transcript", "main"])
   })
 ])
 export type GatewayEvent = typeof GatewayEvent.Type

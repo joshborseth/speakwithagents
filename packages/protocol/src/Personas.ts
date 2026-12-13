@@ -9,9 +9,13 @@ export const HOST_MOVEMENT = new MovementSignature({
   writheSpeed: 0.9
 })
 
+/**
+ * The orchestrator: the voice the user asks about every agent, and the name they call it by.
+ * A gateway may be configured with another name; this is the default the app shows.
+ */
 export const HOST_PERSONA = new Persona({
   id: "host",
-  name: "Host",
+  name: "Nova",
   kokoroVoice: "af_nova",
   lang: "en-us",
   colorHex: "#b0bce8",
@@ -203,16 +207,19 @@ const EXTRA_PERSONAS: ReadonlyArray<Persona> = [
 /** Every agent persona: the original eight first, then the extended set. Names and voices are unique. */
 export const ALL_AGENT_PERSONAS: ReadonlyArray<Persona> = [...AGENT_PERSONAS, ...EXTRA_PERSONAS]
 
-/** Deterministic persona assignment from a T3 thread ID (can be overridden per entity). */
-export const personaForThreadId = (threadId: string): Persona => {
-  let hash = 2166136261
-  for (let i = 0; i < threadId.length; i++) {
-    hash ^= threadId.charCodeAt(i)
-    hash = Math.imul(hash, 16777619)
-  }
-  const index = (hash >>> 0) % ALL_AGENT_PERSONAS.length
-  return ALL_AGENT_PERSONAS[index]!
+/**
+ * Persona ids per environment. The two pools are disjoint, so with a Personal and a Work gateway
+ * a name always means one agent. Nora is in neither pool: it is one letter from the
+ * orchestrator's name, and speech-to-text mixes them up.
+ */
+const POOL_IDS: Readonly<Record<"personal" | "work", ReadonlyArray<string>>> = {
+  personal: ["heart", "bella", "puck", "alice", "ruby", "jessica", "kate", "river", "skye", "adam", "eric", "lily", "felix"],
+  work: ["george", "michael", "emma", "fenrir", "nicole", "sarah", "owen", "liam", "oscar", "hugo", "grace", "daniel", "lewis"]
 }
+
+/** The personas a gateway of this environment names its agents from. */
+export const personasFor = (environment: "personal" | "work"): ReadonlyArray<Persona> =>
+  POOL_IDS[environment].map((id) => ALL_AGENT_PERSONAS.find((p) => p.id === id)!)
 
 export const personaById = (id: string): Persona | undefined =>
   id === HOST_PERSONA.id ? HOST_PERSONA : ALL_AGENT_PERSONAS.find((p) => p.id === id)

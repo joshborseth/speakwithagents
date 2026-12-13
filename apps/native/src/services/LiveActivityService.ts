@@ -1,7 +1,6 @@
 import * as Native from "@effect/ui-native/Native"
 import type { Environment, VoicePhase } from "@swa/protocol"
 import { Context, Effect, Equal, Layer, Ref } from "effect"
-import { nativePhase } from "../theme/Nocturne.ts"
 import { callVoid } from "./NativeModule.ts"
 
 export interface LiveActivityPayload {
@@ -12,6 +11,13 @@ export interface LiveActivityPayload {
   readonly colorHex: string
   readonly waitingCount: number
   readonly waitingAgentName: string | null
+  /**
+   * Set while the microphone listens only for the orchestrator's name (`Quiet`), or can't
+   * listen (`Reconnecting the microphone…`): the line shown instead of the thread title.
+   */
+  readonly status: string | null
+  /** Quiet: shown as its own phase, `quiet`, which the widget labels "Quiet". */
+  readonly quiet: boolean
 }
 
 export interface LiveActivityFakeHandle {
@@ -20,15 +26,19 @@ export interface LiveActivityFakeHandle {
   readonly clear: Effect.Effect<void>
 }
 
-/** What `SWALiveActivity.sync` reads: a lower-case phase (`idle`, `speaking`, ...) and the speaker as `speakerName`. */
+/**
+ * What `SWALiveActivity.sync` reads: the phase lower-cased (`offline`, `muted`, `listening`,
+ * `hearing`, `thinking`, `hostspeaking`, `agentspeaking`), or `quiet` (the widget capitalises a
+ * token it has no label for), and the speaker as `speakerName`.
+ */
 export const toNativeLiveActivity = (payload: LiveActivityPayload) => ({
-  phase: nativePhase(payload.phase),
+  phase: payload.quiet && payload.phase === "Muted" ? "quiet" : payload.phase.toLowerCase(),
   speakerName: payload.speakerName,
   agentName: payload.speakerName,
   threadTitle: payload.threadTitle,
-  caption: payload.waitingAgentName !== null && payload.phase === "Waiting"
+  caption: payload.waitingAgentName !== null && (payload.phase === "Listening" || payload.phase === "Muted")
     ? `${payload.waitingAgentName} needs you`
-    : payload.threadTitle,
+    : payload.status ?? payload.threadTitle,
   environment: payload.environment,
   colorHex: payload.colorHex,
   waitingCount: payload.waitingCount,

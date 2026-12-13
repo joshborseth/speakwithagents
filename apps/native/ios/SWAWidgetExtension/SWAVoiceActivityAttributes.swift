@@ -9,9 +9,9 @@ import Foundation
 // `ActivityConfiguration` by this type and its Codable shape.
 //
 // The fields mirror what `LiveActivityService.ts` (`toNativeLiveActivity`) sends to
-// `SWALiveActivity.sync`: `phase` is lower case (`idle`, `listening`, `thinking`, `speaking`,
-// `waiting`, `handsfree`, ...), `agentName` is the current speaker, `caption` is the thread
-// title or "<agent> needs you", and `waitingAgentName` is the agent waiting on the user, if any.
+// `SWALiveActivity.sync`: `phase` is lower case (`offline`, `muted`, `listening`, `hearing`,
+// `thinking`, `hostspeaking`, `agentspeaking`), `agentName` is the current speaker, `caption` is
+// the line under the orb, and `waitingAgentName` is the agent waiting on the user, if any.
 @available(iOS 16.2, *)
 public struct SWAVoiceActivityAttributes: ActivityAttributes {
   public struct ContentState: Codable, Hashable {

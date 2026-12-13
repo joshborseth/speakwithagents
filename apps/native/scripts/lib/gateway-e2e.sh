@@ -7,14 +7,19 @@
 #   -swa.e2e.gatewayUrl ws://127.0.0.1:<port>/rpc?token=<token>   (connect there, unsaved)
 #   -swa.e2e.micClip <16 kHz PCM16 file>   (the microphone plays this clip)
 #   -swa.e2e.reportFile <file>             (the app's progress lines)
-# and its JavaScript driver (src/services/E2EDriver.ts) holds the talk button once. The test
-# then checks, each as its own line in summary.md:
+# The app's driver keeps it muted until it has connected and shows its agents, then unmutes,
+# so the clip (which native starts whenever capture starts, after a second of silence) is
+# heard once, whole, by a connected app; nothing else is pressed. The clip is a question
+# addressed to the orchestrator by name, so the gateway answers it.
+# Its JavaScript driver (src/services/E2EDriver.ts) reports the steps `live mode`,
+# `connected`, `agents`, `listening`, `heard`, `reply`, `reply audio` and `settled`, then
+# `DONE`. The test checks, each as its own line in summary.md:
 #   - from the gateway (/status activity, packages/gateway/scripts/app-e2e.ts): the app
 #     subscribed with its token, got the agents snapshot, read the speech history, opened a
 #     mic session, streamed the clip, closed and transcribed it, and was sent a spoken reply;
-#   - from the app's report: connected, showed the agents, listened, got the reply, handed its
-#     audio to native playback and settled; plus what native playback did with it;
-#   - from a screenshot: the gateway's agent names are on screen (Vision text recognition).
+#   - from the app's report: each step above; plus what native playback did with the reply;
+#   - from a screenshot: the gateway's agent names are on screen (Vision text recognition):
+#     the row of first names under the orb, which is small and dim.
 #
 # Needs bun and the workspace's node_modules (bun install). Environment:
 # SWA_E2E_TIMEOUT (seconds for the app to finish its script, 120).

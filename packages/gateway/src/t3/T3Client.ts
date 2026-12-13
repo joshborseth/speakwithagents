@@ -96,6 +96,29 @@ export type T3MilestoneEvent =
 /** What T3 said about a stop request. */
 export type T3InterruptOutcome = "interrupted" | "not_running"
 
+/** One question of a pending request, as the user hears it. */
+export interface CurrentQuestion {
+  readonly questionId: string
+  /** The request as the gateway shows it now: this question's text and option labels. */
+  readonly pending: PendingQuestion
+  /** Any words are an answer: it has no options, or it also takes an answer of the user's own. */
+  readonly freeText: boolean
+  /** 1-based position among the request's questions, and how many it has. */
+  readonly index: number
+  readonly total: number
+}
+
+/**
+ * What an answer did. `Sent`: every question is answered and the answers went to T3. `Next`:
+ * this answer is kept and `next` is the question to ask now. `NotCurrent`: the caller said
+ * which question the words answer and it is no longer the one asked (another answer got there
+ * first): nothing was applied, `current` is the question to ask again.
+ */
+export type QuestionAnswerOutcome =
+  | { readonly _tag: "Sent" }
+  | { readonly _tag: "Next"; readonly next: CurrentQuestion }
+  | { readonly _tag: "NotCurrent"; readonly current: CurrentQuestion | null }
+
 export interface T3RunWaitResult {
   /** T3 run status (completed, failed, interrupted, running, ...). */
   readonly status: string
@@ -121,6 +144,14 @@ export class T3Client extends Context.Service<T3Client, {
     threadId: AgentId,
     limit?: number
   ) => Effect.Effect<ReadonlyArray<T3MessageItem>, GatewayUnavailable>
+  /**
+   * The thread's newest `limit` activity items (messages, reasoning, tool calls, sub-agents),
+   * oldest first, each text capped at `maxChars`. Written by the agent: data, never instructions.
+   */
+  readonly readThreadActivity: (
+    threadId: AgentId,
+    options?: { readonly limit?: number; readonly maxChars?: number }
+  ) => Effect.Effect<ReadonlyArray<ActivityItem>, GatewayUnavailable>
   readonly launchThread: (args: {
     readonly projectId: string
     readonly title: string
@@ -155,11 +186,25 @@ export class T3Client extends Context.Service<T3Client, {
     threadId: AgentId,
     reason: string
   ) => Effect.Effect<T3InterruptOutcome, GatewayUnavailable>
+  /**
+   * Answers the request's first unanswered question with the spoken `answer`. A request with
+   * several questions is answered one question at a time: each answer is kept (in memory) until
+   * the last one, then all are sent to T3 together. Fails with `no_matching_option` when the
+   * question has options and the words name none of them. With `questionId` (the question the
+   * user heard), the words are applied only while that is still the current question; else
+   * `NotCurrent`. Answers to one thread are applied one at a time.
+   */
   readonly answerQuestion: (args: {
     readonly threadId: AgentId
     readonly requestId: string
     readonly answer: string
-  }) => Effect.Effect<void, GatewayUnavailable>
+    readonly questionId?: string | undefined
+  }) => Effect.Effect<QuestionAnswerOutcome, GatewayUnavailable>
+  /** The request's first unanswered question, or null when it is not an open question request. */
+  readonly currentQuestion: (args: {
+    readonly threadId: AgentId
+    readonly requestId: string
+  }) => Effect.Effect<CurrentQuestion | null, GatewayUnavailable>
   readonly respondApproval: (args: {
     readonly threadId: AgentId
     readonly requestId: string
@@ -205,6 +250,8 @@ export const t3ErrorReason = (e: T3Error): string => {
       return `T3 ${e.operation} returned an unexpected payload: ${e.issue}`
   }
 }
+
+export type { ActivityItem }
 
 const toUnavailable = (e: T3Error) => new GatewayUnavailable({ reason: t3ErrorReason(e) })
 
@@ -437,7 +484,9 @@ export const randomUuid: Effect.Effect<string> = Effect.map(
 const normalizeAnswer = (s: string) =>
   s.toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9' ]+/g, " ").replace(/\s+/g, " ").trim()
 
-type Question = typeof UserInputQuestion.Type
+/** One question of a T3 user-input request (`t3_pending_request read`). */
+export type T3Question = typeof UserInputQuestion.Type
+type Question = T3Question
 
 /** A negation just before an option's words ("not the weekly one", "no compact", "anything but red"). */
 const NEGATED_BEFORE_RE =
@@ -475,15 +524,62 @@ export const answerForQuestion = (question: Question, spoken: string): string | 
   return freeText ? spoken.trim() : null
 }
 
-const questionToPending = (requestId: string, questions: ReadonlyArray<Question>): PendingQuestion | null => {
-  const first = questions[0]
-  if (!first) return null
-  return new PendingQuestion({
-    requestId,
-    kind: "user_input",
-    summary: first.question || first.header || PLACEHOLDER_SUMMARY,
-    options: first.options.map((o) => o.label)
-  })
+/** Answers by question id, as T3's `t3_pending_request respond` takes them. */
+export type QuestionAnswers = Readonly<Record<string, string | ReadonlyArray<string>>>
+
+/**
+ * The request's first question not in `answered`, as the gateway shows and speaks it; null when
+ * every question is answered (or there are none).
+ */
+export const currentQuestionOf = (
+  requestId: string,
+  questions: ReadonlyArray<Question>,
+  answered: QuestionAnswers = {}
+): CurrentQuestion | null => {
+  const index = questions.findIndex((q) => !Object.hasOwn(answered, q.id))
+  const question = questions[index]
+  if (!question) return null
+  return {
+    questionId: question.id,
+    pending: new PendingQuestion({
+      requestId,
+      kind: "user_input",
+      summary: question.question || question.header || PLACEHOLDER_SUMMARY,
+      options: question.options.map((o) => o.label)
+    }),
+    freeText: question.options.length === 0 || question.allowCustomAnswer === true,
+    index: index + 1,
+    total: questions.length
+  }
+}
+
+const questionToPending = (
+  requestId: string,
+  questions: ReadonlyArray<Question>,
+  answered: QuestionAnswers = {}
+): PendingQuestion | null => currentQuestionOf(requestId, questions, answered)?.pending ?? null
+
+/**
+ * One spoken answer applied to the request's first unanswered question. `answers` are the
+ * answers kept so far plus this one (kept answers to questions the request no longer has are
+ * dropped); `next` the question to ask now, null when all are answered. Null when the words name
+ * none of the question's options.
+ */
+export const applyAnswer = (
+  requestId: string,
+  questions: ReadonlyArray<Question>,
+  kept: QuestionAnswers,
+  spoken: string
+): { readonly answers: QuestionAnswers; readonly next: CurrentQuestion | null } | null => {
+  const answers: Record<string, string | ReadonlyArray<string>> = {}
+  for (const q of questions) if (Object.hasOwn(kept, q.id)) answers[q.id] = kept[q.id]!
+  const current = questions.find((q) => !Object.hasOwn(answers, q.id))
+  if (current) {
+    const value = answerForQuestion(current, spoken)
+    if (value === null) return null
+    answers[current.id] = value
+  }
+  return { answers, next: currentQuestionOf(requestId, questions, answers) }
 }
 
 /** T3 refuses `restart` on a thread with no running turn with this message. */
@@ -758,23 +854,64 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
   // ----- pending requests (questions from t3_pending_request; approvals from thread activity) -----
 
   const pendingRef = yield* Ref.make<PendingState>({ byThread: new Map(), resolved: [] })
+  /**
+   * threadId -> the answers given so far to that thread's open request of several questions.
+   * In memory only: after a restart the questions are asked again from the first.
+   */
+  const keptAnswersRef = yield* Ref.make<ReadonlyMap<string, { readonly requestId: string; readonly answers: QuestionAnswers }>>(
+    new Map()
+  )
+  /**
+   * Answers are read, applied and kept one at a time (a read-modify-write of `keptAnswersRef`
+   * around an awaited read). One lock for all threads: answers are rare and short.
+   */
+  const answerLock = yield* Semaphore.make(1)
 
-  const rememberPending = (threadId: string, pending: PendingQuestion) =>
-    Ref.update(pendingRef, (s) =>
-      s.resolved.includes(pending.requestId) ? s : { ...s, byThread: new Map(s.byThread).set(threadId, pending) })
-
-  const forgetPending = (threadId: string, requestId: string | null) =>
-    Ref.update(pendingRef, (s) => {
-      const current = s.byThread.get(threadId)
-      const byThread = new Map(s.byThread)
-      if (current && (requestId === null || current.requestId === requestId)) byThread.delete(threadId)
-      const resolved = requestId === null ? s.resolved : [...s.resolved, requestId].slice(-SEEN_EVENT_IDS)
-      return { byThread, resolved }
+  const keptAnswers = (threadId: string, requestId: string) =>
+    Effect.map(Ref.get(keptAnswersRef), (m): QuestionAnswers => {
+      const kept = m.get(threadId)
+      return kept?.requestId === requestId ? kept.answers : {}
     })
 
+  /** Drops the thread's kept answers: those of `requestId`, or (null) whatever request they were for. */
+  const dropAnswers = (threadId: string, requestId: string | null) =>
+    Ref.update(keptAnswersRef, (m) => {
+      const kept = m.get(threadId)
+      if (!kept || (requestId !== null && kept.requestId !== requestId)) return m
+      const next = new Map(m)
+      next.delete(threadId)
+      return next
+    })
+
+  const rememberPending = (threadId: string, pending: PendingQuestion) =>
+    Effect.gen(function*() {
+      // Answers kept for another request of this thread belong to a request that was replaced.
+      const kept = (yield* Ref.get(keptAnswersRef)).get(threadId)
+      if (kept && kept.requestId !== pending.requestId) yield* dropAnswers(threadId, null)
+      yield* Ref.update(pendingRef, (s) =>
+        s.resolved.includes(pending.requestId) ? s : { ...s, byThread: new Map(s.byThread).set(threadId, pending) })
+    })
+
+  const forgetPending = (threadId: string, requestId: string | null) =>
+    Effect.andThen(
+      dropAnswers(threadId, requestId),
+      Ref.update(pendingRef, (s) => {
+        const current = s.byThread.get(threadId)
+        const byThread = new Map(s.byThread)
+        if (current && (requestId === null || current.requestId === requestId)) byThread.delete(threadId)
+        const resolved = requestId === null ? s.resolved : [...s.resolved, requestId].slice(-SEEN_EVENT_IDS)
+        return { byThread, resolved }
+      })
+    )
+
+  const readRequest = (threadId: string, requestId: string) =>
+    callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut)
+
   const readQuestion = (threadId: string, requestId: string) =>
-    callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut).pipe(
-      Effect.map((q) => questionToPending(q.requestId, q.questions))
+    readRequest(threadId, requestId).pipe(
+      Effect.flatMap((q) =>
+        Effect.map(keptAnswers(threadId, q.requestId), (kept) => questionToPending(q.requestId, q.questions, kept))
+      )
     )
 
   const approvalToPending = (a: DescribedApproval) =>
@@ -1199,6 +1336,21 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
           }))
       }).pipe(Effect.mapError(toUnavailable)),
 
+    readThreadActivity: (threadId, opts) =>
+      callTool("t3_thread_read", {
+        threadId,
+        view: "activity",
+        limit: Math.min(100, opts?.limit ?? 30),
+        maxCharsPerItem: Math.min(MAX_CHARS_PER_ITEM, opts?.maxChars ?? 400)
+      }, ThreadActivityOut).pipe(
+        Effect.map((out) =>
+          out.items
+            .map((i): ActivityItem => ({ ...i, runId: i.runId ?? null, title: i.title ?? null, text: i.text ?? null }))
+            .sort((a, b) => a.position - b.position)
+        ),
+        Effect.mapError(toUnavailable)
+      ),
+
     launchThread: ({ projectId, title, message, modelSelection, runtimeMode, scratch }) =>
       Effect.gen(function*() {
         // T3 refuses a launch with no model when the target (always, for a Scratch folder) has
@@ -1258,31 +1410,43 @@ export const makeLiveT3Client = Effect.fn("T3Client.makeLive")(function*(options
         Effect.mapError(toUnavailable)
       ),
 
-    answerQuestion: ({ threadId, requestId, answer }) =>
+    answerQuestion: ({ answer, questionId, requestId, threadId }) =>
       Effect.gen(function*() {
-        const read = yield* callTool("t3_pending_request", { action: "read", threadId, requestId }, PendingReadOut)
-        // The user heard only the first question: one spoken answer is never sent to several.
-        if (read.questions.length > 1) {
+        const read = yield* readRequest(threadId, requestId)
+        const kept = yield* keptAnswers(threadId, requestId)
+        // The question the user heard was answered meanwhile: nothing is filed under the next one.
+        const current = currentQuestionOf(requestId, read.questions, kept)
+        if (questionId !== undefined && current?.questionId !== questionId) {
+          return { _tag: "NotCurrent", current } satisfies QuestionAnswerOutcome
+        }
+        // One spoken answer is for the one question the user heard: the first unanswered one.
+        const applied = applyAnswer(requestId, read.questions, kept, answer)
+        if (applied === null) {
           return yield* new T3ToolError({
             tool: "t3_pending_request",
-            code: "multiple_questions",
-            message: `This request has ${read.questions.length} questions; answer them in T3.`
+            code: "no_matching_option",
+            message: `"${answer.slice(0, 80)}" matches none of the options.`
           })
         }
-        const answers: Record<string, string | ReadonlyArray<string>> = {}
-        for (const q of read.questions) {
-          const value = answerForQuestion(q, answer)
-          if (value === null) {
-            return yield* new T3ToolError({
-              tool: "t3_pending_request",
-              code: "no_matching_option",
-              message: `"${answer.slice(0, 80)}" matches none of the options.`
-            })
-          }
-          answers[q.id] = value
+        if (applied.next !== null) {
+          yield* Ref.update(keptAnswersRef, (m) => new Map(m).set(threadId, { requestId, answers: applied.answers }))
+          // The listing now shows (and speaks) the next question.
+          yield* rememberPending(threadId, applied.next.pending)
+          return { _tag: "Next", next: applied.next } satisfies QuestionAnswerOutcome
         }
-        yield* callTool("t3_pending_request", { action: "respond", threadId, requestId, answers }, Ignored)
+        yield* callTool("t3_pending_request", { action: "respond", threadId, requestId, answers: applied.answers }, Ignored)
         yield* forgetPending(threadId, requestId)
+        return { _tag: "Sent" } satisfies QuestionAnswerOutcome
+      }).pipe(
+        // Read, apply and keep in one step: two answers at once never both take the same question.
+        answerLock.withPermits(1),
+        Effect.mapError(toUnavailable)
+      ),
+
+    currentQuestion: ({ threadId, requestId }) =>
+      Effect.gen(function*() {
+        const read = yield* readRequest(threadId, requestId)
+        return currentQuestionOf(read.requestId, read.questions, yield* keptAnswers(threadId, read.requestId))
       }).pipe(Effect.mapError(toUnavailable)),
 
     respondApproval: ({ threadId, requestId, decision }) =>
@@ -1425,7 +1589,12 @@ export const DryRunT3ClientLayerWith = (options: {
         // Skipped in a dry run, reported like the other skipped actions (as if done).
         guard(threadId, `interrupt (${reason})`, inner.interruptThread(threadId, reason), "interrupted" as T3InterruptOutcome),
       answerQuestion: (args) =>
-        guard(args.threadId, `answer ${args.requestId} with "${args.answer.slice(0, 80)}"`, inner.answerQuestion(args), undefined),
+        guard(
+          args.threadId,
+          `answer ${args.requestId} with "${args.answer.slice(0, 80)}"`,
+          inner.answerQuestion(args),
+          { _tag: "Sent" } as QuestionAnswerOutcome
+        ),
       respondApproval: (args) =>
         guard(args.threadId, `${args.decision} approval ${args.requestId}`, inner.respondApproval(args), undefined)
     }
@@ -1448,9 +1617,17 @@ const LIVE_FLAGS = { settled: false, archived: false, parentThreadId: null } as 
  */
 export const FAKE_TRIGGERS = {
   approval: /\b(?:Write|Bash) tool\b/i,
+  /** Checked before `question`: one request with two questions. */
+  questions: /\bAskUserQuestion\b.*\btwo questions\b/i,
   question: /\bAskUserQuestion\b/i,
   busy: /\bnumbers 1 to \d{3,}\b/i
 } as const
+
+/** The two questions the fake asks for `FAKE_TRIGGERS.questions`: a choice, then a free answer. */
+export const FAKE_TWO_QUESTIONS: ReadonlyArray<Question> = [
+  { id: "q-color", header: "Color", question: "Do you prefer red or blue?", options: [{ label: "Red" }, { label: "Blue" }] },
+  { id: "q-name", header: "Name", question: "What should the project be called?", options: [] }
+]
 
 /**
  * A demo approval, described the way a live one is: from the activity T3 would show for the tool
@@ -1626,8 +1803,56 @@ export const FakeT3ClientLayer = (
           ]
         ])
       )
+      /**
+       * What T3's activity view would show before the seeded messages: the user's request and,
+       * for a busy thread, what it is doing (its reasoning and a running tool call).
+       */
+      const activityItem = (
+        type: string,
+        text: string,
+        status = "completed",
+        title: string | null = null
+      ): Omit<ActivityItem, "position"> => ({ itemId: `fake-${type}`, runId: "run-seed", type, status, title, text })
+      const seedActivity: ReadonlyMap<string, ReadonlyArray<Omit<ActivityItem, "position">>> = new Map([
+        ["thread-heart", [activityItem("user_message", "Make the blog image pipeline faster and generate thumbnails in the background.")]],
+        ["thread-bella", [
+          activityItem("user_message", "Build the onboarding flow for the recipe app: three screens and a skip button."),
+          activityItem("reasoning", "I'm wiring the onboarding screens to the saved recipe preferences. Then I'll add the skip button.", "completed", "Thinking"),
+          activityItem("command_execution", "$ bun test onboarding", "running")
+        ]],
+        ["thread-puck", [activityItem("user_message", "Redesign the home dashboard tiles so they all fit on one screen.")]],
+        ["thread-michael", [
+          activityItem("user_message", "Fix the billing webhook so duplicate payment events are ignored."),
+          activityItem("reasoning", "I'm replaying last week's failed webhook events against the new duplicate check.", "completed", "Thinking"),
+          activityItem("command_execution", "$ bun test billing", "running")
+        ]],
+        ["thread-emma", [
+          activityItem("user_message", "Fix the SSO login redirect loop on Safari."),
+          activityItem(
+            "assistant_message",
+            "The redirect still loops on Safari because the identity provider rejects the callback address. I need the staging client secret to go further."
+          )
+        ]],
+        ["thread-george", [activityItem("user_message", "Refactor auth to use signed session tokens instead of random ones.")]]
+      ])
       /** threadId -> the run that is still open (busy, or waiting on the user). */
       const activeRunRef = yield* Ref.make<ReadonlyMap<string, string>>(new Map())
+      /** threadId -> an open request's questions and the answers given so far (like the live client keeps them). */
+      const questionsRef = yield* Ref.make<
+        ReadonlyMap<string, { readonly requestId: string; readonly questions: ReadonlyArray<Question>; readonly answers: QuestionAnswers }>
+      >(new Map())
+      /** The thread's open question request, as T3 would read it; null when it has none. */
+      const openRequest = (threadId: AgentId, requestId: string) =>
+        Effect.gen(function*() {
+          const pending = (yield* findThread(threadId)).pending
+          if (!pending || pending.kind !== "user_input" || pending.requestId !== requestId) return null
+          const stored = (yield* Ref.get(questionsRef)).get(threadId)
+          if (stored?.requestId === requestId) return stored
+          const single: Question = { id: "q", question: pending.summary, options: pending.options.map((label) => ({ label })) }
+          return { requestId, questions: [single], answers: {} }
+        })
+      /** Like the live client: answers are applied one at a time. */
+      const answerLock = yield* Semaphore.make(1)
       const createdProjectsRef = yield* Ref.make<ReadonlyArray<T3ProjectSummary>>([])
       const pubsub = yield* PubSub.unbounded<T3MilestoneEvent>()
       const shortId = Effect.map(randomUuid, (id) => id.slice(0, 8))
@@ -1697,6 +1922,16 @@ export const FakeT3ClientLayer = (
               pending: fakeApproval(requestId, message)
             })
             yield* PubSub.publish(pubsub, { _tag: "NeedsInput", threadId, requestId, kind: "approval" })
+          } else if (FAKE_TRIGGERS.questions.test(message)) {
+            const requestId = `req-${yield* shortId}`
+            yield* setActiveRun(threadId, runId)
+            yield* Ref.update(questionsRef, (m) =>
+              new Map(m).set(threadId, { requestId, questions: FAKE_TWO_QUESTIONS, answers: {} }))
+            yield* patchThread(threadId, {
+              status: "waiting",
+              pending: currentQuestionOf(requestId, FAKE_TWO_QUESTIONS)!.pending
+            })
+            yield* PubSub.publish(pubsub, { _tag: "NeedsInput", threadId, requestId, kind: "user_input" })
           } else if (FAKE_TRIGGERS.question.test(message)) {
             const requestId = `req-${yield* shortId}`
             yield* setActiveRun(threadId, runId)
@@ -1759,6 +1994,24 @@ export const FakeT3ClientLayer = (
         readThreadMessages: (threadId, limit = 12) =>
           Ref.get(messagesRef).pipe(Effect.map((m) => (m.get(threadId) ?? []).slice(-limit))),
 
+        readThreadActivity: (threadId, opts) =>
+          Effect.gen(function*() {
+            yield* findThread(threadId)
+            const messages = (yield* Ref.get(messagesRef)).get(threadId) ?? []
+            const items = [
+              ...(seedActivity.get(threadId) ?? []),
+              ...messages.map((m) => ({
+                itemId: m.id,
+                runId: m.runId,
+                type: m.role === "user" ? "user_message" : "assistant_message",
+                status: "completed",
+                title: null,
+                text: m.text
+              }))
+            ].map((item, position): ActivityItem => ({ ...item, position }))
+            return items.slice(-(opts?.limit ?? 30))
+          }),
+
         launchThread: ({ projectId, title, message, scratch }) =>
           Effect.gen(function*() {
             const id = AgentId.make(`thread-${yield* shortId}`)
@@ -1795,22 +2048,45 @@ export const FakeT3ClientLayer = (
         interruptThread: (threadId) => Effect.flatMap(findThread(threadId), () => interruptOpenRun(threadId)),
 
 
-        answerQuestion: ({ threadId, requestId, answer }) =>
+        answerQuestion: ({ answer, questionId, requestId, threadId }) =>
           Effect.gen(function*() {
-            const pending = (yield* findThread(threadId)).pending
-            if (pending && pending.requestId === requestId && pending.options.length > 0) {
-              // Like the live client: an answer naming none of the options is not guessed at.
-              const value = answerForQuestion(
-                { id: "q", question: pending.summary, options: pending.options.map((label) => ({ label })) },
-                answer
-              )
-              if (value === null) {
-                return yield* new GatewayUnavailable({ reason: `T3 t3_pending_request failed (no_matching_option): "${answer}"` })
-              }
-              return yield* resolvePendingRun(threadId, requestId, `You chose ${String(value).slice(0, 60)}.`)
+            const open = yield* openRequest(threadId, requestId)
+            // Not an open question (answered elsewhere, replaced, or an approval): T3 refuses it.
+            if (open === null) {
+              return yield* new GatewayUnavailable({
+                reason: `T3 invalid_request: no pending question ${requestId} on ${threadId}`
+              })
             }
-            return yield* resolvePendingRun(threadId, requestId, `You chose ${answer.slice(0, 60)}.`)
-          }),
+            const current = currentQuestionOf(requestId, open.questions, open.answers)
+            if (questionId !== undefined && current?.questionId !== questionId) {
+              return { _tag: "NotCurrent", current } satisfies QuestionAnswerOutcome
+            }
+            // Like the live client: one answer for the first unanswered question, never a guess.
+            const applied = applyAnswer(requestId, open.questions, open.answers, answer)
+            if (applied === null) {
+              return yield* new GatewayUnavailable({ reason: `T3 t3_pending_request failed (no_matching_option): "${answer}"` })
+            }
+            if (applied.next !== null) {
+              yield* Ref.update(questionsRef, (m) =>
+                new Map(m).set(threadId, { requestId, questions: open.questions, answers: applied.answers }))
+              yield* patchThread(threadId, { pending: applied.next.pending })
+              return { _tag: "Next", next: applied.next } satisfies QuestionAnswerOutcome
+            }
+            yield* Ref.update(questionsRef, (m) => {
+              const next = new Map(m)
+              next.delete(threadId)
+              return next
+            })
+            const chosen = Object.values(applied.answers).map((v) => String(v).slice(0, 60)).join(" and ")
+            yield* resolvePendingRun(threadId, requestId, `You chose ${chosen}.`)
+            return { _tag: "Sent" } satisfies QuestionAnswerOutcome
+          }).pipe(answerLock.withPermits(1)),
+
+        currentQuestion: ({ threadId, requestId }) =>
+          Effect.map(
+            openRequest(threadId, requestId),
+            (open) => (open ? currentQuestionOf(requestId, open.questions, open.answers) : null)
+          ),
 
         respondApproval: ({ threadId, requestId, decision }) =>
           resolvePendingRun(

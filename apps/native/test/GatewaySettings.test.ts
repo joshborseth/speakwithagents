@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest"
+import * as Native from "@effect/ui-native/Native"
 import { TestDevice } from "@effect/ui-native/testing"
 import { Effect, Layer } from "effect"
 import { TestClock } from "effect/testing"
@@ -66,6 +67,16 @@ const makeEnv = (
  * scheduler and `settle` waits for them; merged beside it they ran on the
  * default scheduler and `settle` could return before the saved settings loaded.
  */
+/** The app goes to the background and comes back (the user copied something elsewhere). */
+const foreground = Effect.gen(function*() {
+  const device = yield* TestDevice.TestDevice
+  device.setAppState("background")
+  yield* TestHost.settle
+  device.setAppState("active")
+  yield* TestClock.adjust("1 millis")
+  yield* TestHost.settle
+})
+
 const underTestHost = <A, E, R>(services: Layer.Layer<A, E, R>) =>
   services.pipe(Layer.provideMerge(Layer.merge(TestHost.layer(), TestDevice.layer("ios"))))
 
@@ -138,12 +149,16 @@ describe("GatewaySettings service", () => {
         expect(yield* session.mode).toBe("live")
         const connecting = yield* session.snapshot
         expect(connecting.phase).toBe("Offline")
-        expect(connecting.caption).toBe("Connecting to your gateway…")
+        expect(connecting.caption).toBe("Connecting…")
+        // A live session runs the microphone from the start; it listens once connected.
+        expect((yield* env.audio.state).captureStarted).toBe(1)
 
         yield* env.gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "NotSet" } })
         yield* flush
         expect((yield* settings.current).status.personal._tag).toBe("Connected")
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        // Connected: the microphone opens and the app listens.
+        expect((yield* session.snapshot).phase).toBe("Listening")
+        expect((yield* env.audio.state).captureStarted).toBe(1)
 
         // A dropped connection shows the reason and a retry, and the session goes offline.
         yield* env.gateway.setStatus({
@@ -153,11 +168,13 @@ describe("GatewaySettings service", () => {
         yield* flush
         const offline = yield* session.snapshot
         expect(offline.phase).toBe("Offline")
-        expect(offline.caption).toBe("Gateway unreachable. Retrying connection…")
+        expect(offline.caption).toBe("Not connected")
+        // The microphone keeps running through the drop (iOS won't restart it in the background).
+        expect((yield* env.audio.state).captureStopped).toBe(0)
 
         yield* env.gateway.setStatus({ personal: { _tag: "Connected" }, work: { _tag: "NotSet" } })
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Idle")
+        expect((yield* session.snapshot).phase).toBe("Listening")
       }).pipe(Effect.provide(env.services))
     }))
 
@@ -191,17 +208,21 @@ describe("GatewaySettings service", () => {
         expect((yield* settings.current).mode).toBe("demo")
         expect((yield* env.gateway.configs).at(-1)).toEqual({})
         expect(yield* session.mode).toBe("demo")
-        // Its seeded waiting agents show their banner at once.
+        // The demo listens without a microphone; its waiting agents are named at once.
         const demo = yield* session.snapshot
-        expect(demo.phase).toBe("Waiting")
+        expect(demo.phase).toBe("Listening")
+        expect(demo.needsYouAgentId).not.toBeNull()
         expect(demo.agents.length).toBe(DEMO_AGENTS.length)
+        // The saved gateways' session had the microphone running; the demo stops it.
+        expect((yield* env.audio.state).captureStarted).toBe(1)
+        expect((yield* env.audio.state).captureStopped).toBe(1)
         // Demo keeps the saved URLs for the next launch.
         expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
 
         // A gateway status change never knocks the demo session offline.
         yield* env.gateway.setConnected({ personalConnected: false, workConnected: false })
         yield* flush
-        expect((yield* session.snapshot).phase).toBe("Waiting")
+        expect((yield* session.snapshot).phase).toBe("Listening")
 
         yield* settings.clear
         yield* flush
@@ -243,11 +264,11 @@ describe("Gateway settings screen (Play)", () => {
 
         yield* play.fire(Locator.testId("settings-demo"), "press")
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
-        yield* play.expect(Locator.testId("capsule-label")).toHaveText("All agents")
-        yield* play.expect(Locator.testId("capsule-wait-badge")).toHaveText("2 waiting")
+        yield* play.expect(Locator.testId("agent-roster")).toExist()
+        yield* play.expect(Locator.testId(`roster-name-${DEMO_AGENTS[0]!.persona.id}`)).toExist()
 
-        // The gear reopens it, now dismissable.
-        yield* play.fire(Locator.testId("settings-gear"), "press")
+        // Holding anywhere reopens it, now dismissable.
+        yield* play.fire(Locator.testId("mute-surface"), "longPress")
         yield* play.expect(Locator.testId("settings-screen")).toExist()
         yield* play.expect(Locator.testId("gateway-status-label-personal")).toHaveText("Not set")
         yield* play.fire(Locator.testId("settings-close"), "press")
@@ -259,10 +280,12 @@ describe("Gateway settings screen (Play)", () => {
 
   it.effect("validates a typed URL, masks the token, saves and goes live with per-gateway state", () =>
     Effect.gen(function*() {
-      const env = yield* makeEnv({ clipboard: `  ${WORK}\n` })
+      const env = yield* makeEnv({ clipboard: "a shopping list" })
       yield* Effect.gen(function*() {
         const play = yield* Play.make(Home, {})
         yield* TestHost.settle
+        // The clipboard held something else: the first-run screen read it and said nothing.
+        yield* play.expect(Locator.testId("settings-notice")).toBeAbsent()
 
         // Type an https URL: rejected with a reason, and Save doesn't connect.
         yield* play.fire(Locator.testId("gateway-masked-personal"), "press")
@@ -271,7 +294,7 @@ describe("Gateway settings screen (Play)", () => {
         })
         yield* play.expect(Locator.testId("gateway-error-personal")).toHaveText("Use wss:// instead of https://.")
         yield* play.fire(Locator.testId("settings-save"), "press")
-        yield* play.expect(Locator.testId("settings-notice")).toHaveText("Fix the URL marked in red, then save again.")
+        yield* play.expect(Locator.testId("settings-notice")).toHaveText("Fix the marked URL, then save again.")
         expect(yield* env.gateway.configs).toEqual([{}])
 
         // Fix it; once editing ends the field shows only the masked token.
@@ -283,6 +306,7 @@ describe("Gateway settings screen (Play)", () => {
         )
 
         // Paste the work URL from the clipboard.
+        yield* env.pasteboard.setText(`  ${WORK}\n`)
         yield* play.fire(Locator.testId("gateway-paste-work"), "press")
         yield* play.expect(Locator.testId("gateway-masked-text-work")).toHaveText(
           "wss://work-gateway.example/rpc?token=••••••0002"
@@ -310,19 +334,18 @@ describe("Gateway settings screen (Play)", () => {
 
         yield* play.fire(Locator.testId("settings-close"), "press")
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
-        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Idle")
+        yield* play.expect(Locator.testId("phase-raw")).toHaveText("Listening")
 
-        // Losing both gateways shows the offline banner with the reason; tapping it opens settings.
+        // Losing both gateways says so under the orb, with the reason; holding opens settings.
         yield* env.gateway.setStatus({
           personal: { _tag: "Failed", reason: "Connection dropped", attempt: 1 },
           work: { _tag: "Failed", reason: "Connection dropped", attempt: 3 }
         })
         yield* TestClock.adjust("1 millis")
         yield* play.expect(Locator.testId("phase-raw")).toHaveText("Offline")
-        yield* play.expect(Locator.testId("offline-banner-text")).toHaveText(
-          "Personal gateway: Connection dropped. Retrying…"
-        )
-        yield* play.fire(Locator.testId("offline-banner"), "press")
+        yield* play.expect(Locator.testId("status-line")).toHaveText("Not connected")
+        yield* play.expect(Locator.testId("status-detail")).toHaveText("Gateway: Connection dropped. Retrying…")
+        yield* play.fire(Locator.testId("mute-surface"), "longPress")
         yield* play.expect(Locator.testId("settings-screen")).toExist()
 
         // Clear forgets both and returns to the first-run screen.
@@ -334,19 +357,107 @@ describe("Gateway settings screen (Play)", () => {
       )
     }))
 
-  it.effect("opens from the macOS titlebar gear and the menu bar item", () =>
+  it.effect("pairs by itself from a pairing URL on the clipboard, exactly as Save would", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ clipboard: `\n  ${PERSONAL}  \n` })
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("settings-notice")).toHaveText("Paired from the clipboard")
+        yield* play.expect(Locator.testId("gateway-status-label-personal")).toHaveText("Connecting…")
+        yield* play.expect(Locator.testId("gateway-masked-text-personal")).toHaveText(
+          "wss://personal-gateway.example:8443/rpc?token=••••••0001"
+        )
+        expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: null })
+        expect((yield* env.gateway.configs).at(-1)).toEqual({ personalUrl: PERSONAL, workUrl: null })
+        expect(yield* env.store.saves).toBe(1)
+      }).pipe(Effect.provide(underTestHost(env.services)))
+    }))
+
+  it.effect("two pairing URLs on the clipboard fill the gateway and the second gateway", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ clipboard: `${PERSONAL}\n${WORK}` })
+      yield* Effect.gen(function*() {
+        yield* Play.make(Home, {})
+        yield* TestHost.settle
+        expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
+        expect((yield* env.gateway.configs).at(-1)).toEqual({ personalUrl: PERSONAL, workUrl: WORK })
+      }).pipe(Effect.provide(underTestHost(env.services)))
+    }))
+
+  it.effect("anything else on the clipboard is left alone, silently; coming back with a URL pairs", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ clipboard: `see ${PERSONAL}` })
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* play.expect(Locator.testId("settings-notice")).toBeAbsent()
+        yield* play.expect(Locator.testId("gateway-error-personal")).toBeAbsent()
+        // Three URLs, or a URL that doesn't validate, are left alone too.
+        for (const junk of [`${PERSONAL} ${WORK} ${PERSONAL}`, "https://gateway.example/rpc?token=abc"]) {
+          yield* env.pasteboard.setText(junk)
+          yield* foreground
+          yield* play.expect(Locator.testId("settings-notice")).toBeAbsent()
+        }
+        expect(yield* env.store.saves).toBe(0)
+        expect(yield* env.gateway.configs).toEqual([{}])
+
+        // The user copied the pairing URL elsewhere and came back.
+        yield* env.pasteboard.setText(WORK)
+        yield* foreground
+        yield* play.expect(Locator.testId("settings-notice")).toHaveText("Paired from the clipboard")
+        expect(yield* env.store.stored).toEqual({ personalUrl: WORK, workUrl: null })
+      }).pipe(Effect.provide(underTestHost(env.services)))
+    }))
+
+  it.effect("never pairs from the clipboard with a gateway saved, over a typed URL, or after Forget", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv({ stored: { personalUrl: PERSONAL, workUrl: null }, clipboard: WORK })
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* foreground
+        expect(yield* env.store.stored).toEqual({ personalUrl: PERSONAL, workUrl: null })
+        expect(yield* env.store.saves).toBe(0)
+
+        // Forget: back on the first-run screen, the URL on the clipboard stays there.
+        yield* play.fire(Locator.testId("mute-surface"), "longPress")
+        yield* play.fire(Locator.testId("settings-clear"), "press")
+        yield* play.expect(Locator.testId("settings-first-run")).toExist()
+        yield* foreground
+        expect(yield* env.store.stored).toEqual(EMPTY_GATEWAY_URLS)
+        expect((yield* env.gateway.configs).at(-1)).toEqual({})
+      }).pipe(Effect.provide(underTestHost(env.services)))
+    }))
+
+  it.effect("a URL typed on the first-run screen is never replaced from the clipboard", () =>
+    Effect.gen(function*() {
+      const env = yield* makeEnv()
+      yield* Effect.gen(function*() {
+        const play = yield* Play.make(Home, {})
+        yield* TestHost.settle
+        yield* play.fire(Locator.testId("gateway-masked-personal"), "press")
+        yield* play.fire(Locator.testId("gateway-input-personal"), "input", { value: "wss://typed" })
+        yield* play.fire(Locator.testId("gateway-input-personal"), "blur")
+        yield* env.pasteboard.setText(WORK)
+        yield* foreground
+        yield* play.expect(Locator.testId("settings-notice")).toBeAbsent()
+        expect(yield* env.store.saves).toBe(0)
+      }).pipe(Effect.provide(underTestHost(env.services)))
+    }))
+
+  it.effect("opens on the Mac by holding on the window and from the menu bar item", () =>
     Effect.gen(function*() {
       const env = yield* makeEnv({ stored: { personalUrl: PERSONAL, workUrl: null } })
       yield* Effect.gen(function*() {
-        const device = yield* TestDevice.TestDevice
-        device.resize({ width: 900, height: 600 })
-        const play = yield* Play.make(Home, {})
+        const device = yield* Native.Device
+        const play = yield* Play.make(Home, {}).pipe(Effect.provideService(Native.Device, { ...device, os: "macos" }))
         yield* TestHost.settle
 
         yield* play.expect(Locator.testId("app-root-mac")).toExist()
         yield* play.expect(Locator.testId("settings-screen")).toBeAbsent()
 
-        yield* play.fire(Locator.testId("settings-gear"), "press")
+        yield* play.fire(Locator.testId("mute-surface"), "longPress")
         yield* play.expect(Locator.testId("settings-screen")).toExist()
         // The saved URL is shown masked, never in full.
         yield* play.expect(Locator.testId("gateway-masked-text-personal")).toHaveText(

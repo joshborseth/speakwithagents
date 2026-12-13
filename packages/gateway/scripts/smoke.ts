@@ -46,6 +46,8 @@ How smoke threads get into each state
                  swa-smoke.txt was written without asking wherever Write is allow-listed.
     - question:  "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the
                  options Red and Blue." The agent asks a multiple-choice question.
+    - questions: "Use the AskUserQuestion tool to ask me two questions at once: ..." The agent
+                 asks a choice and a free-text question in one request.
     - busy:      "Write out the numbers 1 to 5000, one per line." The agent stays busy long enough
                  to be interrupted by speaking to it.
   The demo gateway's fake T3 reacts to exactly these prompts the same way.
@@ -83,7 +85,13 @@ class SmokeFailure extends Error {}
 const fail = (message: string) => Effect.fail(new SmokeFailure(message))
 const check = (ok: boolean, message: string) => (ok ? Effect.void : fail(message))
 
-/** Speech rules: no code, diffs, paths, URLs or markdown; short. Returns the problems found. */
+/** A roll-call or catch-up lists agents in several one-breath sentences; this is its word cap. */
+const LIST_MAX_WORDS = 70
+
+/**
+ * Speech rules: no code, diffs, paths, URLs or markdown; short (at most three sentences, or a
+ * list of short ones within `LIST_MAX_WORDS`). Returns the problems found.
+ */
 const speechProblems = (text: string): ReadonlyArray<string> => {
   const problems: Array<string> = []
   if (text.trim().length === 0) problems.push("empty")
@@ -95,7 +103,8 @@ const speechProblems = (text: string): ReadonlyArray<string> => {
   }
   if (/`|\*\*|__|^#+\s|\[[^\]]*\]\([^)]*\)/m.test(text)) problems.push("markdown")
   const sentences = text.split(/(?<=[.!?…])\s+/).filter((s) => s.trim().length > 0)
-  if (sentences.length > 3) problems.push(`${sentences.length} sentences`)
+  const words = text.split(/\s+/).filter(Boolean).length
+  if (sentences.length > 3 && words > LIST_MAX_WORDS) problems.push(`${sentences.length} sentences, ${words} words`)
   return problems
 }
 
@@ -117,7 +126,8 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
 }) {
   const client = yield* RpcClient.make(GatewayRpcs)
   const events: Array<GatewayEvent> = []
-  yield* client.SubscribeEvents({ clientId: `smoke-${crypto.randomUUID().slice(0, 8)}` }).pipe(
+  const clientId = `smoke-${crypto.randomUUID().slice(0, 8)}`
+  yield* client.SubscribeEvents({ clientId }).pipe(
     Stream.runForEach((e) => Effect.sync(() => void events.push(e))),
     Effect.catchCause((cause) => Effect.sync(() => log(`event stream ended: ${Cause.pretty(cause)}`))),
     Effect.forkScoped
@@ -278,10 +288,27 @@ const makeContext = Effect.fn("makeContext")(function*(options: {
       return settled
     })
 
+  /** Says how present this client is, as the app does (it owns presence). */
+  const setPresence = (presence: "live" | "focus" | "muted") => client.SetPresence({ clientId, presence })
+
+  /** Typed words that must get no receipt and a short Host line; returns that line. */
+  const sayToHost = (text: string) =>
+    Effect.gen(function*() {
+      const from = mark()
+      log(`  you: "${text}"`)
+      const res = yield* client.SendSpokenText({ text, focusAgentId: null })
+      yield* check(res.receipt === null, `"${text}" executed an action (${res.receipt?.kind})`)
+      return yield* waitUtterance(`the Host's reply to "${text}"`, from, (e) => e.speaker === "host")
+    })
+
   return {
     client,
     options,
+    setPresence,
+    sayToHost,
     mark,
+    /** Every event received after `from`. */
+    eventsSince: (from: number): ReadonlyArray<GatewayEvent> => events.slice(from),
     waitEvent,
     waitUtterance,
     listAgents,
@@ -307,6 +334,8 @@ const PROMPTS = {
   approval: "Use the Write tool to create the file .claude/swa-smoke.txt containing hi, then say done.",
   question:
     "Use the AskUserQuestion tool to ask me whether I prefer red or blue, with the options Red and Blue. Then reply with my choice in one sentence.",
+  questions:
+    "Use the AskUserQuestion tool to ask me two questions at once, in one request: whether I prefer red or blue, with the options Red and Blue; and what the project should be called, with no options. Then reply with my answers in one sentence.",
   busy: "Write out the numbers 1 to 5000, one per line, with no other text."
 } as const
 
@@ -398,6 +427,54 @@ const scenarios: ReadonlyArray<Scenario> = [
       })
   },
   {
+    name: "quiet",
+    description: "going quiet and waking up by voice: muted requested, a named question answered while quiet, \"I'm here.\" without forcing presence",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        yield* ctx.setPresence("live")
+        const quietFrom = ctx.mark()
+        log(`  you: "go quiet"`)
+        const quiet = yield* ctx.client.SendSpokenText({ text: "go quiet", focusAgentId: null })
+        yield* check(quiet.receipt === null, `going quiet executed an action (${quiet.receipt?.kind})`)
+        yield* ctx.waitEvent(
+          "PresenceRequested muted",
+          quietFrom,
+          (e): e is Extract<GatewayEvent, { _tag: "PresenceRequested" }> => e._tag === "PresenceRequested" && e.presence === "muted",
+          10_000
+        )
+        // The app applies it; the gateway then holds everything unasked, but still answers.
+        yield* ctx.setPresence("muted")
+        yield* ctx.sayToHost("What's everyone up to?")
+        const wakeFrom = ctx.mark()
+        const wake = yield* ctx.sayToHost("wake up")
+        yield* check(wake.text === "I'm here.", `waking up said "${wake.text}"`)
+        // No presence is forced: the app wakes as that reply starts and restores its own.
+        const forced = ctx.eventsSince(wakeFrom).filter((e) => e._tag === "PresenceRequested")
+        yield* check(forced.length === 0, `waking up asked for a presence (${JSON.stringify(forced)})`)
+        yield* ctx.setPresence("live")
+      })
+  },
+  {
+    name: "view",
+    description: "\"show me the code\" and \"hide it\" ask the app to open and close the transcript",
+    acts: false,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        for (const [text, view, reply] of [["show me the code", "transcript", "It's on screen."], ["hide it", "main", "Done."]] as const) {
+          const from = ctx.mark()
+          const said = yield* ctx.sayToHost(text)
+          yield* check(said.text === reply, `"${text}" was answered "${said.text}"`)
+          yield* ctx.waitEvent(
+            `ViewRequested ${view}`,
+            from,
+            (e): e is Extract<GatewayEvent, { _tag: "ViewRequested" }> => e._tag === "ViewRequested" && e.view === view,
+            10_000
+          )
+        }
+      })
+  },
+  {
     name: "do-nothing",
     description: "ordinary phrasing (no explicit command) gets a spoken Host reply and acts on nothing",
     // Marked as acting: if this ever regressed it could act, so it is refused on a live gateway.
@@ -468,7 +545,8 @@ const scenarios: ReadonlyArray<Scenario> = [
           const micFrom = ctx.mark()
           const sessionId = SessionId.make(crypto.randomUUID())
           const transcripts: Array<string> = []
-          const results = yield* ctx.client.OpenMic({ sessionId, focusAgentId: agent.id, handsFree: false }).pipe(
+          // A test driver's recording is addressed on purpose: `direct`, so it is always answered.
+          const results = yield* ctx.client.OpenMic({ sessionId, focusAgentId: agent.id, handsFree: true, attention: "direct" }).pipe(
             Stream.runForEach((r) => Effect.sync(() => void (r.partial ? undefined : transcripts.push(r.text)))),
             Effect.forkScoped
           )
@@ -575,6 +653,29 @@ const scenarios: ReadonlyArray<Scenario> = [
         const res = yield* ctx.sayTo(asking, "Blue")
         yield* check(res.receipt?.kind === "answered", `expected an "answered" receipt, got ${res.receipt?.kind ?? "none"}`)
         yield* ctx.waitAgent(asking.id, "the question to be resolved", (a) => a.pending === null, 60_000)
+      })
+  },
+  {
+    name: "questions",
+    description: "a smoke thread's two questions are asked one at a time; the answers go to T3 together",
+    acts: true,
+    run: (ctx) =>
+      Effect.gen(function*() {
+        const started = yield* ctx.startSmokeThread("questions", PROMPTS.questions)
+        const asking = yield* ctx.waitAgent(started.id, "the questions", (a) => a.pending?.kind === "user_input")
+        const first = asking.pending!
+        log(`  asks: "${first.summary}" options ${JSON.stringify(first.options)}`)
+        yield* check(first.options.length > 0, "the first question has no options")
+        const from = ctx.mark()
+        const res = yield* ctx.sayTo(asking, first.options.at(-1)!)
+        yield* check(res.receipt === null, `the first of two answers was sent already (${res.receipt?.kind})`)
+        // The agent asks the next question itself, and the listing shows it.
+        yield* ctx.waitUtterance("the next question", from, (e) => e.speaker === "agent" && e.agentId === asking.id && /^Next question\./.test(e.text))
+        const second = yield* ctx.waitAgent(asking.id, "the second question", (a) => a.pending?.summary !== first.summary)
+        log(`  then asks: "${second.pending?.summary}" options ${JSON.stringify(second.pending?.options)}`)
+        const last = yield* ctx.sayTo(second, second.pending && second.pending.options.length > 0 ? second.pending.options[0]! : "Paper Lantern")
+        yield* check(last.receipt?.kind === "answered", `expected an "answered" receipt, got ${last.receipt?.kind ?? "none"}`)
+        yield* ctx.waitAgent(asking.id, "the request to be resolved", (a) => a.pending === null, 60_000)
       })
   },
   {
