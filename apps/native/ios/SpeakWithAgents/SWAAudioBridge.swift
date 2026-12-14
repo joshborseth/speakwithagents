@@ -319,7 +319,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
     )
     try ensurePlayerConnected(sampleRate: rate)
     if !engine.isRunning {
-      try engine.start()
+      try startEngine()
     }
 
     let frameCount = rawData.count / MemoryLayout<Int16>.size
@@ -510,8 +510,10 @@ public final class SWAAudioBridge: RCTEventEmitter {
   }
 
   /// Starts (or restarts) the microphone. Begins a new capture (seq from 1) unless one is
-  /// already running, in which case its seq numbering continues.
-  private func startCaptureNow() throws {
+  /// already running, in which case its seq numbering continues. `voiceProcessing: false` is
+  /// the last resort of `startCaptureRebuildingOnFailure`: it keeps the current engine (already
+  /// rebuilt without voice processing) instead of asking for echo cancellation again.
+  private func startCaptureNow(voiceProcessing: Bool = true) throws {
     #if os(iOS)
     try ensureSessionActive()
     #endif
@@ -524,11 +526,13 @@ public final class SWAAudioBridge: RCTEventEmitter {
         userInfo: [NSLocalizedDescriptionKey: "No microphone input is available"]
       )
     }
-    voiceProcessingUnavailable = false
-    ensureEngine(voiceProcessing: true)
+    if voiceProcessing {
+      voiceProcessingUnavailable = false
+    }
+    ensureEngine(voiceProcessing: voiceProcessing)
     try installInputTap()
     if !engine.isRunning {
-      try engine.start()
+      try startEngine()
     }
     if !isCapturing {
       captureChunkSeq = 0
@@ -555,9 +559,39 @@ public final class SWAAudioBridge: RCTEventEmitter {
         logAudio("capture: started on a fresh engine (voice processing \(engineVoiceProcessing ? "on" : "off"))")
       } catch {
         logAudio("capture: start failed again on a fresh engine (\(Self.describe(error)))")
-        throw error
+        guard engineVoiceProcessing else { throw error }
+        // Capturing without echo cancellation beats never hearing the user. Playback stops
+        // asking for voice processing (voiceProcessingUnavailable); the next startCapture tries
+        // it again.
+        rebuildEngine(voiceProcessing: false)
+        voiceProcessingUnavailable = true
+        do {
+          try startCaptureNow(voiceProcessing: false)
+          logAudio("capture: started without voice processing (no echo cancellation)")
+        } catch {
+          logAudio("capture: start failed without voice processing too (\(Self.describe(error)))")
+          throw error
+        }
       }
     }
+  }
+
+  /// On macOS the voice-processing unit fails to initialize (-10875, "client-side input and
+  /// output formats do not match") unless the mixer feeds the output at the microphone's rate;
+  /// the main mixer keeps its own default (often 44.1 kHz) while the voice-processing input runs
+  /// at the device rate (48 kHz on a MacBook). The device can change between starts, so check each time.
+  private func startEngine() throws {
+    #if os(macOS)
+    if engineVoiceProcessing {
+      let inputRate = engine.inputNode.outputFormat(forBus: 0).sampleRate
+      let output = engine.outputNode.inputFormat(forBus: 0)
+      if inputRate > 0, output.channelCount > 0, output.sampleRate != inputRate,
+         let format = AVAudioFormat(standardFormatWithSampleRate: inputRate, channels: output.channelCount) {
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: format)
+      }
+    }
+    #endif
+    try engine.start()
   }
 
   /// Starts a capture that plays the end-to-end test clip instead of the microphone.
