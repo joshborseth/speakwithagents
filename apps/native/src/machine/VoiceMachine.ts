@@ -1223,6 +1223,7 @@ export const voiceMachine = Machine.make({
       if (!ctx.capturing || ctx.muted || now - ctx.captureStoppedAtMs < OWN_STOP_MS) return yield* commit
       if (now - ctx.captureStartedAtMs < CAPTURE_RESTART_GUARD_MS) {
         // It won't stay on (iOS refuses a restart in the background): retry on a backoff.
+        yield* Effect.logWarning(`[mic] capture ended ${now - ctx.captureStartedAtMs} ms after it started; retrying`)
         yield* loseMic(false)
         return yield* commit
       }
@@ -1235,6 +1236,7 @@ export const voiceMachine = Machine.make({
       const ctx = yield* getStore
       // A later start or stop overtook this one.
       if (event.code === "CANCELLED" || !ctx.capturing || ctx.muted) return yield* commit
+      yield* Effect.logWarning(`[mic] could not start the microphone (${event.code ?? "no code"}): ${event.message}`)
       yield* loseMic(isPermissionDenied(event.code, event.message))
       return yield* commit
     }))

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 import QuartzCore
 import React
 
@@ -236,12 +237,12 @@ public final class SWAAudioBridge: RCTEventEmitter {
             return
           }
           do {
-            try self.startCaptureNow()
+            try self.startCaptureRebuildingOnFailure()
             resolve(started)
           } catch {
             self.finishCapture(error: error.localizedDescription)
             self.scheduleIdleStopIfIdle()
-            reject("AUDIO_CAPTURE_ERROR", "Failed to start capture: \(error.localizedDescription)", error)
+            reject("AUDIO_CAPTURE_ERROR", "Failed to start capture: \(Self.describe(error))", error)
           }
         }
       }
@@ -408,28 +409,10 @@ public final class SWAAudioBridge: RCTEventEmitter {
 
   private func scheduleCue(_ samples: [Float], sampleRate: Double) -> Bool {
     guard isCapturing, engine.isRunning, !samples.isEmpty else { return false }
-    guard let format = AVAudioFormat(
-      commonFormat: .pcmFormatFloat32,
-      sampleRate: sampleRate,
-      channels: 1,
-      interleaved: false
-    ) else {
+    // Normally connected when the engine was built (see `connectCueNode`); only a cue at another
+    // rate changes the running graph here.
+    guard let node = connectCueNode(sampleRate: sampleRate), let format = cueNodeFormat else {
       return false
-    }
-    let node: AVAudioPlayerNode
-    if let existing = cueNode, let existingFormat = cueNodeFormat, existingFormat.sampleRate == sampleRate {
-      node = existing
-    } else {
-      if let old = cueNode {
-        old.stop()
-        engine.detach(old)
-      }
-      let created = AVAudioPlayerNode()
-      engine.attach(created)
-      engine.connect(created, to: engine.mainMixerNode, format: format)
-      cueNode = created
-      cueNodeFormat = format
-      node = created
     }
     guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
           let ptr = buffer.floatChannelData?[0]
@@ -443,6 +426,38 @@ public final class SWAAudioBridge: RCTEventEmitter {
     node.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
     node.play()
     return true
+  }
+
+  /// The rate the feedback cues are made at (`SWASoundCue` on the Mac, `SWAHapticsAndSound` on
+  /// iPhone).
+  private static let cueSampleRate = 44_100.0
+
+  /// The cue player at `sampleRate`, attached and connected to the mixer (replacing one at
+  /// another rate). `rebuildEngine` calls this before the engine first starts: attaching nodes
+  /// to a running voice-processing engine can make it reconfigure, and stop, mid-capture.
+  /// Nil when there is no output device.
+  @discardableResult
+  private func connectCueNode(sampleRate: Double) -> AVAudioPlayerNode? {
+    if let existing = cueNode, let existingFormat = cueNodeFormat, existingFormat.sampleRate == sampleRate {
+      return existing
+    }
+    // Connecting to the mixer raises an Objective-C exception on a 0 Hz output format.
+    let hardwareOutput = engine.outputNode.outputFormat(forBus: 0)
+    guard hardwareOutput.sampleRate > 0, hardwareOutput.channelCount > 0,
+          let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
+    else {
+      return nil
+    }
+    if let old = cueNode {
+      old.stop()
+      engine.detach(old)
+    }
+    let created = AVAudioPlayerNode()
+    engine.attach(created)
+    engine.connect(created, to: engine.mainMixerNode, format: format)
+    cueNode = created
+    cueNodeFormat = format
+    return created
   }
 
   // MARK: - Capture
@@ -519,6 +534,29 @@ public final class SWAAudioBridge: RCTEventEmitter {
       captureChunkSeq = 0
       isCapturing = true
       emit("swaAudioState", body: ["capturing": true, "sampleRate": 16_000])
+    }
+  }
+
+  /// `startCaptureNow`, and if that fails, once more on a freshly built engine. An engine whose
+  /// start failed (on macOS typically after a device or voice-processing configuration change)
+  /// can stay broken, so retrying on it only fails again while the input stays claimed (the
+  /// orange microphone dot) and nothing is heard. Every failure is logged.
+  private func startCaptureRebuildingOnFailure() throws {
+    do {
+      try startCaptureNow()
+    } catch {
+      logAudio("capture: start failed (\(Self.describe(error))); trying again on a fresh engine")
+      // Not when there is no microphone at all: a new engine can't help, and building one
+      // would only stop playback.
+      guard inputAvailable() else { throw error }
+      rebuildEngine(voiceProcessing: true)
+      do {
+        try startCaptureNow()
+        logAudio("capture: started on a fresh engine (voice processing \(engineVoiceProcessing ? "on" : "off"))")
+      } catch {
+        logAudio("capture: start failed again on a fresh engine (\(Self.describe(error)))")
+        throw error
+      }
     }
   }
 
@@ -743,7 +781,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
     // A clip capture (end-to-end test) does not use the engine.
     guard isCapturing, SWAE2E.micClip == nil else { return }
     do {
-      try startCaptureNow()
+      try startCaptureRebuildingOnFailure()
     } catch {
       finishCapture(error: error.localizedDescription)
     }
@@ -834,6 +872,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
     isEngineConfigured = true
     // Connect the player now (Kokoro's 24kHz) so the graph is complete before the first start.
     try? ensurePlayerConnected(sampleRate: 24_000)
+    connectCueNode(sampleRate: Self.cueSampleRate)
 
     center.addObserver(
       self,
@@ -963,6 +1002,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
       guard let changed = notification.object as? AVAudioEngine, changed === self.engine else { return }
       // Already recovered (or restarted by a later call): nothing to do.
       guard !self.engine.isRunning else { return }
+      self.logAudio("engine: configuration changed and the engine stopped (capturing: \(self.isCapturing))")
       self.endPlayback(reason: "deviceChanged", alwaysEmit: false)
       self.restartCaptureAfterEngineStop()
       self.scheduleIdleStopIfIdle()
@@ -995,7 +1035,7 @@ public final class SWAAudioBridge: RCTEventEmitter {
         if self.resumeCaptureAfterInterruption {
           self.resumeCaptureAfterInterruption = false
           do {
-            try self.startCaptureNow()
+            try self.startCaptureRebuildingOnFailure()
           } catch {
             self.removeInputTap()
             self.emit("swaAudioState", body: ["capturing": false, "error": error.localizedDescription])
@@ -1037,6 +1077,28 @@ public final class SWAAudioBridge: RCTEventEmitter {
     }
   }
   #endif
+
+  // MARK: - Logging
+
+  /// Microphone and engine trouble in os_log category `Audio`, public, so a failure that shows
+  /// only as "Reconnecting the microphone…" can be read on the device:
+  /// `log show --last 15m --predicate 'category == "Audio"' --info`.
+  private static let audioLog = Logger(
+    subsystem: Bundle.main.bundleIdentifier ?? "SpeakWithAgents",
+    category: "Audio"
+  )
+
+  private func logAudio(_ line: String) {
+    Self.audioLog.notice("\(line, privacy: .public)")
+    SWAE2E.log(line)
+  }
+
+  /// The error with its domain and code (such as `com.apple.coreaudio.avfaudio -10875`), which
+  /// is what tells AVAudioEngine failures apart.
+  private static func describe(_ error: Error) -> String {
+    let ns = error as NSError
+    return "\(ns.domain) \(ns.code): \(ns.localizedDescription)"
+  }
 
   private func emit(_ name: String, body: [String: Any]) {
     guard hasListeners else { return }
